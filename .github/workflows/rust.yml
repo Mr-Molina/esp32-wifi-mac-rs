@@ -8,6 +8,9 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # rust-toolchain.toml selects the custom `esp` toolchain, which rustup
+  # cannot install here; host checks run on stable.
+  RUSTUP_TOOLCHAIN: stable
 
 jobs:
   host:

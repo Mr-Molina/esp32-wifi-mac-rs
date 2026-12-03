@@ -1,0 +1,6 @@
+# The `esp` toolchain (installed by `espup`) builds both the host checks and
+# the `xtensa-esp32-none-elf` firmware. It is a custom toolchain that rustup
+# cannot download, so CI overrides this file with `RUSTUP_TOOLCHAIN=stable`
+# (see `.github/workflows/rust.yml`).
+[toolchain]
+channel = "esp"
