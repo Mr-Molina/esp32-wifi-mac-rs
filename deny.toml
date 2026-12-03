@@ -1,0 +1,46 @@
+# cargo-deny configuration for esp32-wifi-mac-rs workspace
+
+[graph]
+targets = [
+    { triple = "x86_64-pc-windows-msvc" },
+    { triple = "x86_64-unknown-linux-gnu" },
+    { triple = "xtensa-esp32-none-elf" },
+]
+
+[advisories]
+unsound = "all"
+ignore = [
+    "RUSTSEC-2024-0436", # paste is unmaintained
+    "RUSTSEC-2024-0449", # unsafe-libyaml is unmaintained (via serde_yaml / esp-config)
+    # Audited temporary ignores for upstream-gated heapless 0.8.0 (transitive via
+    # smoltcp 0.12.0). Remove once smoltcp drops heapless 0.8.
+    "RUSTSEC-2026-0574", # heapless 0.8.0 FindMutView::pop unsound (upstream-gated)
+    "RUSTSEC-2026-0575", # heapless 0.8.0 Spsc::peek Relaxed ordering (upstream-gated)
+    "RUSTSEC-2026-0576", # heapless 0.8.0 IndexMap::truncate unsound (upstream-gated)
+    "RUSTSEC-2026-0577", # heapless 0.8.0 panicking Drop UB (upstream-gated)
+    "RUSTSEC-2026-0578", # heapless 0.8.0 SortedLinkedList::zeroize (upstream-gated)
+    "RUSTSEC-2026-0579", # heapless 0.8.0 Deque TryFrom unsound (upstream-gated)
+    "RUSTSEC-2026-0580", # heapless 0.8.0 Treiber stack race (upstream-gated)
+    "RUSTSEC-2026-0581", # heapless 0.8.0 Deque::make_contiguous (upstream-gated)
+    "RUSTSEC-2026-0582", # heapless 0.8.0 IndexMap::insert u16::MAX (upstream-gated)
+]
+
+[licenses]
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "warn"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = []

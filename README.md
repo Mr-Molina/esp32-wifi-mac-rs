@@ -1,0 +1,47 @@
+# esp32-wifi-mac-rs
+
+Pure-Rust ESP32 802.11 STA Wi-Fi MAC, WPA2-PSK (CCMP) supplicant, LMAC DMA driver, `smoltcp` `Device` adapter, and RF/clock compatibility layer (linking only `libphy`).
+
+Extracted from `esp32-camera@79f4f03`.
+
+## Workspace Crates
+
+| Crate | Path | Description |
+|---|---|---|
+| `esp32-wifi-mac` | `crates/esp32-wifi-mac` | Pure-Rust ESP32 802.11 STA MAC, LMAC DMA, and `smoltcp` phy adapter |
+| `esp32-wpa2` | `crates/esp32-wpa2` | Pure-Rust WPA2 supplicant and crypto primitives (PBKDF2, PRF, AES-KW, CCMP, 4-way handshake) |
+| `esp32-rf-clock` | `crates/esp32-rf-clock` | Pure-Rust RF/clock, regulatory, NVS, and `printf` compatibility layer |
+| `esp-wifi-sys-esp32` | `crates/esp-wifi-sys-esp32-seam` | Seam crate patching `esp-wifi-sys-esp32` `0.3.0` so only `libphy` is linked |
+
+## Usage in Consumer Workspaces
+
+Because `esp-phy` depends on `esp-wifi-sys-esp32 = "0.3.0"` from crates.io, consumer workspaces targeting `xtensa-esp32-none-elf` **must** add a `[patch.crates-io]` override in their root `Cargo.toml` pointing to `crates/esp-wifi-sys-esp32-seam`:
+
+```toml
+[dependencies]
+esp32-wifi-mac = { git = "https://github.com/Mr-Molina/esp32-wifi-mac-rs", tag = "v0.1.0" }
+
+[patch.crates-io]
+esp-wifi-sys-esp32 = { git = "https://github.com/Mr-Molina/esp32-wifi-mac-rs", tag = "v0.1.0" }
+```
+
+## Verification
+
+Host checks:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo deny check
+```
+
+Xtensa (`xtensa-esp32-none-elf`) build check (requires the `esp` toolchain):
+
+```bash
+cargo +esp check --target xtensa-esp32-none-elf -Zbuild-std=core,alloc -p esp32-wifi-mac --release
+```
+
+## License
+
+Licensed under either of Apache License, Version 2.0 or MIT license, at your option.

@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/esp32-wpa2",
+    "crates/esp32-rf-clock",
+    "crates/esp-wifi-sys-esp32-seam",
+    "crates/esp32-wifi-mac",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+static_mut_refs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+undocumented_unsafe_blocks = "warn"
+
+[patch.crates-io]
+esp-wifi-sys-esp32 = { path = "crates/esp-wifi-sys-esp32-seam" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = 2
+overflow-checks = false
+debug-assertions = false
+incremental = false
+
+[profile.dev]
+opt-level = "s"
