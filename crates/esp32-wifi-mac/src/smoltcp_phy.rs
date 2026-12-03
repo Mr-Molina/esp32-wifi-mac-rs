@@ -2565,6 +2565,7 @@ mod tests {
 
     #[test]
     fn scan_nearby_networks_dedups_excludes_sorts_and_restores_ap_channel() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
         crate::phy_bridge::host_mock_reset();
         crate::phy_bridge::host_mock_set_phy_enabled(true);
 
