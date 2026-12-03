@@ -60,7 +60,10 @@ if ! esp_ok; then
     stable cargo install --locked espup --version "${ESPUP_VERSION}"
   fi
   log "installing esp toolchain ${ESP_TOOLCHAIN_VERSION} (one-time, large download)"
-  (cd "$HOME" && espup install --targets esp32 \
+  # --skip-version-parse: the version is pinned exactly, so espup need not
+  # query the GitHub API (blocked or rate-limited on some networks); the
+  # release assets themselves are plain downloads.
+  (cd "$HOME" && espup install --skip-version-parse --targets esp32 \
     --toolchain-version "${ESP_TOOLCHAIN_VERSION}" \
     --export-file "${ESP_EXPORT_FILE}")
 fi
