@@ -22,6 +22,15 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # The seam crate's build script copies (SHA-256 verified) sources from
+      # upstream esp-wifi-sys-esp32 0.3.0, which [patch.crates-io] stops cargo
+      # from ever downloading, so fetch it explicitly.
+      - name: Fetch upstream esp-wifi-sys-esp32 0.3.0
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSfL --retry 5 \
+            https://static.crates.io/crates/esp-wifi-sys-esp32/esp-wifi-sys-esp32-0.3.0.crate \
+            | tar -xz -C "$RUNNER_TEMP"
+          echo "ESP_WIFI_SYS_ESP32_UPSTREAM_DIR=$RUNNER_TEMP/esp-wifi-sys-esp32-0.3.0" >> "$GITHUB_ENV"
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy

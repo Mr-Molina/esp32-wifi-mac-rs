@@ -15,6 +15,10 @@ table and how consumer workspaces must patch `esp-wifi-sys-esp32`.
 - `rust-toolchain.toml` selects the `esp` toolchain (from `espup`); source `export-esp.sh` so
   `xtensa-esp32-elf-gcc` and `LIBCLANG_PATH` are set. CI overrides it with
   `RUSTUP_TOOLCHAIN=stable`, so host code must also build on stable.
+- The seam crate's `build.rs` needs upstream `esp-wifi-sys-esp32-0.3.0` unpacked, but
+  `[patch.crates-io]` means cargo never downloads it. On a fresh cargo home, unpack
+  `https://static.crates.io/crates/esp-wifi-sys-esp32/esp-wifi-sys-esp32-0.3.0.crate` and set
+  `ESP_WIFI_SYS_ESP32_UPSTREAM_DIR` to it (CI does this); file hashes are verified.
 - Do not set `[build] target` in `.cargo/config.toml`: host tests must keep building for the
   host. Firmware builds pass `--target` explicitly.
 
