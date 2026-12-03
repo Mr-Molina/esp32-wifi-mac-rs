@@ -35,8 +35,8 @@ cargo check --target xtensa-esp32-none-elf -Zbuild-std=core,alloc -p esp32-wifi-
   `unsafe fn` in their own `unsafe {}` blocks and avoid references to `static mut`.
 - Crypto in `esp32-wpa2` is security-critical: change it only with test vectors.
 
-## Known issues
-- Some `smoltcp_phy` tests in `esp32-wifi-mac` are flaky under parallel test threads (seen:
-  `test_ap_mode_drop_shuts_down_and_halts_dma`, `scan_nearby_networks_dedups_...`), roughly 1 in
-  20–40 runs, but pass reliably with `--test-threads=1`, which points to shared mock state. A
-  red `cargo test` there is not necessarily your change; rerun before debugging.
+## Testing
+- The host PHY mock (`phy_bridge`'s `MOCK_*` statics, `PHY_SESSION_ACTIVE`, the regulatory
+  domain) is process-wide. Any test that calls `host_mock_*` or drives a driver through the PHY
+  must first take `let _guard = crate::phy_bridge::test_sync::lock_host_phy();`, or it races
+  with other tests under the default parallel runner.
