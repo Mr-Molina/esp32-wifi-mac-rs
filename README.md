@@ -25,6 +25,20 @@ esp32-wifi-mac = { git = "https://github.com/Mr-Molina/esp32-wifi-mac-rs", tag =
 esp-wifi-sys-esp32 = { git = "https://github.com/Mr-Molina/esp32-wifi-mac-rs", tag = "v0.1.0" }
 ```
 
+## Development Setup
+
+```bash
+scripts/setup-dev.sh        # idempotent: installs only what is missing
+source ~/export-esp.sh      # per shell, before Xtensa builds
+```
+
+`setup-dev.sh` installs rustup and the stable toolchain (rustfmt, clippy, rust-analyzer),
+`cargo-deny`, `espup` with the pinned `esp` Xtensa toolchain selected by `rust-toolchain.toml`,
+and a checksum-verified copy of upstream `esp-wifi-sys-esp32` 0.3.0 into `.cache/`, which the
+seam crate's build script needs (`[patch.crates-io]` stops cargo from downloading it). Claude Code
+runs it automatically through the SessionStart hook in `.claude/settings.json`; other agents are
+pointed to it by `AGENTS.md`.
+
 ## Verification
 
 Host checks:
@@ -36,10 +50,10 @@ cargo test --workspace
 cargo deny check
 ```
 
-Xtensa (`xtensa-esp32-none-elf`) build check (requires the `esp` toolchain):
+Xtensa (`xtensa-esp32-none-elf`) build check (`rust-toolchain.toml` selects the `esp` toolchain):
 
 ```bash
-cargo +esp check --target xtensa-esp32-none-elf -Zbuild-std=core,alloc -p esp32-wifi-mac --release
+cargo check --target xtensa-esp32-none-elf -Zbuild-std=core,alloc -p esp32-wifi-mac --release
 ```
 
 ## License

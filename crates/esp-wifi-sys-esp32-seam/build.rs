@@ -245,6 +245,21 @@ fn locate_upstream_dir() -> Result<PathBuf, Box<dyn Error>> {
         .into());
     }
 
+    // In this repository's own workspace, `scripts/fetch-upstream.sh`
+    // unpacks a checksum-verified copy into `<workspace>/.cache`, because
+    // `[patch.crates-io]` stops Cargo from ever downloading the upstream
+    // crate. Absent in consumer workspaces, which fall through below.
+    if let Some(manifest_dir) = non_empty_env_path("CARGO_MANIFEST_DIR") {
+        let workspace_cache = manifest_dir
+            .join("..")
+            .join("..")
+            .join(".cache")
+            .join(UPSTREAM_CRATE_DIR_NAME);
+        if is_valid_upstream_dir(&workspace_cache) {
+            return Ok(workspace_cache);
+        }
+    }
+
     if let Some(registry_src) = cargo_registry_src_dir() {
         if registry_src.is_dir() {
             let mut crates_io_candidates = Vec::new();
@@ -287,7 +302,8 @@ fn locate_upstream_dir() -> Result<PathBuf, Box<dyn Error>> {
         io::ErrorKind::NotFound,
         format!(
             "could not locate upstream {UPSTREAM_CRATE_DIR_NAME} (missing src/include.rs); \
-             run `cargo fetch` or set ESP_WIFI_SYS_ESP32_UPSTREAM_DIR"
+             run `scripts/fetch-upstream.sh` (in this repository) or set \
+             ESP_WIFI_SYS_ESP32_UPSTREAM_DIR"
         ),
     )
     .into())
