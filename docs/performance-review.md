@@ -23,7 +23,7 @@ There is no way to measure any of this today, so the first step is a measurement
 | 1 | Benchmarks and an on-target timing harness (P1) | Everything else is unverifiable without it |
 | 2 | Use the rate controller for data frames (T1) | Small change, largest throughput gain; needs on-air validation |
 | 3 | PBKDF2 cached HMAC state (C3), AES word/T-table (C1), cached key schedule (C5) | Self-contained, covered by existing test vectors |
-| 4 | Remove RX copies 2–5 and the TX staging buffer (R1, T4) | Mechanical; also frees about 17 KB of RAM |
+| 4 | Remove RX copies 2–5 and the TX staging buffer (R1, T4) | Mechanical; also frees about 3–8 KB of RAM and stack |
 | 5 | Connect time: early scan exit, last-channel-first, immediate first reconnect, link-loss detection (N1–N3) | Changes behaviour; needs testing against real APs |
 | 6 | Asynchronous TX (T2) | Largest refactor; changes the TX sink contract |
 | 7 | Hardware decisions: MAC TX encryption, AES peripheral, RF calibration restore (H1–H3, B1) | Need hardware validation |
@@ -36,7 +36,7 @@ There is no way to measure any of this today, so the first step is a measurement
 - **Where:** `esp32-wifi-mac/src/sta_fsm.rs:727` (then `Rate6m` at 735, `Rate1mL` at 739); `rate_ctrl.rs:315-326, 361`.
 - **Now:** `sink.send_mpdu(&self.tx_buf[..len], WifiPhyRate::Rate11mS, true, now_ms)`. `RateController::current_data_rate()` has no callers. Its own default is documented as 24 Mbps. `on_tx_failure` fires only after all three attempts fail, so its statistics are not meaningful.
 - **Cost:** a 1,500-byte frame is about 1.2 ms on air at 11 Mbps, against about 0.54 ms at 24 Mbps and 0.25 ms at 54 Mbps. Uplink is capped near 6–7 Mbps. Because of T2 this airtime is also CPU time.
-- **Fix:** send the first attempt at `current_data_rate()`, fall back down the ladder, and feed first-attempt results to the controller. Consider adding 36/48/54 Mbps to the ladder.
+- **Fix:** send the first attempt at the controller's rate, limited to rates the associated AP advertises, then fall back down the ladder and feed first-attempt results to the controller. The station parses neither the Supported Rates nor the Extended Supported Rates element, and `RateController` takes no peer input, so both are required first: otherwise a 24 Mbps first attempt to an 802.11b-only AP always fails before the fallback. Consider adding 36/48/54 Mbps to the ladder.
 - **Risk:** the pin may be deliberate bring-up caution; needs on-air validation.
 
 ### T2 ✔ TX is a synchronous busy-wait — High
@@ -78,7 +78,7 @@ There is no way to measure any of this today, so the first step is a measurement
   4. → `rx_eth_queue` via a closure (`smoltcp_phy.rs:693`)
   5. → a zero-filled `[0u8; 1536]` returned by value in the RX token (`smoltcp_phy.rs:1177-1183`)
 - **Cost:** about 7.5 KB of copying per 1,500-byte frame (estimated 40–60 µs) and 1.5 KB of stack per `receive()`.
-- **Fix, cheapest first:** borrow `pt_src` instead of copy 2; make the RX token borrow the queue slot (removes copy 5 and the zero-fill); decapsulate straight into the queue slot as the AP path already does (removes 3 and 4); finally process in place in the DMA buffer. This also removes `scratch_buf`, `eth_buf` and `rx_eth_queue` staging (about 17 KB of RAM with T4).
+- **Fix, cheapest first:** borrow `pt_src` instead of copy 2; make the RX token borrow the queue slot (removes copy 5 and the zero-fill); decapsulate straight into the queue slot as the AP path already does (removes 3 and 4); finally process in place in the DMA buffer. With T4 this frees two 1,536-byte stack buffers (T4's `plain` and the RX token's array) and can remove `scratch_buf` and, with the last step, `rx_mpdu_scratch` (1,600 bytes each); `eth_buf` (1,600 bytes) also carries EAPOL frames (`sta_fsm.rs:1228`), so it may have to stay. That is about 3–8 KB in total. `rx_eth_queue` (8 × 1,536 = 12,288 bytes) stays: these steps change how it is filled and read, not whether it exists.
 
 ### R2 ✔ Every received frame's DMA buffer is zeroed byte by byte, before any filtering — Medium (High in AP or scan mode on a busy channel)
 - **Where:** `dma_ring.rs:1005-1009` (`write_volatile` per byte); copy-before-filter at `smoltcp_phy.rs:629-634`.
@@ -215,7 +215,7 @@ Timeline as implemented ✔: scan 13 × 90 ms = 1,170 ms → PBKDF2 if not cache
 - **Fix:** after measuring, place the RX/TX service routines, the CCMP path and the AES block function (and its table) in RAM. IRAM is scarce; section names depend on the consumer's linker script.
 
 ### P4 The driver struct is about 39 KB and `new()` returns it by value — Medium for RAM and stack
-- **Where:** `smoltcp_phy.rs:287-359`. Six of its 1.5 KB buffers exist only to carry the copies in R1 and T4. In-place initialisation would avoid a 39 KB stack temporary.
+- **Where:** `smoltcp_phy.rs:287-359`. Three of its 1,600-byte buffers (`rx_mpdu_scratch`, `scratch_buf`, `eth_buf`) mainly carry the copies in R1; R1 and T4 can remove some of them (see R1). In-place initialisation would avoid a 39 KB stack temporary.
 
 ### P5 `esp32-wpa2` enables `c-supplicant-ffi` by default — Low–Medium
 - **Where:** `esp32-wpa2/Cargo.toml:12-13`. The MAC crate turns it off, but `--workspace` builds turn it back on, so CI never tests the configuration that ships. The FFI path also recomputes PBKDF2 on every connect (`ffi.rs:702-713`) and runs EAPOL handling with interrupts masked (`ffi.rs:219-233, 788-791`).
