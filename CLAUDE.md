@@ -11,16 +11,26 @@ table and how consumer workspaces must patch `esp-wifi-sys-esp32`.
 - `crates/esp-wifi-sys-esp32-seam` — published as `esp-wifi-sys-esp32`; patched in via the root
   `[patch.crates-io]` so only `libphy` is linked
 
+## Setup (do this first)
+Run `scripts/setup-dev.sh` before building or testing. It is idempotent and installs only what is
+missing: rustup + stable (rustfmt, clippy, rust-analyzer), `cargo-deny`, `espup` and the pinned
+`esp` toolchain, and the upstream crate below. In Claude Code the committed SessionStart hook
+(`.claude/settings.json`) runs it automatically and exports the toolchain environment; elsewhere,
+run it once and then `source ~/export-esp.sh` in each shell before Xtensa builds.
+
 ## Toolchain
-- `rust-toolchain.toml` selects the `esp` toolchain (from `espup`); source `export-esp.sh` so
-  `xtensa-esp32-elf-gcc` and `LIBCLANG_PATH` are set. CI overrides it with
-  `RUSTUP_TOOLCHAIN=stable`, so host code must also build on stable.
-- The seam crate's `build.rs` needs upstream `esp-wifi-sys-esp32-0.3.0` unpacked, but
-  `[patch.crates-io]` means cargo never downloads it. On a fresh cargo home, unpack
-  `https://static.crates.io/crates/esp-wifi-sys-esp32/esp-wifi-sys-esp32-0.3.0.crate` and set
-  `ESP_WIFI_SYS_ESP32_UPSTREAM_DIR` to it (CI does this); file hashes are verified.
+- `rust-toolchain.toml` selects the `esp` toolchain (from `espup`, version pinned in
+  `scripts/setup-dev.sh`); `~/export-esp.sh` puts `xtensa-esp32-elf-gcc` on `PATH` and sets
+  `LIBCLANG_PATH`. CI overrides it with `RUSTUP_TOOLCHAIN=stable`, so host code must also build
+  on stable.
+- The seam crate's `build.rs` needs upstream `esp-wifi-sys-esp32-0.3.0`, which
+  `[patch.crates-io]` stops cargo from downloading. `scripts/fetch-upstream.sh` (run by setup and
+  CI) checksum-verifies the `.crate` and unpacks it into the git-ignored `.cache/`, where
+  `build.rs` looks first; `ESP_WIFI_SYS_ESP32_UPSTREAM_DIR` still overrides.
 - Do not set `[build] target` in `.cargo/config.toml`: host tests must keep building for the
   host. Firmware builds pass `--target` explicitly.
+- To bump a pinned version, change it in `scripts/setup-dev.sh` (and the checksum in
+  `scripts/fetch-upstream.sh` for the upstream crate) and update this file.
 
 ## Checks (all must pass before committing)
 ```bash
