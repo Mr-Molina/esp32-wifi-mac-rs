@@ -15,7 +15,7 @@ doctest = false
 
 [features]
 default = []
-sys-logs = []
+sys-logs = ["esp32-rf-clock/sys-logs"]
 libcoexist = []
 defmt = ["dep:defmt"]
 log = ["dep:log"]
