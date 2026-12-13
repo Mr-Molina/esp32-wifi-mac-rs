@@ -66,6 +66,18 @@ impl RegulatoryDomain {
     }
 }
 
+/// Secondary channel offset for 802.11n HT20/HT40 channel selection.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HtSecondaryOffset {
+    /// 20 MHz (no secondary channel).
+    None = 0,
+    /// 40 MHz+ (secondary channel above primary: primary + 4).
+    Above = 1,
+    /// 40 MHz- (secondary channel below primary: primary - 4).
+    Below = 2,
+}
+
 /// 802.11n channel bandwidth configuration (`GAP-15`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -987,39 +999,73 @@ pub(crate) fn phy_reset_mac_and_coex() -> Result<(), PhyBridgeError> {
 /// # Errors
 ///
 /// Returns [`PhyBridgeError::InvalidChannel`] if `chan` is `0` or exceeds the
+/// Switches the Wi-Fi RF channel with explicit HT20/HT40 secondary channel
+/// offset (`None = 0`, `Above = 1`, `Below = 2`), validating against the
 /// active regulatory domain's maximum channel.
-pub fn phy_switch_channel_20mhz(chan: u8) -> Result<(), PhyBridgeError> {
+pub fn phy_switch_channel(
+    primary: u8,
+    sec_offset: HtSecondaryOffset,
+) -> Result<(), PhyBridgeError> {
     let max_chan = phy_regulatory_domain().max_channel();
-    if chan == 0 || chan > max_chan {
-        return Err(PhyBridgeError::InvalidChannel(chan));
+    if primary == 0 || primary > max_chan {
+        return Err(PhyBridgeError::InvalidChannel(primary));
     }
+    match sec_offset {
+        HtSecondaryOffset::None => {}
+        HtSecondaryOffset::Above => {
+            if primary.saturating_add(4) > max_chan {
+                return Err(PhyBridgeError::InvalidChannel(primary));
+            }
+        }
+        HtSecondaryOffset::Below => {
+            if primary <= 4 {
+                return Err(PhyBridgeError::InvalidChannel(primary));
+            }
+        }
+    }
+
+    let bw = if sec_offset == HtSecondaryOffset::None {
+        WifiBandwidth::Ht20
+    } else {
+        WifiBandwidth::Ht40
+    };
 
     #[cfg(not(target_arch = "xtensa"))]
     {
         MOCK_AGC_ENABLED.store(false, Ordering::SeqCst);
-        MOCK_CHANNEL.store(chan, Ordering::SeqCst);
+        MOCK_CHANNEL.store(primary, Ordering::SeqCst);
+        MOCK_BANDWIDTH.store(bw as u8, Ordering::SeqCst);
         MOCK_AGC_ENABLED.store(true, Ordering::SeqCst);
     }
 
     #[cfg(target_arch = "xtensa")]
     {
+        let ext_chan = sec_offset as u8;
+        let bw_val = bw as u8;
+        XTENSA_CHANNEL.store(primary, Ordering::SeqCst);
+        XTENSA_BANDWIDTH.store(bw_val, Ordering::SeqCst);
         with_mmio_rmw_lock(|| {
             // JUSTIFICATION: libphy.a channel configuration requires disabling
             // AGC, updating RF channels/filters, and re-enabling AGC in order.
-            // SAFETY: Serialized via `with_mmio_rmw_lock`; `chan` is validated
-            // within `1..=max_chan`, and `0` selects 20 MHz HT20 (`chan_type=0`)
-            // matching `chip_v7_set_chan_nomac(chan, 0)`.
+            // SAFETY: Serialized via `with_mmio_rmw_lock`; `primary` and
+            // `sec_offset` are validated within `1..=max_chan`.
             unsafe {
                 disable_wifi_agc();
-                phy_change_channel_nomac(chan, 0, 0, 0);
-                chip_v7_set_chan_misc(chan, 0);
-                phy_chan_filt_set(chan, 0);
+                phy_change_channel_nomac(primary, bw_val, 0, ext_chan);
+                chip_v7_set_chan_misc(primary, ext_chan);
+                phy_chan_filt_set(primary, bw_val);
                 enable_wifi_agc();
             }
         });
     }
 
     Ok(())
+}
+
+/// Switches the Wi-Fi RF channel in 20 MHz mode, validating against the
+/// active regulatory domain's maximum channel.
+pub fn phy_switch_channel_20mhz(chan: u8) -> Result<(), PhyBridgeError> {
+    phy_switch_channel(chan, HtSecondaryOffset::None)
 }
 
 /// Configures the baseband hardware watchdog interrupt enable state.
@@ -1070,9 +1116,15 @@ pub fn set_tx_power_qdbm(qdbm: i8) {
     phy_set_max_tx_power_qdbm(qdbm);
 }
 
+#[cfg(target_arch = "xtensa")]
+static XTENSA_CHANNEL: AtomicU8 = AtomicU8::new(1);
+#[cfg(target_arch = "xtensa")]
+static XTENSA_BANDWIDTH: AtomicU8 = AtomicU8::new(0);
+
 /// Configures the Wi-Fi channel bandwidth (`Ht20` or `Ht40`) (`GAP-15`).
 ///
-/// Updates the host mock state on host targets.
+/// Updates the host mock state on host targets and updates the Xtensa
+/// baseband channel filter bandwidth.
 pub fn set_bandwidth(bw: WifiBandwidth) {
     #[cfg(not(target_arch = "xtensa"))]
     {
@@ -1080,7 +1132,17 @@ pub fn set_bandwidth(bw: WifiBandwidth) {
     }
     #[cfg(target_arch = "xtensa")]
     {
-        let _ = bw;
+        let bw_val = bw as u8;
+        XTENSA_BANDWIDTH.store(bw_val, Ordering::SeqCst);
+        let chan = XTENSA_CHANNEL.load(Ordering::SeqCst);
+        with_mmio_rmw_lock(|| {
+            // JUSTIFICATION: Programs baseband channel filter width in libphy.
+            // SAFETY: `chan` is within `1..=14` and `bw_val` is `0` or `1`,
+            // serialized under `with_mmio_rmw_lock`.
+            unsafe {
+                phy_chan_filt_set(chan, bw_val);
+            }
+        });
     }
 }
 
@@ -1578,6 +1640,27 @@ mod tests {
         assert_ne!(store.stored, Some(seed));
 
         drop(session);
+        host_mock_reset();
+    }
+
+    #[test]
+    fn ht40_sgi_minstrel_wmm_phy_switch_channel() {
+        let _guard = lock_host_phy();
+        host_mock_reset();
+
+        phy_switch_channel(6, HtSecondaryOffset::Above).expect("ht40 above");
+        let snap = host_mock_snapshot();
+        assert_eq!(snap.channel, 6);
+        assert_eq!(snap.bandwidth, WifiBandwidth::Ht40);
+
+        phy_switch_channel(11, HtSecondaryOffset::Below).expect("ht40 below");
+        assert_eq!(host_mock_snapshot().channel, 11);
+        assert_eq!(host_mock_snapshot().bandwidth, WifiBandwidth::Ht40);
+
+        phy_switch_channel(1, HtSecondaryOffset::None).expect("ht20");
+        assert_eq!(host_mock_snapshot().channel, 1);
+        assert_eq!(host_mock_snapshot().bandwidth, WifiBandwidth::Ht20);
+
         host_mock_reset();
     }
 }

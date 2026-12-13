@@ -183,6 +183,12 @@ pub struct BeaconInfo<'a> {
     pub ht_mcs_mask: u8,
     /// True if the AP advertises Short GI for 20 MHz (bit 5 of HT Capabilities Info).
     pub ht_sgi_20: bool,
+    /// True if the AP advertises 40 MHz channel width (HT40).
+    pub ht_40mhz: bool,
+    /// True if the AP advertises Short GI for 40 MHz (bit 6 of HT Capabilities Info).
+    pub ht_sgi_40: bool,
+    /// Secondary channel offset from HT Operation IE (Tag 61).
+    pub ht_sec_offset: crate::phy_bridge::HtSecondaryOffset,
 }
 
 /// Action frame category and kind.
@@ -426,6 +432,9 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
     let mut ht_capable = false;
     let mut ht_mcs_mask: u8 = 0;
     let mut ht_sgi_20 = false;
+    let mut ht_40mhz = false;
+    let mut ht_sgi_40 = false;
+    let mut ht_sec_offset = crate::phy_bridge::HtSecondaryOffset::None;
 
     let mut pos = body_off + 12;
     while pos < mpdu.len() {
@@ -468,6 +477,10 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
                     ht_capable = true;
                     let ht_cap_info = u16::from_le_bytes([elem[2], elem[3]]);
                     ht_sgi_20 = (ht_cap_info & 0x0020) != 0;
+                    ht_sgi_40 = (ht_cap_info & 0x0040) != 0;
+                    if (ht_cap_info & 0x0002) != 0 {
+                        ht_40mhz = true;
+                    }
                     ht_mcs_mask = elem[5];
                 }
             }
@@ -478,9 +491,22 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
                 }
             }
             61 => {
-                // First-wins HT Operation primary channel (1..=14).
+                // First-wins HT Operation primary channel (1..=14) and secondary offset.
                 if ht_channel.is_none() && len >= 1 && (1..=14).contains(&elem[2]) {
                     ht_channel = Some(elem[2]);
+                }
+                if len >= 2 {
+                    let op_info_1 = elem[3];
+                    ht_sec_offset = match op_info_1 & 0x03 {
+                        1 => crate::phy_bridge::HtSecondaryOffset::Above,
+                        3 => crate::phy_bridge::HtSecondaryOffset::Below,
+                        _ => crate::phy_bridge::HtSecondaryOffset::None,
+                    };
+                    if (op_info_1 & 0x04) != 0
+                        && ht_sec_offset != crate::phy_bridge::HtSecondaryOffset::None
+                    {
+                        ht_40mhz = true;
+                    }
                 }
             }
             // First-wins Vendor Specific WPA IE (00:50:F2:01).
@@ -529,6 +555,9 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
         ht_capable,
         ht_mcs_mask,
         ht_sgi_20,
+        ht_40mhz,
+        ht_sgi_40,
+        ht_sec_offset,
     })
 }
 
@@ -1190,7 +1219,13 @@ fn validate_ccmp_tx_params(key_id: u8, pn: u64) -> Result<(), FrameError> {
 }
 
 #[inline]
-fn build_sta_qos_data_header(bssid: [u8; 6], sa: [u8; 6], da: [u8; 6], seq: u16) -> [u8; 26] {
+fn build_sta_qos_data_header_tid(
+    bssid: [u8; 6],
+    sa: [u8; 6],
+    da: [u8; 6],
+    seq: u16,
+    tid: u8,
+) -> [u8; 26] {
     let seq_ctrl = ((seq & 0x0FFF) << 4).to_le_bytes();
     let mut qos_header = [0u8; 26];
     // Type=2, Subtype=8 QoS Data, ToDS=1, Protected=1 -> 0x4188
@@ -1202,7 +1237,7 @@ fn build_sta_qos_data_header(bssid: [u8; 6], sa: [u8; 6], da: [u8; 6], seq: u16)
     qos_header[10..16].copy_from_slice(&sa); // Addr2: TA (STA MAC)
     qos_header[16..22].copy_from_slice(&da); // Addr3: DA
     qos_header[22..24].copy_from_slice(&seq_ctrl);
-    qos_header[24..26].copy_from_slice(&[0x00, 0x00]); // TID 0 (AC_BE)
+    qos_header[24..26].copy_from_slice(&[tid & 0x07, 0x00]);
     qos_header
 }
 
@@ -1233,20 +1268,20 @@ fn parse_eth_tx_parts(eth_frame: &[u8]) -> Result<(EthTxHeader, &[u8]), FrameErr
     Ok((EthTxHeader { da, sa, ethertype }, &eth_frame[14..]))
 }
 
-/// Encapsulates split Ethernet-II fields into an 802.11 Data MPDU, optionally
-/// encrypting directly with CCMP split-input without an intermediate plaintext
-/// buffer.
-pub(crate) fn eth_parts_to_80211_data(
+/// Encapsulates split Ethernet-II fields into an 802.11 Data MPDU with explicit
+/// WMM TID (`0..=7`), optionally encrypting directly with CCMP split-input.
+pub(crate) fn eth_parts_to_80211_data_tid(
     out_mpdu: &mut [u8],
     eth: EthTxHeader,
     eth_payload: &[u8],
     bssid: [u8; 6],
     seq: u16,
+    tid: u8,
     tx_key: Option<(&[u8; 16], u8, u64)>,
 ) -> Result<usize, FrameError> {
     if let Some((tk, key_id, pn)) = tx_key {
         validate_ccmp_tx_params(key_id, pn)?;
-        let qos_header = build_sta_qos_data_header(bssid, eth.sa, eth.da, seq);
+        let qos_header = build_sta_qos_data_header_tid(bssid, eth.sa, eth.da, seq, tid);
         let llc_snap = build_llc_snap(eth.ethertype);
         ccmp_encrypt_mpdu_split(
             tk,
@@ -1263,40 +1298,45 @@ pub(crate) fn eth_parts_to_80211_data(
         })
     } else {
         let seq_ctrl = ((seq & 0x0FFF) << 4).to_le_bytes();
-        let mut mac_header = [0u8; 24];
-        // Frame Control: Type=2 (Data), Subtype=0, ToDS=1 -> 0x0108
-        mac_header[0] = 0x08;
-        mac_header[1] = 0x01;
-        mac_header[2] = 0x00;
-        mac_header[3] = 0x00;
-        mac_header[4..10].copy_from_slice(&bssid); // Addr1: RA (BSSID)
-        mac_header[10..16].copy_from_slice(&eth.sa); // Addr2: TA (STA MAC)
-        mac_header[16..22].copy_from_slice(&eth.da); // Addr3: DA
-        mac_header[22..24].copy_from_slice(&seq_ctrl);
-
         let llc_snap = build_llc_snap(eth.ethertype);
-        let total_len = 32usize
-            .checked_add(eth_payload.len())
+        let is_qos = (tid & 0x07) != 0;
+        let hdr_len = if is_qos { 26usize } else { 24usize };
+        let total_len = hdr_len
+            .checked_add(8)
+            .and_then(|v| v.checked_add(eth_payload.len()))
             .ok_or(FrameError::BufferTooSmall)?;
         if out_mpdu.len() < total_len {
             return Err(FrameError::BufferTooSmall);
         }
-        out_mpdu[0..24].copy_from_slice(&mac_header);
-        out_mpdu[24..32].copy_from_slice(&llc_snap);
-        out_mpdu[32..total_len].copy_from_slice(eth_payload);
+        out_mpdu[0] = if is_qos { 0x88 } else { 0x08 };
+        out_mpdu[1] = 0x01; // ToDS=1
+        out_mpdu[2] = 0x00;
+        out_mpdu[3] = 0x00;
+        out_mpdu[4..10].copy_from_slice(&bssid);
+        out_mpdu[10..16].copy_from_slice(&eth.sa);
+        out_mpdu[16..22].copy_from_slice(&eth.da);
+        out_mpdu[22..24].copy_from_slice(&seq_ctrl);
+        if is_qos {
+            out_mpdu[24] = tid & 0x07;
+            out_mpdu[25] = 0x00;
+        }
+        out_mpdu[hdr_len..hdr_len + 8].copy_from_slice(&llc_snap);
+        out_mpdu[hdr_len + 8..total_len].copy_from_slice(eth_payload);
         Ok(total_len)
     }
 }
 
 /// Formats split Ethernet-II fields into a plaintext 802.11 QoS Data MPDU with
-/// an 8-byte CCMP IV header and 8 trailing zero MIC placeholder bytes for
-/// hardware CCMP TX encryption (`MicState::Short`).
-pub(crate) fn eth_parts_to_80211_data_hw_ccmp(
+/// explicit WMM TID (`0..=7`), an 8-byte CCMP IV header, and 8 trailing zero MIC
+/// placeholder bytes for hardware CCMP TX encryption (`MicState::Short`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eth_parts_to_80211_data_hw_ccmp_tid(
     out_mpdu: &mut [u8],
     eth: EthTxHeader,
     eth_payload: &[u8],
     bssid: [u8; 6],
     seq: u16,
+    tid: u8,
     key_id: u8,
     pn: u64,
 ) -> Result<usize, FrameError> {
@@ -1310,7 +1350,7 @@ pub(crate) fn eth_parts_to_80211_data_hw_ccmp(
         return Err(FrameError::BufferTooSmall);
     }
 
-    let qos_header = build_sta_qos_data_header(bssid, eth.sa, eth.da, seq);
+    let qos_header = build_sta_qos_data_header_tid(bssid, eth.sa, eth.da, seq, tid);
     let llc_snap = build_llc_snap(eth.ethertype);
     let pn_bytes = pn.to_le_bytes();
     let ccmp_iv: [u8; 8] = [
@@ -1332,6 +1372,20 @@ pub(crate) fn eth_parts_to_80211_data_hw_ccmp(
     Ok(total_len)
 }
 
+/// Encapsulates Ethernet-II into 802.11 Data MPDU with explicit WMM TID (`0..=7`),
+/// optionally with CCMP.
+pub fn eth_to_80211_data_tid(
+    out_mpdu: &mut [u8],
+    eth_frame: &[u8],
+    bssid: [u8; 6],
+    seq: u16,
+    tid: u8,
+    tx_key: Option<(&[u8; 16], u8, u64)>,
+) -> Result<usize, FrameError> {
+    let (hdr, eth_payload) = parse_eth_tx_parts(eth_frame)?;
+    eth_parts_to_80211_data_tid(out_mpdu, hdr, eth_payload, bssid, seq, tid, tx_key)
+}
+
 /// Encapsulates Ethernet-II into 802.11 Data MPDU, optionally with CCMP.
 pub fn eth_to_80211_data(
     out_mpdu: &mut [u8],
@@ -1340,8 +1394,26 @@ pub fn eth_to_80211_data(
     seq: u16,
     tx_key: Option<(&[u8; 16], u8, u64)>,
 ) -> Result<usize, FrameError> {
-    let (hdr, eth_payload) = parse_eth_tx_parts(eth_frame)?;
-    eth_parts_to_80211_data(out_mpdu, hdr, eth_payload, bssid, seq, tx_key)
+    eth_to_80211_data_tid(out_mpdu, eth_frame, bssid, seq, 0, tx_key)
+}
+
+/// Encapsulates an Ethernet-II frame into an 802.11 QoS Data MPDU prepared for
+/// hardware CCMP encryption (`26B` QoS header + `8B` CCMP IV + plaintext `8B`
+/// LLC/SNAP + payload + `8B` zero MIC placeholder) with explicit WMM TID (`0..=7`).
+#[allow(clippy::too_many_arguments)]
+pub fn eth_to_80211_data_hw_ccmp_tid(
+    out: &mut [u8],
+    eth: &[u8],
+    bssid: &[u8; 6],
+    src_mac: &[u8; 6],
+    seq: u16,
+    tid: u8,
+    key_id: u8,
+    pn: u64,
+) -> Result<usize, FrameError> {
+    let (mut hdr, eth_payload) = parse_eth_tx_parts(eth)?;
+    hdr.sa = *src_mac;
+    eth_parts_to_80211_data_hw_ccmp_tid(out, hdr, eth_payload, *bssid, seq, tid, key_id, pn)
 }
 
 /// Encapsulates an Ethernet-II frame into an 802.11 QoS Data MPDU prepared for
@@ -1356,9 +1428,7 @@ pub fn eth_to_80211_data_hw_ccmp(
     key_id: u8,
     pn: u64,
 ) -> Result<usize, FrameError> {
-    let (mut hdr, eth_payload) = parse_eth_tx_parts(eth)?;
-    hdr.sa = *src_mac;
-    eth_parts_to_80211_data_hw_ccmp(out, hdr, eth_payload, *bssid, seq, key_id, pn)
+    eth_to_80211_data_hw_ccmp_tid(out, eth, bssid, src_mac, seq, 0, key_id, pn)
 }
 
 /// Decapsulates an 802.11 Data MPDU into an Ethernet-II frame or EAPOL packet.
@@ -1729,6 +1799,102 @@ pub fn build_beacon(
     Ok(pos)
 }
 
+/// WMM Parameter Element (Tag 221, OUI 00:50:F2:02, Subtype 1 = WMM Parameter).
+pub const WMM_PARAM_IE: [u8; 26] = [
+    0xDD, 24, // Tag 221, Len 24
+    0x00, 0x50, 0xF2, 0x02, // WMM OUI + Type 2
+    0x01, 0x01, 0x80, 0x00, // Subtype 1 (Param), Version 1, QoS Info (U-APSD), Reserved
+    0x03, 0xA4, 0x00, 0x00, // AC_BE: AIFSN=3, ECWmin=4, ECWmax=10, TXOP=0
+    0x27, 0xA4, 0x00, 0x00, // AC_BK: AIFSN=7, ECWmin=4, ECWmax=10, TXOP=0
+    0x42, 0x43, 0x5E, 0x00, // AC_VI: AIFSN=2, ECWmin=3, ECWmax=4, TXOP=94 (3008 us)
+    0x62, 0x32, 0x2F, 0x00, // AC_VO: AIFSN=2, ECWmin=2, ECWmax=3, TXOP=47 (1504 us)
+];
+
+/// Appends HT Capabilities (Tag 45), HT Operation (Tag 61), and WMM Parameter
+/// IE (Tag 221) to `out` starting at `pos`.
+pub fn append_ht_wmm_ies(
+    out: &mut [u8],
+    pos: usize,
+    channel: u8,
+    ht40: bool,
+    sec_offset: crate::phy_bridge::HtSecondaryOffset,
+) -> Result<usize, FrameError> {
+    let needed = HT_CAPABILITIES_IE.len() + 24 + WMM_PARAM_IE.len();
+    if out.len() < pos.saturating_add(needed) {
+        return Err(FrameError::BufferTooSmall);
+    }
+    let mut ht_cap = HT_CAPABILITIES_IE;
+    if ht40 && sec_offset != crate::phy_bridge::HtSecondaryOffset::None {
+        // Set Supported Channel Width (bit 1 = 0x02) and SGI40 (bit 6 = 0x40).
+        ht_cap[2] |= 0x42;
+    }
+    out[pos..pos + ht_cap.len()].copy_from_slice(&ht_cap);
+    let mut p = pos + ht_cap.len();
+
+    // HT Operation IE (Tag 61, Len 22).
+    out[p..p + 24].fill(0);
+    out[p] = 61;
+    out[p + 1] = 22;
+    out[p + 2] = channel;
+    let sec_bits = match sec_offset {
+        crate::phy_bridge::HtSecondaryOffset::None => 0x00,
+        crate::phy_bridge::HtSecondaryOffset::Above => 0x01 | if ht40 { 0x04 } else { 0x00 },
+        crate::phy_bridge::HtSecondaryOffset::Below => 0x03 | if ht40 { 0x04 } else { 0x00 },
+    };
+    out[p + 3] = sec_bits;
+    p += 24;
+
+    out[p..p + WMM_PARAM_IE.len()].copy_from_slice(&WMM_PARAM_IE);
+    p += WMM_PARAM_IE.len();
+    Ok(p)
+}
+
+/// Builds a SoftAP 802.11 Beacon frame with HT Capabilities (Tag 45),
+/// HT Operation (Tag 61), and WMM Parameter IE.
+#[allow(clippy::too_many_arguments)]
+pub fn build_beacon_ht_wmm(
+    bssid: &[u8; 6],
+    ssid: &[u8],
+    channel: u8,
+    interval_tu: u16,
+    timestamp_us: u64,
+    seq: u16,
+    ht40: bool,
+    sec_offset: crate::phy_bridge::HtSecondaryOffset,
+    out: &mut [u8],
+) -> Result<usize, FrameError> {
+    let base_len = build_beacon(bssid, ssid, channel, interval_tu, timestamp_us, seq, out)?;
+    append_ht_wmm_ies(out, base_len, channel, ht40, sec_offset)
+}
+
+/// Builds a SoftAP 802.11 Probe Response frame with HT Capabilities (Tag 45),
+/// HT Operation (Tag 61), and WMM Parameter IE.
+#[allow(clippy::too_many_arguments)]
+pub fn build_probe_resp_ht_wmm(
+    da: &[u8; 6],
+    bssid: &[u8; 6],
+    ssid: &[u8],
+    channel: u8,
+    interval_tu: u16,
+    timestamp_us: u64,
+    seq: u16,
+    ht40: bool,
+    sec_offset: crate::phy_bridge::HtSecondaryOffset,
+    out: &mut [u8],
+) -> Result<usize, FrameError> {
+    let base_len = build_probe_resp(
+        da,
+        bssid,
+        ssid,
+        channel,
+        interval_tu,
+        timestamp_us,
+        seq,
+        out,
+    )?;
+    append_ht_wmm_ies(out, base_len, channel, ht40, sec_offset)
+}
+
 /// Builds an Open SoftAP 802.11 Probe Response management frame (Subtype 5).
 #[allow(clippy::too_many_arguments)]
 pub fn build_probe_resp(
@@ -1966,6 +2132,48 @@ pub fn build_ap_deauth(
     write_ap_mgmt_header(out, 0xC0, da, bssid, seq);
     out[24..26].copy_from_slice(&reason_code.to_le_bytes());
     Ok(TOTAL_LEN)
+}
+
+/// Encapsulates an Ethernet-II frame into an unencrypted AP 802.11 QoS Data MPDU
+/// (`ToDS = 0`, `FromDS = 1`) with explicit WMM TID (`0..=7`).
+pub fn ap_eth_to_80211_qos_data(
+    eth_frame: &[u8],
+    bssid: &[u8; 6],
+    seq: u16,
+    tid: u8,
+    out: &mut [u8],
+) -> Result<usize, FrameError> {
+    if eth_frame.len() < 14 {
+        return Err(FrameError::InvalidPayload);
+    }
+    let da = &eth_frame[0..6];
+    let sa = &eth_frame[6..12];
+    let ethertype = &eth_frame[12..14];
+    let eth_payload = &eth_frame[14..];
+
+    let total_len = 34usize
+        .checked_add(eth_payload.len())
+        .ok_or(FrameError::BufferTooSmall)?;
+    if out.len() < total_len {
+        return Err(FrameError::BufferTooSmall);
+    }
+
+    // Frame Control: Type=Data(2), Subtype=8 (QoS Data), ToDS=0, FromDS=1, Protected=0.
+    out[0] = 0x88;
+    out[1] = 0x02;
+    out[2] = 0x00;
+    out[3] = 0x00;
+    out[4..10].copy_from_slice(da);
+    out[10..16].copy_from_slice(bssid);
+    out[16..22].copy_from_slice(sa);
+    out[22..24].copy_from_slice(&((seq & 0x0FFF) << 4).to_le_bytes());
+    out[24] = tid & 0x07;
+    out[25] = 0x00;
+
+    out[26..32].copy_from_slice(&AP_LLC_SNAP_HDR);
+    out[32..34].copy_from_slice(ethertype);
+    out[34..total_len].copy_from_slice(eth_payload);
+    Ok(total_len)
 }
 
 /// Encapsulates an Ethernet-II frame into an unencrypted AP 802.11 Data MPDU
@@ -3634,6 +3842,51 @@ mod tests {
         assert_eq!(
             build_ps_poll(&mut ps_poll, bssid, sta, 2008),
             Err(FrameError::InvalidPayload)
+        );
+    }
+
+    #[test]
+    fn ht40_sgi_minstrel_wmm_ipv6_ef_tid6_and_softap_beacons() {
+        // IPv6 EF (DSCP 46 => Traffic Class 0xB8) -> TID 6 (AC_VO) in QoS Control byte 0.
+        let mut eth_ipv6 = [0u8; 64];
+        eth_ipv6[0..6].copy_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        eth_ipv6[6..12].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+        eth_ipv6[12..14].copy_from_slice(&[0x86, 0xDD]); // IPv6
+        eth_ipv6[14] = 0x6B; // version=6, TC[7:4]=0xB
+        eth_ipv6[15] = 0x80; // TC[3:0]=0x8 => TC=0xB8 (DSCP=46 EF)
+
+        let tid = crate::rate_ctrl::classify_eth_wmm_tid(&eth_ipv6);
+        assert_eq!(tid, 6);
+
+        let bssid = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let tk = [0x11u8; 16];
+        let mut mpdu = [0u8; 256];
+        let len = eth_to_80211_data_tid(&mut mpdu, &eth_ipv6, bssid, 10, tid, Some((&tk, 0, 1)))
+            .expect("qos data tid6");
+        assert!(len > 34);
+        assert_eq!(mpdu[0] & 0xF0, 0x80); // QoS Data subtype
+        assert_eq!(mpdu[24] & 0x07, 6); // TID 6 in QoS Control byte 0
+
+        // SoftAP beacon with HT Capabilities (Tag 45), HT Operation (Tag 61), and WMM Parameter IE.
+        let mut bcn = [0u8; 256];
+        let bcn_len = build_beacon_ht_wmm(
+            &bssid,
+            b"ESP32-HT40",
+            6,
+            100,
+            1000,
+            1,
+            true,
+            crate::phy_bridge::HtSecondaryOffset::Above,
+            &mut bcn,
+        )
+        .expect("beacon ht wmm");
+        let info = parse_beacon_or_probe_resp(&bcn[..bcn_len], -40).expect("parse beacon");
+        assert!(info.ht_capable);
+        assert!(info.ht_40mhz);
+        assert_eq!(
+            info.ht_sec_offset,
+            crate::phy_bridge::HtSecondaryOffset::Above
         );
     }
 }

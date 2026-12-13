@@ -18,9 +18,9 @@ use crate::frames_80211::build_null_data_keepalive;
 use crate::frames_80211::build_open_auth_req;
 use crate::frames_80211::build_probe_req;
 use crate::frames_80211::build_ps_poll;
-use crate::frames_80211::eth_parts_to_80211_data;
-use crate::frames_80211::eth_to_80211_data;
-use crate::frames_80211::eth_to_80211_data_hw_ccmp;
+use crate::frames_80211::eth_parts_to_80211_data_tid;
+use crate::frames_80211::eth_to_80211_data_hw_ccmp_tid;
+use crate::frames_80211::eth_to_80211_data_tid;
 use crate::frames_80211::parse_80211_header;
 use crate::frames_80211::parse_addba_req;
 use crate::frames_80211::parse_addba_resp;
@@ -44,7 +44,12 @@ use crate::frames_80211::RxDecapSlice;
 use crate::frames_80211::MAX_CCMP_PN;
 use crate::lmac_mmio::LmacError;
 use crate::lmac_mmio::TxCrypto;
+use crate::phy_bridge::phy_switch_channel;
+use crate::phy_bridge::set_bandwidth;
+use crate::phy_bridge::HtSecondaryOffset;
 use crate::phy_bridge::PhyBridgeError;
+use crate::phy_bridge::WifiBandwidth;
+use crate::rate_ctrl::classify_eth_wmm_tid;
 use crate::rate_ctrl::next_sta_data_fallback_rate_clamped;
 use crate::rate_ctrl::RateController;
 use crate::regs::WifiPhyRate;
@@ -276,6 +281,14 @@ pub struct ScanCandidate {
     pub ht_capable: bool,
     /// AP-advertised 802.11n Rx MCS 0..=7 bitmask.
     pub ht_mcs_mask: u8,
+    /// Whether the AP advertised 20 MHz Short GI.
+    pub ht_sgi_20: bool,
+    /// Whether the AP advertised 40 MHz (HT40) support.
+    pub ht_40mhz: bool,
+    /// Whether the AP advertised 40 MHz Short GI.
+    pub ht_sgi_40: bool,
+    /// Secondary channel offset from HT Operation IE (Tag 61).
+    pub ht_sec_offset: HtSecondaryOffset,
 }
 
 const EMPTY_CANDIDATE: ScanCandidate = ScanCandidate {
@@ -293,6 +306,10 @@ const EMPTY_CANDIDATE: ScanCandidate = ScanCandidate {
     supported_rates_mask: 0,
     ht_capable: false,
     ht_mcs_mask: 0,
+    ht_sgi_20: false,
+    ht_40mhz: false,
+    ht_sgi_40: false,
+    ht_sec_offset: HtSecondaryOffset::None,
 };
 
 /// Hardware transmit sink and environment interface.
@@ -398,6 +415,7 @@ pub struct StaMacCore {
     wpa: WpaStaStateMachine,
     current_channel: u8,
     seq_num: u16,
+    tid_seq_num: [u16; 8],
     candidates: [ScanCandidate; MAX_SCAN_CANDIDATES],
     candidate_count: usize,
     failed_bssids: [[u8; 6]; MAX_FAILED_BSSIDS],
@@ -471,6 +489,7 @@ impl StaMacCore {
                 wpa: _,
                 current_channel: _,
                 seq_num: _,
+                tid_seq_num: _,
                 candidates: _,
                 candidate_count: _,
                 failed_bssids: _,
@@ -539,6 +558,7 @@ impl StaMacCore {
             core::ptr::addr_of_mut!((*ptr).wpa).write(WpaStaStateMachine::new());
             core::ptr::addr_of_mut!((*ptr).current_channel).write(1);
             core::ptr::addr_of_mut!((*ptr).seq_num).write(0);
+            core::ptr::addr_of_mut!((*ptr).tid_seq_num).write([0u16; 8]);
             let cands_ptr = core::ptr::addr_of_mut!((*ptr).candidates).cast::<ScanCandidate>();
             let mut i = 0;
             while i < MAX_SCAN_CANDIDATES {
@@ -612,6 +632,7 @@ impl StaMacCore {
             wpa: WpaStaStateMachine::new(),
             current_channel: 1,
             seq_num: 0,
+            tid_seq_num: [0u16; 8],
             candidates: [EMPTY_CANDIDATE; MAX_SCAN_CANDIDATES],
             candidate_count: 0,
             failed_bssids: [[0u8; 6]; MAX_FAILED_BSSIDS],
@@ -684,6 +705,7 @@ impl StaMacCore {
         self.wpa.reset();
         self.current_channel = 1;
         self.seq_num = 0;
+        self.tid_seq_num = [0u16; 8];
         self.candidates.fill(EMPTY_CANDIDATE);
         self.candidate_count = 0;
         self.failed_bssids.fill([0u8; 6]);
@@ -1275,6 +1297,15 @@ impl StaMacCore {
         now_ms: u64,
         sink: &mut dyn StaTxSink,
     ) -> Result<([u8; 6], u64, u16), StaError> {
+        self.begin_staged_eth_tx_tid(0, now_ms, sink)
+    }
+
+    pub(crate) fn begin_staged_eth_tx_tid(
+        &mut self,
+        tid: u8,
+        now_ms: u64,
+        sink: &mut dyn StaTxSink,
+    ) -> Result<([u8; 6], u64, u16), StaError> {
         if self.state != StaState::Connected {
             return Err(StaError::NotConnected);
         }
@@ -1283,7 +1314,7 @@ impl StaMacCore {
             return Err(StaError::NotConnected);
         }
         let pn = self.allocate_ptk_tx_pn(now_ms, sink)?;
-        let seq = self.next_seq();
+        let seq = self.next_tid_seq(tid);
         Ok((bssid, pn, seq))
     }
 
@@ -1292,14 +1323,15 @@ impl StaMacCore {
         ptk: Option<&[u8; 16]>,
         sta_mac: &[u8; 6],
         (bssid, pn, seq): ([u8; 6], u64, u16),
+        tid: u8,
         eth_frame: &[u8],
         out_mpdu: &mut [u8],
     ) -> Result<usize, StaError> {
         let tk = ptk.ok_or(StaError::NotConnected)?;
         let len = if use_hw_ccmp_tx {
-            eth_to_80211_data_hw_ccmp(out_mpdu, eth_frame, &bssid, sta_mac, seq, 0, pn)?
+            eth_to_80211_data_hw_ccmp_tid(out_mpdu, eth_frame, &bssid, sta_mac, seq, tid, 0, pn)?
         } else {
-            eth_to_80211_data(out_mpdu, eth_frame, bssid, seq, Some((tk, 0u8, pn)))?
+            eth_to_80211_data_tid(out_mpdu, eth_frame, bssid, seq, tid, Some((tk, 0u8, pn)))?
         };
         Ok(len)
     }
@@ -1316,11 +1348,13 @@ impl StaMacCore {
             return Err(StaError::NotConnected);
         }
         let eth_frame = self.tx_buf.get(..eth_len).ok_or(StaError::BufferTooSmall)?;
+        let tid = classify_eth_wmm_tid(eth_frame);
         Self::encode_eth_mpdu_into(
             self.use_hw_ccmp_tx,
             self.ptk.as_ref(),
             &self.sta_mac,
             (bssid, pn, seq),
+            tid,
             eth_frame,
             out_mpdu,
         )
@@ -1348,13 +1382,15 @@ impl StaMacCore {
         now_ms: u64,
         sink: &mut dyn StaTxSink,
     ) -> Result<(), StaError> {
-        let (bssid, pn, seq) = self.begin_staged_eth_tx(now_ms, sink)?;
+        let tid = classify_eth_wmm_tid(eth_frame);
+        let (bssid, pn, seq) = self.begin_staged_eth_tx_tid(tid, now_ms, sink)?;
         let tx_crypto = self.data_tx_crypto();
         let len = Self::encode_eth_mpdu_into(
             self.use_hw_ccmp_tx,
             self.ptk.as_ref(),
             &self.sta_mac,
             (bssid, pn, seq),
+            tid,
             eth_frame,
             &mut self.tx_buf,
         )?;
@@ -1365,6 +1401,7 @@ impl StaMacCore {
         loop {
             match sink.send_mpdu_with_crypto(&self.tx_buf[..len], rate, true, tx_crypto, now_ms) {
                 Ok(()) => {
+                    self.rate_ctrl.record_minstrel_sample(rate, true);
                     res = Ok(());
                     break;
                 }
@@ -1373,6 +1410,7 @@ impl StaMacCore {
                     break;
                 }
                 Err(e) => {
+                    self.rate_ctrl.record_minstrel_sample(rate, false);
                     let Some(next_rate) = next_sta_data_fallback_rate_clamped(rate, supported_mask)
                     else {
                         res = Err(e);
@@ -1659,6 +1697,16 @@ impl StaMacCore {
                                 self.aid = aid;
                                 self.rate_ctrl
                                     .set_ht_capable(cand.ht_capable, cand.ht_mcs_mask);
+                                self.rate_ctrl.set_ht_options(
+                                    cand.ht_sgi_20,
+                                    cand.ht_sgi_40,
+                                    cand.ht_40mhz && cand.ht_sec_offset != HtSecondaryOffset::None,
+                                );
+                                if cand.ht_40mhz && cand.ht_sec_offset != HtSecondaryOffset::None {
+                                    let _ = phy_switch_channel(cand.channel, cand.ht_sec_offset);
+                                } else {
+                                    set_bandwidth(WifiBandwidth::Ht20);
+                                }
                                 sink.on_associated_bssid(cand.bssid)?;
                                 self.state = StaState::FourWayWait;
                                 self.state_entered_ms = now_ms;
@@ -1829,6 +1877,10 @@ impl StaMacCore {
             supported_rates_mask: info.supported_rates_mask,
             ht_capable: info.ht_capable,
             ht_mcs_mask: info.ht_mcs_mask,
+            ht_sgi_20: info.ht_sgi_20,
+            ht_40mhz: info.ht_40mhz,
+            ht_sgi_40: info.ht_sgi_40,
+            ht_sec_offset: info.ht_sec_offset,
         };
 
         let mut existing_idx = None;
@@ -2100,7 +2152,7 @@ impl StaMacCore {
                     (Some(ref tk), Some(pn)) => Some((tk, 0u8, pn)),
                     _ => None,
                 };
-                let mpdu_len = eth_parts_to_80211_data(
+                let mpdu_len = eth_parts_to_80211_data_tid(
                     &mut self.tx_buf,
                     EthTxHeader {
                         da: bssid,
@@ -2110,6 +2162,7 @@ impl StaMacCore {
                     &txf.data[..txf.len],
                     bssid,
                     seq,
+                    0,
                     tx_key,
                 )?;
                 let send_res = sink.send_mpdu(
@@ -2355,6 +2408,13 @@ impl StaMacCore {
         s
     }
 
+    pub(crate) fn next_tid_seq(&mut self, tid: u8) -> u16 {
+        let idx = usize::from(tid & 0x07);
+        let s = self.tid_seq_num[idx];
+        self.tid_seq_num[idx] = (s + 1) & 0x0FFF;
+        s
+    }
+
     #[cfg(test)]
     pub(crate) fn force_open_connected_for_test(&mut self, bssid: [u8; 6]) {
         self.state = StaState::Connected;
@@ -2376,6 +2436,10 @@ impl StaMacCore {
             supported_rates_mask: 0x00FF,
             ht_capable: false,
             ht_mcs_mask: 0,
+            ht_sgi_20: false,
+            ht_40mhz: false,
+            ht_sgi_40: false,
+            ht_sec_offset: HtSecondaryOffset::None,
         });
     }
 
@@ -4011,5 +4075,73 @@ mod tests {
             u16::from_le_bytes([sink.last_buf[2], sink.last_buf[3]]),
             0xC010
         );
+    }
+
+    #[test]
+    fn ht40_sgi_minstrel_wmm_sta_per_tid_seq_num() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+        let mut fsm = StaMacCore::new(sta_mac);
+        fsm.force_open_connected_for_test(bssid);
+
+        struct LocalTxSink {
+            last_buf: [u8; 256],
+        }
+        impl StaTxSink for LocalTxSink {
+            fn send_mpdu(
+                &mut self,
+                mpdu: &[u8],
+                _rate: WifiPhyRate,
+                _wait_ack: bool,
+                _now_ms: u64,
+            ) -> Result<(), StaError> {
+                let n = mpdu.len().min(self.last_buf.len());
+                self.last_buf[..n].copy_from_slice(&mpdu[..n]);
+                Ok(())
+            }
+            fn on_channel_switch(&mut self, _channel: u8) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_scan_rx_policy(&mut self) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_associated_bssid(&mut self, _bssid: [u8; 6]) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn hw_random_u32(&mut self) -> Result<u32, StaError> {
+                Ok(0x1234_5678)
+            }
+        }
+        let mut sink = LocalTxSink {
+            last_buf: [0u8; 256],
+        };
+        let mut eth_vo = [0u8; 64];
+        eth_vo[0..6].copy_from_slice(&[0xFF; 6]);
+        eth_vo[6..12].copy_from_slice(&sta_mac);
+        eth_vo[12..14].copy_from_slice(&[0x86, 0xDD]);
+        eth_vo[14] = 0x6B;
+        eth_vo[15] = 0x80; // IPv6 EF => TID 6
+
+        let mut eth_be = [0u8; 64];
+        eth_be[0..6].copy_from_slice(&[0xFF; 6]);
+        eth_be[6..12].copy_from_slice(&sta_mac);
+        eth_be[12..14].copy_from_slice(&[0x08, 0x00]);
+        eth_be[14] = 0x45; // IPv4 BE => TID 0
+
+        fsm.transmit_eth(&eth_vo, 100, &mut sink).expect("tx vo 1");
+        let seq_vo_0 = u16::from_le_bytes([sink.last_buf[22], sink.last_buf[23]]) >> 4;
+        fsm.transmit_eth(&eth_vo, 101, &mut sink).expect("tx vo 2");
+        let seq_vo_1 = u16::from_le_bytes([sink.last_buf[22], sink.last_buf[23]]) >> 4;
+        fsm.transmit_eth(&eth_be, 102, &mut sink).expect("tx be 1");
+        let seq_be_0 = u16::from_le_bytes([sink.last_buf[22], sink.last_buf[23]]) >> 4;
+
+        assert_eq!(seq_vo_0, 0);
+        assert_eq!(seq_vo_1, 1);
+        assert_eq!(seq_be_0, 0); // Independent per-TID 12-bit seq_num[8]
+
+        crate::phy_bridge::host_mock_reset();
     }
 }

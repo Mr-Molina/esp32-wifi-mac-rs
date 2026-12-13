@@ -991,6 +991,7 @@ pub struct LmacHal<B: WifiMmioBus> {
     last_raw_rng: u32,
     multicast_filter: MulticastFilterTable,
     tbtt_target_tsf_us: Option<u64>,
+    ht40_enabled: bool,
 }
 
 impl<B: WifiMmioBus> LmacHal<B> {
@@ -1007,7 +1008,21 @@ impl<B: WifiMmioBus> LmacHal<B> {
             last_raw_rng: 0,
             multicast_filter: MulticastFilterTable::new(),
             tbtt_target_tsf_us: None,
+            ht40_enabled: false,
         }
+    }
+
+    /// Enables or disables 40 MHz (HT40) TX PLCP/HT-SIG bandwidth signaling.
+    #[inline]
+    pub fn set_ht40(&mut self, enable: bool) {
+        self.ht40_enabled = enable;
+    }
+
+    /// Returns `true` if 40 MHz (HT40) TX bandwidth signaling is enabled.
+    #[inline]
+    #[must_use]
+    pub const fn is_ht40(&self) -> bool {
+        self.ht40_enabled
     }
 
     /// Returns `true` if [`Self::init_mac`] succeeded and [`Self::deinit_mac`]
@@ -2206,7 +2221,13 @@ impl<B: WifiMmioBus> LmacHal<B> {
         }
         // M-073: Validate alignment and ESP32 internal DRAM bounds on Xtensa.
         validate_dma_desc_addr(desc_addr)?;
-        let plcp1 = build_tx_plcp1(mpdu_len, rate, tx_crypto, vif as u8, !rate.is_ofdm())?;
+        let plcp1 = build_tx_plcp1(
+            mpdu_len,
+            rate,
+            tx_crypto,
+            vif as u8,
+            self.ht40_enabled || !rate.is_ofdm(),
+        )?;
 
         // 1. Program EDCA transmission timeout & WMM parameters for `slot`.
         self.configure_edca_slot(slot, regs::EdcaParams::for_slot(slot), 10);
@@ -2238,8 +2259,14 @@ impl<B: WifiMmioBus> LmacHal<B> {
             } else {
                 0
             };
+            let cbw40_htsig = if self.ht40_enabled {
+                regs::TX_HTSIG1_CBW40
+            } else {
+                0
+            };
             let htsig1 = regs::TX_HTSIG1_FIXED
                 | agg_htsig
+                | cbw40_htsig
                 | sgi_htsig
                 | ((psdu_len & 0xFFFF) << 8)
                 | u32::from(rate.hw_code() & 0x07);

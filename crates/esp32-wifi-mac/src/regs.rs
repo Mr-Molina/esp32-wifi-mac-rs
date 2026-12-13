@@ -664,6 +664,8 @@ pub const TX_HTSIG2_REG: u32 = 0x3FF7_4264;
 /// Fixed `TX_HTSIG1_REG` bits [26:24]: HT-SIG2 smoothing | not-sounding |
 /// reserved.
 pub const TX_HTSIG1_FIXED: u32 = 0x0700_0000;
+/// `TX_HTSIG1_REG` bit 7 (`1 << 7`): HT-SIG1 CBW 20/40 (1 = 40 MHz).
+pub const TX_HTSIG1_CBW40: u32 = 1 << 7;
 /// `TX_HTSIG1_REG` bit 27 (`1 << 27`): HT-SIG2 A-MPDU Aggregation bit (verified from `libpp.a::mac_tx_set_htsig`).
 pub const TX_HTSIG1_AGGREGATION: u32 = 1 << 27;
 /// `TX_HTSIG1_REG` bit 31: HT-SIG2 short guard interval.

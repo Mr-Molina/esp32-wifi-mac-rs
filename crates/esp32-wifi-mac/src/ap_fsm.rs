@@ -31,7 +31,9 @@ use crate::ba_reorder::CcmpReplayWindow64;
 use crate::ba_reorder::RxBaSession;
 use crate::ba_reorder::BA_STALL_TIMEOUT_MS;
 use crate::frames_80211::ap_eth_to_80211_data;
+use crate::frames_80211::ap_eth_to_80211_qos_data;
 use crate::frames_80211::ap_rx_80211_data_to_eth;
+use crate::frames_80211::append_ht_wmm_ies;
 use crate::frames_80211::build_addba_req;
 use crate::frames_80211::build_addba_resp;
 use crate::frames_80211::build_ap_deauth;
@@ -53,6 +55,8 @@ use crate::frames_80211::parse_probe_req;
 use crate::frames_80211::FrameError;
 use crate::frames_80211::FrameType;
 use crate::lmac_mmio::LmacError;
+use crate::phy_bridge::HtSecondaryOffset;
+use crate::rate_ctrl::classify_eth_wmm_tid;
 use crate::rate_ctrl::RateController;
 use crate::regs::WifiPhyRate;
 
@@ -322,6 +326,7 @@ pub struct ApMacCore {
     config: ApConfig,
     clients: [Option<ApClient>; MAX_AP_CLIENTS],
     tx_seq: u16,
+    tid_seq_num: [u16; 8],
     last_beacon_ms: Option<u64>,
     last_probe_resp_ms: Option<u64>,
     last_activity_ms: u64,
@@ -398,6 +403,7 @@ impl ApMacCore {
                 config: _,
                 clients: _,
                 tx_seq: _,
+                tid_seq_num: _,
                 last_beacon_ms: _,
                 last_probe_resp_ms: _,
                 last_activity_ms: _,
@@ -424,6 +430,7 @@ impl ApMacCore {
             core::ptr::addr_of_mut!((*ptr).config).write(cfg);
             core::ptr::addr_of_mut!((*ptr).clients).write([EMPTY_CLIENT_SLOT; MAX_AP_CLIENTS]);
             core::ptr::addr_of_mut!((*ptr).tx_seq).write(0);
+            core::ptr::addr_of_mut!((*ptr).tid_seq_num).write([0u16; 8]);
             core::ptr::addr_of_mut!((*ptr).last_beacon_ms).write(None);
             core::ptr::addr_of_mut!((*ptr).last_probe_resp_ms).write(None);
             core::ptr::addr_of_mut!((*ptr).last_activity_ms).write(0);
@@ -452,6 +459,7 @@ impl ApMacCore {
             config: cfg,
             clients: [EMPTY_CLIENT_SLOT; MAX_AP_CLIENTS],
             tx_seq: 0,
+            tid_seq_num: [0u16; 8],
             last_beacon_ms: None,
             last_probe_resp_ms: None,
             last_activity_ms: 0,
@@ -517,7 +525,7 @@ impl ApMacCore {
         }
 
         let seq = self.next_seq();
-        let mut buf = [0u8; 192];
+        let mut buf = [0u8; 256];
         if let Ok(base_len) = build_beacon(
             &self.config.ap_mac,
             self.config.ssid_bytes(),
@@ -527,14 +535,23 @@ impl ApMacCore {
             seq,
             &mut buf,
         ) {
-            if let Some(len) = self.append_rsn_ie_if_wpa2(34, &mut buf, base_len) {
-                match sink.send_mpdu(&buf[..len], WifiPhyRate::Rate1mL, false) {
-                    Ok(()) => {
-                        self.stats.beacons_ok = self.stats.beacons_ok.saturating_add(1);
-                    }
-                    Err(err) => {
-                        self.stats.beacons_err = self.stats.beacons_err.saturating_add(1);
-                        self.record_tx_err(err);
+            let sec_offset = if self.config.channel <= 7 {
+                HtSecondaryOffset::Above
+            } else {
+                HtSecondaryOffset::Below
+            };
+            if let Some(rsn_end) = self.append_rsn_ie_if_wpa2(34, &mut buf, base_len) {
+                if let Ok(len) =
+                    append_ht_wmm_ies(&mut buf, rsn_end, self.config.channel, true, sec_offset)
+                {
+                    match sink.send_mpdu(&buf[..len], WifiPhyRate::Rate1mL, false) {
+                        Ok(()) => {
+                            self.stats.beacons_ok = self.stats.beacons_ok.saturating_add(1);
+                        }
+                        Err(err) => {
+                            self.stats.beacons_err = self.stats.beacons_err.saturating_add(1);
+                            self.record_tx_err(err);
+                        }
                     }
                 }
             }
@@ -678,13 +695,18 @@ impl ApMacCore {
             return Err(ApError::ClientNotAssociated);
         }
 
-        let seq = self.next_seq();
+        let tid = classify_eth_wmm_tid(eth_frame);
+        let seq = self.next_tid_seq(tid);
         if self.config.security == ApSecurity::Open {
-            let mpdu_len = ap_eth_to_80211_data(eth_frame, &self.config.ap_mac, seq, out_mpdu)?;
+            let mpdu_len = if tid != 0 {
+                ap_eth_to_80211_qos_data(eth_frame, &self.config.ap_mac, seq, tid, out_mpdu)?
+            } else {
+                ap_eth_to_80211_data(eth_frame, &self.config.ap_mac, seq, out_mpdu)?
+            };
             return Ok((mpdu_len, is_group));
         }
 
-        // WPA2-PSK: build 802.11 Data header (ToDS=0, FromDS=1, Protected=1) + CCMP-128.
+        // WPA2-PSK: build 802.11 Data/QoS-Data header (ToDS=0, FromDS=1, Protected=1) + CCMP-128.
         let payload = &eth_frame[14..];
         let pt_len = 8usize
             .checked_add(payload.len())
@@ -697,13 +719,17 @@ impl ApMacCore {
         pt[6..8].copy_from_slice(&eth_frame[12..14]);
         pt[8..pt_len].copy_from_slice(payload);
 
-        let mut hdr = [0u8; 24];
-        hdr[0] = 0x08;
+        let is_qos = tid != 0;
+        let mut hdr = [0u8; 26];
+        hdr[0] = if is_qos { 0x88 } else { 0x08 };
         hdr[1] = 0x42; // FromDS=1, Protected=1
         hdr[4..10].copy_from_slice(&da);
         hdr[10..16].copy_from_slice(&self.config.ap_mac);
         hdr[16..22].copy_from_slice(&eth_frame[6..12]);
         hdr[22..24].copy_from_slice(&((seq & 0x0FFF) << 4).to_le_bytes());
+        hdr[24] = tid & 0x07;
+        hdr[25] = 0x00;
+        let hdr_slice = if is_qos { &hdr[..26] } else { &hdr[..24] };
 
         let mpdu_len = if is_group {
             let pn = self.group_tx_pn;
@@ -712,7 +738,7 @@ impl ApMacCore {
                 &self.gtk,
                 self.gtk_key_id,
                 pn,
-                &hdr,
+                hdr_slice,
                 &pt[..pt_len],
                 out_mpdu,
             )
@@ -726,7 +752,7 @@ impl ApMacCore {
                 .ok_or(ApError::ClientNotAssociated)?;
             let pn = client.tx_pn;
             client.tx_pn = client.tx_pn.saturating_add(1);
-            ccmp_encrypt_mpdu(&client.ptk.tk, 0, pn, &hdr, &pt[..pt_len], out_mpdu)
+            ccmp_encrypt_mpdu(&client.ptk.tk, 0, pn, hdr_slice, &pt[..pt_len], out_mpdu)
                 .map_err(|_| ApError::BufferTooSmall)?
         };
         zeroize_bytes(&mut pt[..pt_len]);
@@ -776,6 +802,7 @@ impl ApMacCore {
             Err(_) => {
                 if let Some(client) = self.clients[slot_idx].as_mut() {
                     client.rate_ctrl.on_tx_failure();
+                    client.rate_ctrl.record_minstrel_sample(rate, false);
                 }
                 sink.send_mpdu(mpdu, WifiPhyRate::Rate1mL, true)
             }
@@ -869,7 +896,7 @@ impl ApMacCore {
         }
 
         let seq = self.next_seq();
-        let mut buf = [0u8; 192];
+        let mut buf = [0u8; 256];
         if let Ok(base_len) = build_probe_resp(
             &parsed.addr2,
             &self.config.ap_mac,
@@ -880,17 +907,26 @@ impl ApMacCore {
             seq,
             &mut buf,
         ) {
-            if let Some(len) = self.append_rsn_ie_if_wpa2(34, &mut buf, base_len) {
-                match sink.send_mpdu(&buf[..len], WifiPhyRate::Rate1mL, false) {
-                    Ok(()) => {
-                        self.stats.probe_resp_ok = self.stats.probe_resp_ok.saturating_add(1);
+            let sec_offset = if self.config.channel <= 7 {
+                HtSecondaryOffset::Above
+            } else {
+                HtSecondaryOffset::Below
+            };
+            if let Some(rsn_end) = self.append_rsn_ie_if_wpa2(34, &mut buf, base_len) {
+                if let Ok(len) =
+                    append_ht_wmm_ies(&mut buf, rsn_end, self.config.channel, true, sec_offset)
+                {
+                    match sink.send_mpdu(&buf[..len], WifiPhyRate::Rate1mL, false) {
+                        Ok(()) => {
+                            self.stats.probe_resp_ok = self.stats.probe_resp_ok.saturating_add(1);
+                        }
+                        Err(err) => {
+                            self.stats.probe_resp_err = self.stats.probe_resp_err.saturating_add(1);
+                            self.record_tx_err(err);
+                        }
                     }
-                    Err(err) => {
-                        self.stats.probe_resp_err = self.stats.probe_resp_err.saturating_add(1);
-                        self.record_tx_err(err);
-                    }
+                    self.last_probe_resp_ms = Some(now_ms);
                 }
-                self.last_probe_resp_ms = Some(now_ms);
             }
         }
     }
@@ -1554,6 +1590,13 @@ impl ApMacCore {
     fn next_seq(&mut self) -> u16 {
         let seq = self.tx_seq;
         self.tx_seq = self.tx_seq.wrapping_add(1) & 0x0FFF;
+        seq
+    }
+
+    fn next_tid_seq(&mut self, tid: u8) -> u16 {
+        let idx = usize::from(tid & 0x07);
+        let seq = self.tid_seq_num[idx];
+        self.tid_seq_num[idx] = seq.wrapping_add(1) & 0x0FFF;
         seq
     }
 
@@ -2384,5 +2427,26 @@ mod tests {
         sink.clear();
         ap.transmit_eth(&eth2, &mut sink).expect("sta2 untouched");
         assert_eq!(sink.rates[0], WifiPhyRate::Rate24m);
+    }
+
+    #[test]
+    fn ht40_sgi_minstrel_wmm_softap_beacon_and_per_tid() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+
+        let cfg = ApConfig::new(AP_MAC, b"ESP32-HT40", 6);
+        let mut ap = ApMacCore::new(cfg).expect("ap core");
+        let mut sink = RecordingSink::new();
+
+        ap.poll_tick(100, &mut sink);
+        assert_eq!(sink.count, 1);
+        let bcn = &sink.frames[0][..sink.lens[0]];
+        let info =
+            crate::frames_80211::parse_beacon_or_probe_resp(bcn, -35).expect("valid ht40 beacon");
+        assert!(info.ht_capable);
+        assert!(info.ht_40mhz);
+        assert_eq!(info.ht_sec_offset, HtSecondaryOffset::Above);
+
+        crate::phy_bridge::host_mock_reset();
     }
 }

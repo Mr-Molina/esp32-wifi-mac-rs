@@ -27,7 +27,6 @@ class Finding:
 # Known 46680ee baseline findings, removed task-by-task in Phases 0-6.
 BASELINE_IDS: frozenset[str] = frozenset(
     {
-        "STUB-01",  # phy_bridge.rs:696 set_bandwidth xtensa let _ = bw;
         "STUB-03",  # lmac_mmio.rs:380 non-xtensa read_reg -> let _ = addr; 0
         "STUB-04",  # lmac_mmio.rs:399 non-xtensa write_reg -> let _ = (addr, val);
         "STUB-05",  # coex.rs unwired from esp32-wifi-mac
