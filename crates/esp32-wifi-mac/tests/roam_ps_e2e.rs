@@ -11,7 +11,7 @@ use esp32_wifi_mac::regs;
 use esp32_wifi_mac::MockWifiMmioBus;
 use esp32_wifi_mac::StaConnectConfig;
 use esp32_wifi_mac::StaState;
-use esp32_wifi_mac::WifiController;
+use esp32_wifi_mac::{Esp32Chip, WifiController};
 use esp32_wpa2::crypto::aes::aes_wrap;
 use esp32_wpa2::crypto::ccm::ccmp_encrypt_mpdu;
 use esp32_wpa2::crypto::hash::hmac_sha1_vector;
@@ -34,7 +34,7 @@ const SSID: &[u8] = b"SleepNet";
 
 static HOST_MOCK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn set_mock_tsf_us(ctrl: &mut WifiController<MockWifiMmioBus>, tsf_us: u64) {
+fn set_mock_tsf_us(ctrl: &mut WifiController<Esp32Chip, MockWifiMmioBus>, tsf_us: u64) {
     ctrl.lmac_mut()
         .bus_mut()
         .set_reg(regs::TSF_LO_REG, tsf_us as u32);
@@ -43,7 +43,7 @@ fn set_mock_tsf_us(ctrl: &mut WifiController<MockWifiMmioBus>, tsf_us: u64) {
         .set_reg(regs::TSF_HI_REG, (tsf_us >> 32) as u32);
 }
 
-fn read_tx_mpdu(ctrl: &WifiController<MockWifiMmioBus>) -> &[u8] {
+fn read_tx_mpdu(ctrl: &WifiController<Esp32Chip, MockWifiMmioBus>) -> &[u8] {
     let frame_len = ctrl.tx_slot().desc().payload_len() as usize;
     assert!(frame_len >= 4, "TX DMA frame must include 4-byte FCS");
     let mpdu_len = frame_len - 4;
@@ -216,7 +216,7 @@ fn wrap_fromds_ccmp_more_data(
 }
 
 fn associate_wpa2_sta(
-    ctrl: &mut WifiController<MockWifiMmioBus>,
+    ctrl: &mut WifiController<Esp32Chip, MockWifiMmioBus>,
     now: &mut u64,
 ) -> (Ptk, [u8; 16], [u8; 32], usize) {
     let mut pmk = [0u8; 32];
@@ -306,7 +306,7 @@ fn modem_sleep_minimum_null_data_pm1_tbtt_wake_dtim_bcast_and_ps_poll() {
     bus.auto_tx_done = true;
     bus.auto_tx_status = 0;
 
-    let mut boxed = Box::<WifiController<MockWifiMmioBus>>::new_uninit();
+    let mut boxed = Box::<WifiController<Esp32Chip, MockWifiMmioBus>>::new_uninit();
     WifiController::init_in_place(&mut boxed, bus);
     // SAFETY: `boxed` is fully initialized and stays at a fixed heap address.
     let mut ctrl_box = unsafe { boxed.assume_init() };
@@ -523,7 +523,7 @@ fn modem_sleep_maximum_listen_interval_and_uapsd_trigger() {
     bus.auto_tx_done = true;
     bus.auto_tx_status = 0;
 
-    let mut boxed = Box::<WifiController<MockWifiMmioBus>>::new_uninit();
+    let mut boxed = Box::<WifiController<Esp32Chip, MockWifiMmioBus>>::new_uninit();
     WifiController::init_in_place(&mut boxed, bus);
     // SAFETY: `boxed` is fully initialized and stays at a fixed heap address.
     let mut ctrl_box = unsafe { boxed.assume_init() };
@@ -981,7 +981,7 @@ fn roam_80211d_country_ie_jp_adopts_ch_1_to_14() {
     bus.auto_tx_done = true;
     bus.auto_tx_status = 0;
 
-    let mut boxed = Box::<WifiController<MockWifiMmioBus>>::new_uninit();
+    let mut boxed = Box::<WifiController<Esp32Chip, MockWifiMmioBus>>::new_uninit();
     WifiController::init_in_place(&mut boxed, bus);
     // SAFETY: `boxed` is fully initialized and stays at a fixed heap address.
     let mut ctrl_box = unsafe { boxed.assume_init() };
@@ -1028,7 +1028,7 @@ fn roam_80211v_btm_and_80211r_ft_seamless_roam() {
     bus.auto_tx_done = true;
     bus.auto_tx_status = 0;
 
-    let mut boxed = Box::<WifiController<MockWifiMmioBus>>::new_uninit();
+    let mut boxed = Box::<WifiController<Esp32Chip, MockWifiMmioBus>>::new_uninit();
     WifiController::init_in_place(&mut boxed, bus);
     // SAFETY: `boxed` is fully initialized and stays at a fixed heap address.
     let mut ctrl_box = unsafe { boxed.assume_init() };

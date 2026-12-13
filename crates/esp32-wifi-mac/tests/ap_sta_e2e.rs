@@ -12,7 +12,7 @@ use esp32_wifi_mac::MockWifiMmioBus;
 use esp32_wifi_mac::StaConnectConfig;
 use esp32_wifi_mac::StaNetDevice;
 use esp32_wifi_mac::StaState;
-use esp32_wifi_mac::WifiController;
+use esp32_wifi_mac::{Esp32Chip, WifiController};
 use esp32_wpa2::crypto::aes::aes_wrap;
 use esp32_wpa2::crypto::ccm::ccmp_encrypt_mpdu;
 use esp32_wpa2::crypto::hash::hmac_sha1_vector;
@@ -252,7 +252,7 @@ fn build_eth_frame(
     (buf, total)
 }
 
-fn read_tx_mpdu(ctrl: &WifiController<MockWifiMmioBus>) -> &[u8] {
+fn read_tx_mpdu(ctrl: &WifiController<Esp32Chip, MockWifiMmioBus>) -> &[u8] {
     let frame_len = ctrl.tx_slot().desc().payload_len() as usize;
     assert!(frame_len >= 4, "TX DMA frame must include 4-byte FCS");
     let mpdu_len = frame_len - 4;
@@ -272,7 +272,7 @@ fn ap_sta_dual_smoltcp_devices_route_independently_after_sta_assoc() {
     bus.auto_tx_done = true;
     bus.auto_tx_status = 0;
 
-    let mut boxed = Box::<WifiController<MockWifiMmioBus>>::new_uninit();
+    let mut boxed = Box::<WifiController<Esp32Chip, MockWifiMmioBus>>::new_uninit();
     WifiController::init_in_place(&mut boxed, bus);
     // SAFETY: `boxed` is fully initialized and stays at a fixed heap address.
     let mut ctrl = unsafe { boxed.assume_init() };
@@ -420,8 +420,8 @@ fn ap_sta_dual_smoltcp_devices_route_independently_after_sta_assoc() {
     // 3. Split into independent StaNetDevice and ApNetDevice and verify TX routing.
     {
         let (mut sta_dev, _ap_dev): (
-            StaNetDevice<'_, MockWifiMmioBus>,
-            ApNetDevice<'_, MockWifiMmioBus>,
+            StaNetDevice<'_, Esp32Chip, MockWifiMmioBus>,
+            ApNetDevice<'_, Esp32Chip, MockWifiMmioBus>,
         ) = ctrl.split_devices();
 
         let (sta_eth, sta_eth_len) = build_eth_frame(STA_PEER_MAC, STA_MAC, 0x0800, b"sta-tx");
@@ -528,7 +528,7 @@ fn ap_sta_80211h_csa_moves_sta_and_softap_with_two_csa_beacons() {
     bus.auto_tx_done = true;
     bus.auto_tx_status = 0;
 
-    let mut boxed = Box::<WifiController<MockWifiMmioBus>>::new_uninit();
+    let mut boxed = Box::<WifiController<Esp32Chip, MockWifiMmioBus>>::new_uninit();
     WifiController::init_in_place(&mut boxed, bus);
     // SAFETY: `boxed` is fully initialized and stays at a fixed heap address.
     let mut ctrl_box = unsafe { boxed.assume_init() };

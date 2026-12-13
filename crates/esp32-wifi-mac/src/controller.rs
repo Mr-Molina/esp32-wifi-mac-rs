@@ -53,12 +53,18 @@ use crate::sta_fsm::StaState;
 
 /// `smoltcp` TX token bound to a specific virtual interface ([`VifId::Sta`] or
 /// [`VifId::Ap`]).
-pub struct VifTxToken<'a, B: WifiMmioBus = HardwareWifiMmioBus> {
-    pub(crate) tx: &'a TxCell<B>,
+pub struct VifTxToken<
+    'a,
+    C: crate::hal::ChipLmacHal = crate::hal::Esp32Chip,
+    B: WifiMmioBus = HardwareWifiMmioBus,
+> {
+    pub(crate) tx: &'a TxCell<C, B>,
     pub(crate) vif: VifId,
 }
 
-impl<'a, B: WifiMmioBus> smoltcp::phy::TxToken for VifTxToken<'a, B> {
+impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> smoltcp::phy::TxToken
+    for VifTxToken<'a, C, B>
+{
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         self.tx
             .with_mut(|tx| tx.consume_tx_token_for_vif(self.vif, len, f))
@@ -67,14 +73,18 @@ impl<'a, B: WifiMmioBus> smoltcp::phy::TxToken for VifTxToken<'a, B> {
 
 /// Independent `smoltcp::phy::Device` representing the Station (VIF 0) interface
 /// returned by [`WifiController::split_devices`].
-pub struct StaNetDevice<'a, B: WifiMmioBus = HardwareWifiMmioBus> {
+pub struct StaNetDevice<
+    'a,
+    C: crate::hal::ChipLmacHal = crate::hal::Esp32Chip,
+    B: WifiMmioBus = HardwareWifiMmioBus,
+> {
     pub(crate) rx_queue: &'a mut RxEthQueue,
     pub(crate) rx_spill: Option<&'a mut dyn ExternalRxSpillQueue>,
     pub(crate) spill_staging: &'a mut [u8; TX_ETH_STAGING_MAX],
-    pub(crate) tx: &'a TxCell<B>,
+    pub(crate) tx: &'a TxCell<C, B>,
 }
 
-impl<'a, B: WifiMmioBus> StaNetDevice<'a, B> {
+impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> StaNetDevice<'a, C, B> {
     /// Attaches or detaches an [`ExternalRxSpillQueue`] drained before the
     /// internal fixed-capacity [`RxEthQueue`] on [`smoltcp::phy::Device::receive`].
     pub fn attach_rx_spill(&mut self, spill: Option<&'a mut dyn ExternalRxSpillQueue>) {
@@ -82,13 +92,15 @@ impl<'a, B: WifiMmioBus> StaNetDevice<'a, B> {
     }
 }
 
-impl<'a, B: WifiMmioBus> smoltcp::phy::Device for StaNetDevice<'a, B> {
+impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> smoltcp::phy::Device
+    for StaNetDevice<'a, C, B>
+{
     type RxToken<'r>
         = StaRxToken<'r>
     where
         Self: 'r;
     type TxToken<'r>
-        = VifTxToken<'r, B>
+        = VifTxToken<'r, C, B>
     where
         Self: 'r;
 
@@ -158,14 +170,18 @@ impl<'a, B: WifiMmioBus> smoltcp::phy::Device for StaNetDevice<'a, B> {
 
 /// Independent `smoltcp::phy::Device` representing the SoftAP (VIF 1) interface
 /// returned by [`WifiController::split_devices`].
-pub struct ApNetDevice<'a, B: WifiMmioBus = HardwareWifiMmioBus> {
+pub struct ApNetDevice<
+    'a,
+    C: crate::hal::ChipLmacHal = crate::hal::Esp32Chip,
+    B: WifiMmioBus = HardwareWifiMmioBus,
+> {
     pub(crate) rx_queue: &'a mut RxEthQueue,
     pub(crate) rx_spill: Option<&'a mut dyn ExternalRxSpillQueue>,
     pub(crate) spill_staging: &'a mut [u8; TX_ETH_STAGING_MAX],
-    pub(crate) tx: &'a TxCell<B>,
+    pub(crate) tx: &'a TxCell<C, B>,
 }
 
-impl<'a, B: WifiMmioBus> ApNetDevice<'a, B> {
+impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> ApNetDevice<'a, C, B> {
     /// Attaches or detaches an [`ExternalRxSpillQueue`] drained before the
     /// internal fixed-capacity [`RxEthQueue`] on [`smoltcp::phy::Device::receive`].
     pub fn attach_rx_spill(&mut self, spill: Option<&'a mut dyn ExternalRxSpillQueue>) {
@@ -173,13 +189,15 @@ impl<'a, B: WifiMmioBus> ApNetDevice<'a, B> {
     }
 }
 
-impl<'a, B: WifiMmioBus> smoltcp::phy::Device for ApNetDevice<'a, B> {
+impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> smoltcp::phy::Device
+    for ApNetDevice<'a, C, B>
+{
     type RxToken<'r>
         = StaRxToken<'r>
     where
         Self: 'r;
     type TxToken<'r>
-        = VifTxToken<'r, B>
+        = VifTxToken<'r, C, B>
     where
         Self: 'r;
 
@@ -250,13 +268,16 @@ impl<'a, B: WifiMmioBus> smoltcp::phy::Device for ApNetDevice<'a, B> {
 /// Shared multi-VIF ESP32 Wi-Fi MAC controller managing LMAC DMA, STA/SoftAP FSMs,
 /// and independent per-VIF Ethernet queues for [`StaNetDevice`] and [`ApNetDevice`].
 #[repr(C, align(4))]
-pub struct WifiController<B: WifiMmioBus = HardwareWifiMmioBus> {
+pub struct WifiController<
+    C: crate::hal::ChipLmacHal = crate::hal::Esp32Chip,
+    B: WifiMmioBus = HardwareWifiMmioBus,
+> {
     rx_ring: WifiRxRing<8, 1600>,
     sta_rx_queue: RxEthQueue,
     ap_rx_queue: RxEthQueue,
     sta_spill_staging: [u8; TX_ETH_STAGING_MAX],
     ap_spill_staging: [u8; TX_ETH_STAGING_MAX],
-    tx: TxCell<B>,
+    tx: TxCell<C, B>,
     diag: RxDiagCounters,
     coex: CoexArbiter,
     #[cfg(feature = "esp-now")]
@@ -279,7 +300,15 @@ pub struct WifiController<B: WifiMmioBus = HardwareWifiMmioBus> {
     _pin: PhantomPinned,
 }
 
-impl<B: WifiMmioBus> WifiController<B> {
+impl<B: WifiMmioBus> WifiController<crate::hal::Esp32Chip, B> {
+    /// Creates an uninitialized Wi-Fi controller for [`Esp32Chip`](crate::hal::Esp32Chip)
+    /// bound to the specified MMIO bus.
+    pub const fn new(bus: B) -> Self {
+        Self::new_for_chip(bus)
+    }
+}
+
+impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> WifiController<C, B> {
     /// Initializes a [`WifiController`] directly inside `slot`, avoiding a
     /// large stack allocation when instantiating in static or heap storage.
     pub fn init_in_place(slot: &mut MaybeUninit<Self>, bus: B) -> &mut Self {
@@ -331,7 +360,8 @@ impl<B: WifiMmioBus> WifiController<B> {
             RxEthQueue::init_in_place(ap_q_slot);
             core::ptr::addr_of_mut!((*ptr).sta_spill_staging).write_bytes(0, 1);
             core::ptr::addr_of_mut!((*ptr).ap_spill_staging).write_bytes(0, 1);
-            let tx_slot = &mut *core::ptr::addr_of_mut!((*ptr).tx).cast::<MaybeUninit<TxCell<B>>>();
+            let tx_slot =
+                &mut *core::ptr::addr_of_mut!((*ptr).tx).cast::<MaybeUninit<TxCell<C, B>>>();
             TxCell::init_in_place(tx_slot, bus);
             core::ptr::addr_of_mut!((*ptr).diag).write(RxDiagCounters::new());
             core::ptr::addr_of_mut!((*ptr).coex).write(CoexArbiter::new(CoexPreference::Balance));
@@ -359,8 +389,8 @@ impl<B: WifiMmioBus> WifiController<B> {
         }
     }
 
-    /// Creates an uninitialized Wi-Fi controller bound to `bus`.
-    pub const fn new(bus: B) -> Self {
+    /// Creates an uninitialized Wi-Fi controller for chip backend `C` bound to `bus`.
+    pub const fn new_for_chip(bus: B) -> Self {
         Self {
             rx_ring: WifiRxRing::new(),
             sta_rx_queue: RxEthQueue::new(),
@@ -404,7 +434,7 @@ impl<B: WifiMmioBus> WifiController<B> {
 
     /// Splits this controller into independent STA (VIF 0) and SoftAP (VIF 1)
     /// `smoltcp::phy::Device` handles sharing the underlying LMAC and TX DMA slot.
-    pub fn split_devices(&mut self) -> (StaNetDevice<'_, B>, ApNetDevice<'_, B>) {
+    pub fn split_devices(&mut self) -> (StaNetDevice<'_, C, B>, ApNetDevice<'_, C, B>) {
         (
             StaNetDevice {
                 rx_queue: &mut self.sta_rx_queue,
@@ -669,7 +699,7 @@ impl<B: WifiMmioBus> WifiController<B> {
 
     #[allow(clippy::too_many_arguments)]
     fn dispatch_rx_mpdu(
-        tx: &mut DriverTxState<B>,
+        tx: &mut DriverTxState<C, B>,
         sta_rx_queue: &mut RxEthQueue,
         ap_rx_queue: &mut RxEthQueue,
         diag: &mut RxDiagCounters,
@@ -1488,12 +1518,12 @@ impl<B: WifiMmioBus> WifiController<B> {
 
     /// Returns an immutable reference to the low-level MAC controller.
     #[must_use]
-    pub fn lmac(&self) -> &LmacHal<B> {
+    pub fn lmac(&self) -> &LmacHal<C, B> {
         &self.tx.get_ref().lmac
     }
 
     /// Returns a mutable reference to the low-level MAC controller.
-    pub fn lmac_mut(&mut self) -> &mut LmacHal<B> {
+    pub fn lmac_mut(&mut self) -> &mut LmacHal<C, B> {
         &mut self.tx.get_mut().lmac
     }
 
@@ -2036,7 +2066,7 @@ impl<B: WifiMmioBus> WifiController<B> {
         tx.initialized = false;
     }
 
-    pub(crate) fn legacy_receive(&mut self) -> Option<(StaRxToken<'_>, StaTxToken<'_, B>)> {
+    pub(crate) fn legacy_receive(&mut self) -> Option<(StaRxToken<'_>, StaTxToken<'_, C, B>)> {
         let tx = self.tx.get_mut();
         if !tx.initialized {
             return None;
@@ -2054,7 +2084,7 @@ impl<B: WifiMmioBus> WifiController<B> {
         Some((StaRxToken(frame), StaTxToken { tx: &self.tx }))
     }
 
-    pub(crate) fn legacy_transmit(&mut self) -> Option<StaTxToken<'_, B>> {
+    pub(crate) fn legacy_transmit(&mut self) -> Option<StaTxToken<'_, C, B>> {
         let tx = self.tx.get_mut();
         if !tx.initialized {
             return None;
@@ -2396,12 +2426,12 @@ impl<B: WifiMmioBus> WifiController<B> {
     }
 
     #[cfg(test)]
-    pub(crate) fn tx_mut(&mut self) -> &mut DriverTxState<B> {
+    pub(crate) fn tx_mut(&mut self) -> &mut DriverTxState<C, B> {
         self.tx.get_mut()
     }
 }
 
-impl<B: WifiMmioBus> Drop for WifiController<B> {
+impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> Drop for WifiController<C, B> {
     fn drop(&mut self) {
         if self.tx.get_ref().initialized {
             self.shutdown();
@@ -2509,7 +2539,9 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
 
-        let mut slot = Box::new(MaybeUninit::<WifiController<MockWifiMmioBus>>::uninit());
+        let mut slot = Box::new(MaybeUninit::<
+            WifiController<crate::hal::Esp32Chip, MockWifiMmioBus>,
+        >::uninit());
         let ctrl = WifiController::init_in_place(&mut slot, bus);
         // JUSTIFICATION: Heap-allocated controller stays pinned for test lifetime.
         // SAFETY: `slot` is heap-allocated and not moved until drop.
@@ -2578,7 +2610,9 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
 
-        let mut slot = Box::new(MaybeUninit::<WifiController<MockWifiMmioBus>>::uninit());
+        let mut slot = Box::new(MaybeUninit::<
+            WifiController<crate::hal::Esp32Chip, MockWifiMmioBus>,
+        >::uninit());
         let ctrl = WifiController::init_in_place(&mut slot, bus);
         // SAFETY: `slot` is heap-allocated and not moved until drop.
         unsafe { Pin::new_unchecked(&mut *ctrl) }
@@ -2611,7 +2645,10 @@ mod tests {
         let unregistered = [0x01, 0x00, 0x5E, 0x01, 0x02, 0x03];
         let gtk = [0xAAu8; 16];
         let inject_ccmp_mcast =
-            |ctrl: &mut WifiController<MockWifiMmioBus>, dst: [u8; 6], seq_id: u8, pn: u64| {
+            |ctrl: &mut WifiController<crate::hal::Esp32Chip, MockWifiMmioBus>,
+             dst: [u8; 6],
+             seq_id: u8,
+             pn: u64| {
                 let mut hdr = [0u8; 24];
                 hdr[0] = 0x08;
                 hdr[1] = 0x42; // FromDS | Protected
@@ -2698,7 +2735,9 @@ mod tests {
         bus.set_reg(regs::COEX_PTA_SLOT_REG, 0);
         bus.set_reg(regs::COEX_BT_PTA_REG, 0);
 
-        let mut slot = Box::new(MaybeUninit::<WifiController<MockWifiMmioBus>>::uninit());
+        let mut slot = Box::new(MaybeUninit::<
+            WifiController<crate::hal::Esp32Chip, MockWifiMmioBus>,
+        >::uninit());
         let ctrl = WifiController::init_in_place(&mut slot, bus);
         // SAFETY: `slot` is heap-allocated and stays pinned for this test.
         unsafe {
@@ -2766,7 +2805,9 @@ mod tests {
         let mut bus_a = MockWifiMmioBus::new();
         bus_a.auto_init_3d24 = true;
         bus_a.auto_tx_done = true;
-        let mut slot_a = Box::new(MaybeUninit::<WifiController<MockWifiMmioBus>>::uninit());
+        let mut slot_a = Box::new(MaybeUninit::<
+            WifiController<crate::hal::Esp32Chip, MockWifiMmioBus>,
+        >::uninit());
         let ctrl_a = WifiController::init_in_place(&mut slot_a, bus_a);
         let mac_a = [0x02, 0x11, 0x22, 0x33, 0x44, 0xAA];
         // SAFETY: `slot_a` is heap-allocated and stays pinned for this test.
@@ -2775,7 +2816,9 @@ mod tests {
         let mut bus_b = MockWifiMmioBus::new();
         bus_b.auto_init_3d24 = true;
         bus_b.auto_tx_done = true;
-        let mut slot_b = Box::new(MaybeUninit::<WifiController<MockWifiMmioBus>>::uninit());
+        let mut slot_b = Box::new(MaybeUninit::<
+            WifiController<crate::hal::Esp32Chip, MockWifiMmioBus>,
+        >::uninit());
         let ctrl_b = WifiController::init_in_place(&mut slot_b, bus_b);
         let mac_b = [0x02, 0x11, 0x22, 0x33, 0x44, 0xBB];
         // SAFETY: `slot_b` is heap-allocated and stays pinned for this test.

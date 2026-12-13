@@ -36,7 +36,7 @@ fn main() {
     println!("=== esp32-wifi-mac-rs Target/Host Benchmark Harness (GAP-21) ===");
     println!(
         "Driver size (MockWifiMmioBus): {} bytes",
-        size_of::<Esp32StaWifiDriver<MockWifiMmioBus>>()
+        size_of::<Esp32StaWifiDriver<esp32_wifi_mac::Esp32Chip, MockWifiMmioBus>>()
     );
 
     let key = [0x42u8; 16];

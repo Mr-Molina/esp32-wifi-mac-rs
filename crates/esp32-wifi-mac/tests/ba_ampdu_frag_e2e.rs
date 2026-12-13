@@ -8,6 +8,7 @@ use esp32_wifi_mac::phy_bridge::host_mock_set_phy_enabled;
 use esp32_wifi_mac::phy_bridge::host_mock_snapshot;
 use esp32_wifi_mac::regs;
 use esp32_wifi_mac::DriverError;
+use esp32_wifi_mac::Esp32Chip;
 use esp32_wifi_mac::Esp32StaWifiDriver;
 use esp32_wifi_mac::LmacHal;
 use esp32_wifi_mac::MockWifiMmioBus;
@@ -338,7 +339,7 @@ fn test_review_focus_1_ba_reorder_and_ccmp_replay_e2e() {
 
     let mut delivered = [0u8; 8];
     let mut d_cnt = 0usize;
-    let drain = |drv: &mut Esp32StaWifiDriver<MockWifiMmioBus>,
+    let drain = |drv: &mut Esp32StaWifiDriver<Esp32Chip, MockWifiMmioBus>,
                  del: &mut [u8; 8],
                  cnt: &mut usize,
                  t: u64| {

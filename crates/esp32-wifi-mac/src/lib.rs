@@ -7,7 +7,6 @@ pub mod ampdu_tx;
 pub mod amsdu_frag;
 pub mod ap_fsm;
 pub mod ba_reorder;
-pub mod chip_hal;
 pub mod coex;
 pub mod controller;
 #[cfg(feature = "csi-ftm")]
@@ -18,6 +17,7 @@ pub mod embassy_driver;
 #[cfg(feature = "esp-now")]
 pub mod espnow;
 pub mod frames_80211;
+pub mod hal;
 pub mod irq;
 pub mod lmac_mmio;
 pub mod phy_bridge;
@@ -61,12 +61,9 @@ pub use crate::ba_reorder::CcmpReplayWindow64;
 pub use crate::ba_reorder::RxBaSession;
 pub use crate::ba_reorder::BA_STALL_TIMEOUT_MS;
 
-pub use crate::chip_hal::ChipFamily;
-pub use crate::chip_hal::ChipLmacProfile;
-pub use crate::chip_hal::Esp32C3Profile;
-pub use crate::chip_hal::Esp32C6Profile;
-pub use crate::chip_hal::Esp32Profile;
-pub use crate::chip_hal::Esp32S3Profile;
+pub use crate::hal::ChipLmacHal;
+pub use crate::hal::ChipRegOffsets;
+pub use crate::hal::Esp32Chip;
 
 pub use crate::coex::CoexArbiter;
 pub use crate::coex::CoexOwner;

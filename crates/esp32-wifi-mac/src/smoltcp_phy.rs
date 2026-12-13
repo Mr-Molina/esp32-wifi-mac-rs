@@ -390,8 +390,8 @@ fn map_slot_tx_err_to_ap(err: SlotTxError) -> ApError {
     }
 }
 
-pub(crate) fn reclaim_tx_slot_if_drained<B: WifiMmioBus>(
-    lmac: &mut LmacHal<B>,
+pub(crate) fn reclaim_tx_slot_if_drained<C: crate::hal::ChipLmacHal, B: WifiMmioBus>(
+    lmac: &mut LmacHal<C, B>,
     tx_slot: &mut WifiTxSlot<1600>,
 ) {
     if tx_slot.is_in_flight() && lmac.try_reclaim_tx_drain() {
@@ -410,8 +410,8 @@ pub(crate) fn reclaim_tx_slot_if_drained<B: WifiMmioBus>(
 /// Caller guarantees `tx_slot` remains pinned at a fixed address while TX DMA
 /// is in flight.
 // JUSTIFICATION: Shared pinned TX slot submission and `TxDrainFailed` guard.
-pub(crate) unsafe fn send_mpdu_on_slot_with_crypto<B: WifiMmioBus>(
-    lmac: &mut LmacHal<B>,
+pub(crate) unsafe fn send_mpdu_on_slot_with_crypto<C: crate::hal::ChipLmacHal, B: WifiMmioBus>(
+    lmac: &mut LmacHal<C, B>,
     tx_slot: &mut WifiTxSlot<1600>,
     mpdu: &[u8],
     rate: WifiPhyRate,
@@ -437,8 +437,8 @@ pub(crate) unsafe fn send_mpdu_on_slot_with_crypto<B: WifiMmioBus>(
 ///
 /// Caller guarantees `tx_slot` remains pinned at a fixed address while TX DMA
 /// is in flight.
-unsafe fn send_mpdu_on_slot_for_vif<B: WifiMmioBus>(
-    lmac: &mut LmacHal<B>,
+unsafe fn send_mpdu_on_slot_for_vif<C: crate::hal::ChipLmacHal, B: WifiMmioBus>(
+    lmac: &mut LmacHal<C, B>,
     tx_slot: &mut WifiTxSlot<1600>,
     mpdu: &[u8],
     rate: WifiPhyRate,
@@ -483,8 +483,8 @@ unsafe fn send_mpdu_on_slot_for_vif<B: WifiMmioBus>(
 /// Caller guarantees `tx_slot` remains pinned at a fixed address while TX DMA
 /// is in flight.
 // JUSTIFICATION: Shared pinned TX slot submission and `TxDrainFailed` guard.
-pub(crate) unsafe fn send_mpdu_on_slot<B: WifiMmioBus>(
-    lmac: &mut LmacHal<B>,
+pub(crate) unsafe fn send_mpdu_on_slot<C: crate::hal::ChipLmacHal, B: WifiMmioBus>(
+    lmac: &mut LmacHal<C, B>,
     tx_slot: &mut WifiTxSlot<1600>,
     mpdu: &[u8],
     rate: WifiPhyRate,
@@ -500,8 +500,8 @@ pub(crate) unsafe fn send_mpdu_on_slot<B: WifiMmioBus>(
 ///
 /// Caller guarantees `tx_slot` remains pinned at a fixed address while TX DMA
 /// is in flight and that bytes `0..mpdu_len` are already staged in `tx_slot`.
-unsafe fn send_in_place_on_slot_for_vif<B: WifiMmioBus>(
-    lmac: &mut LmacHal<B>,
+unsafe fn send_in_place_on_slot_for_vif<C: crate::hal::ChipLmacHal, B: WifiMmioBus>(
+    lmac: &mut LmacHal<C, B>,
     tx_slot: &mut WifiTxSlot<1600>,
     mpdu_len: usize,
     rate: WifiPhyRate,
@@ -556,24 +556,30 @@ pub(crate) fn is_valid_rx_mpdu(ctrl: &WifiRxCtrl, mpdu: &[u8], payload_no_fcs_le
 }
 
 /// smoltcp TX token providing a staging buffer for an outgoing Ethernet frame.
-pub struct StaTxToken<'a, B: WifiMmioBus> {
-    pub(crate) tx: &'a TxCell<B>,
+pub struct StaTxToken<
+    'a,
+    C: crate::hal::ChipLmacHal = crate::hal::Esp32Chip,
+    B: WifiMmioBus = crate::lmac_mmio::HardwareWifiMmioBus,
+> {
+    pub(crate) tx: &'a TxCell<C, B>,
 }
 
-impl<'a, B: WifiMmioBus> smoltcp::phy::TxToken for StaTxToken<'a, B> {
+impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> smoltcp::phy::TxToken
+    for StaTxToken<'a, C, B>
+{
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         self.tx.with_mut(|tx| tx.consume_tx_token(len, f))
     }
 }
 
 /// Bridge adapter fulfilling [`StaTxSink`] via the driver's LMAC and TX slot.
-pub(crate) struct DriverTxSink<'a, B: WifiMmioBus> {
-    pub(crate) lmac: &'a mut LmacHal<B>,
+pub(crate) struct DriverTxSink<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> {
+    pub(crate) lmac: &'a mut LmacHal<C, B>,
     pub(crate) tx_slot: &'a mut WifiTxSlot<1600>,
     pub(crate) tx_pending_active: bool,
 }
 
-impl<'a, B: WifiMmioBus> StaTxSink for DriverTxSink<'a, B> {
+impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> StaTxSink for DriverTxSink<'a, C, B> {
     fn send_mpdu(
         &mut self,
         mpdu: &[u8],
@@ -669,12 +675,12 @@ impl<'a, B: WifiMmioBus> StaTxSink for DriverTxSink<'a, B> {
 }
 
 /// Bridge adapter fulfilling [`ApTxSink`] via the driver's LMAC and TX slot.
-pub(crate) struct ApDriverTxSink<'a, B: WifiMmioBus> {
-    pub(crate) lmac: &'a mut LmacHal<B>,
+pub(crate) struct ApDriverTxSink<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> {
+    pub(crate) lmac: &'a mut LmacHal<C, B>,
     pub(crate) tx_slot: &'a mut WifiTxSlot<1600>,
 }
 
-impl<'a, B: WifiMmioBus> ApTxSink for ApDriverTxSink<'a, B> {
+impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> ApTxSink for ApDriverTxSink<'a, C, B> {
     fn send_mpdu(&mut self, mpdu: &[u8], rate: WifiPhyRate, wait_ack: bool) -> Result<(), ApError> {
         let tx_crypto = crate::lmac_mmio::default_tx_crypto(mpdu);
         self.send_mpdu_with_crypto(mpdu, rate, wait_ack, tx_crypto)
@@ -849,8 +855,8 @@ fn set_tx_retry_bit(tx_slot: &mut WifiTxSlot<1600>) {
 /// TX, LMAC, and MAC state split from [`RxEthQueue`] to allow simultaneous
 /// [`StaRxToken`] and [`StaTxToken`] borrows in `Device::receive`.
 #[repr(C, align(4))]
-pub(crate) struct DriverTxState<B: WifiMmioBus> {
-    pub(crate) lmac: LmacHal<B>,
+pub(crate) struct DriverTxState<C: crate::hal::ChipLmacHal, B: WifiMmioBus> {
+    pub(crate) lmac: LmacHal<C, B>,
     pub(crate) tx_slot: WifiTxSlot<1600>,
     pub(crate) sta: StaMacCore,
     pub(crate) ap: MaybeUninit<ApMacCore>,
@@ -865,13 +871,13 @@ pub(crate) struct DriverTxState<B: WifiMmioBus> {
     pub(crate) wmm_tx_queue: WmmTxQueue,
 }
 
-impl<B: WifiMmioBus> Drop for DriverTxState<B> {
+impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> Drop for DriverTxState<C, B> {
     fn drop(&mut self) {
         self.clear_ap();
     }
 }
 
-impl<B: WifiMmioBus> DriverTxState<B> {
+impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> DriverTxState<C, B> {
     pub(crate) fn init_in_place(slot: &mut MaybeUninit<Self>, bus: B) -> &mut Self {
         let ptr = slot.as_mut_ptr();
         let _ = |s: &Self| {
@@ -897,7 +903,7 @@ impl<B: WifiMmioBus> DriverTxState<B> {
         // properly aligned, and every field (`ap` remains safely `MaybeUninit`)
         // is initialized before `slot.assume_init_mut()`.
         unsafe {
-            core::ptr::addr_of_mut!((*ptr).lmac).write(LmacHal::new(bus));
+            core::ptr::addr_of_mut!((*ptr).lmac).write(LmacHal::new_for_chip(bus));
             let tx_slot_slot = &mut *core::ptr::addr_of_mut!((*ptr).tx_slot)
                 .cast::<MaybeUninit<WifiTxSlot<1600>>>();
             WifiTxSlot::init_in_place(tx_slot_slot);
@@ -921,7 +927,7 @@ impl<B: WifiMmioBus> DriverTxState<B> {
 
     pub(crate) const fn new(bus: B) -> Self {
         Self {
-            lmac: LmacHal::new(bus),
+            lmac: LmacHal::new_for_chip(bus),
             tx_slot: WifiTxSlot::new(),
             sta: StaMacCore::new([0; 6]),
             ap: MaybeUninit::uninit(),
@@ -957,7 +963,7 @@ impl<B: WifiMmioBus> DriverTxState<B> {
     pub(crate) fn ap_sink_and_core(
         &mut self,
     ) -> (
-        &mut LmacHal<B>,
+        &mut LmacHal<C, B>,
         &mut WifiTxSlot<1600>,
         Option<&mut ApMacCore>,
     ) {
@@ -975,7 +981,7 @@ impl<B: WifiMmioBus> DriverTxState<B> {
     pub(crate) fn sta_sink_and_core(
         &mut self,
     ) -> (
-        &mut LmacHal<B>,
+        &mut LmacHal<C, B>,
         &mut WifiTxSlot<1600>,
         &mut StaMacCore,
         bool,
@@ -1416,12 +1422,12 @@ impl<B: WifiMmioBus> DriverTxState<B> {
 /// `MaybeUninit` initialization without stack copies and allows [`StaNetDevice`]
 /// and [`ApNetDevice`] to share TX/LMAC state when split from [`WifiController`].
 #[repr(C, align(4))]
-pub(crate) struct TxCell<B: WifiMmioBus> {
+pub(crate) struct TxCell<C: crate::hal::ChipLmacHal, B: WifiMmioBus> {
     borrowed: core::cell::Cell<bool>,
-    inner: core::cell::UnsafeCell<DriverTxState<B>>,
+    inner: core::cell::UnsafeCell<DriverTxState<C, B>>,
 }
 
-impl<B: WifiMmioBus> TxCell<B> {
+impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> TxCell<C, B> {
     pub(crate) fn init_in_place(slot: &mut MaybeUninit<Self>, bus: B) -> &mut Self {
         let ptr = slot.as_mut_ptr();
         // JUSTIFICATION: Initializes `TxCell` in-place inside caller's `MaybeUninit`
@@ -1430,8 +1436,8 @@ impl<B: WifiMmioBus> TxCell<B> {
         // before `slot.assume_init_mut()`.
         unsafe {
             core::ptr::addr_of_mut!((*ptr).borrowed).write(core::cell::Cell::new(false));
-            let inner_slot =
-                &mut *core::ptr::addr_of_mut!((*ptr).inner).cast::<MaybeUninit<DriverTxState<B>>>();
+            let inner_slot = &mut *core::ptr::addr_of_mut!((*ptr).inner)
+                .cast::<MaybeUninit<DriverTxState<C, B>>>();
             DriverTxState::init_in_place(inner_slot, bus);
             slot.assume_init_mut()
         }
@@ -1445,7 +1451,7 @@ impl<B: WifiMmioBus> TxCell<B> {
     }
 
     #[inline]
-    pub(crate) fn get_ref(&self) -> &DriverTxState<B> {
+    pub(crate) fn get_ref(&self) -> &DriverTxState<C, B> {
         debug_assert!(!self.borrowed.get());
         // JUSTIFICATION: Only called when `&WifiController` is held, which
         // statically excludes any active `StaNetDevice` / `ApNetDevice` borrow.
@@ -1454,13 +1460,13 @@ impl<B: WifiMmioBus> TxCell<B> {
     }
 
     #[inline]
-    pub(crate) fn get_mut(&mut self) -> &mut DriverTxState<B> {
+    pub(crate) fn get_mut(&mut self) -> &mut DriverTxState<C, B> {
         debug_assert!(!self.borrowed.get());
         self.inner.get_mut()
     }
 
     #[inline]
-    pub(crate) fn with_mut<R>(&self, f: impl FnOnce(&mut DriverTxState<B>) -> R) -> R {
+    pub(crate) fn with_mut<R>(&self, f: impl FnOnce(&mut DriverTxState<C, B>) -> R) -> R {
         struct Reset<'a>(&'a core::cell::Cell<bool>);
         impl Drop for Reset<'_> {
             fn drop(&mut self) {
@@ -1525,11 +1531,22 @@ pub type RxDiagSnapshot = (u32, u32, u32, u32, u8, Option<(u8, u8, u8, u16)>, u3
 /// the single-`Device` [`smoltcp::phy::Device`] API. For concurrent `AP+STA`
 /// networking, use [`crate::controller::WifiController::split_devices`].
 #[repr(C, align(4))]
-pub struct Esp32StaWifiDriver<B: WifiMmioBus = crate::lmac_mmio::HardwareWifiMmioBus> {
-    pub(crate) controller: crate::controller::WifiController<B>,
+pub struct Esp32StaWifiDriver<
+    C: crate::hal::ChipLmacHal = crate::hal::Esp32Chip,
+    B: WifiMmioBus = crate::lmac_mmio::HardwareWifiMmioBus,
+> {
+    pub(crate) controller: crate::controller::WifiController<C, B>,
 }
 
-impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
+impl<B: WifiMmioBus> Esp32StaWifiDriver<crate::hal::Esp32Chip, B> {
+    /// Creates an uninitialized Wi-Fi driver for [`Esp32Chip`](crate::hal::Esp32Chip)
+    /// bound to the specified MMIO bus.
+    pub const fn new(bus: B) -> Self {
+        Self::new_for_chip(bus)
+    }
+}
+
+impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> Esp32StaWifiDriver<C, B> {
     /// Initializes an [`Esp32StaWifiDriver`] directly inside `slot`, avoiding a
     /// large stack allocation when instantiating in static or heap storage.
     pub fn init_in_place(slot: &mut MaybeUninit<Self>, bus: B) -> &mut Self {
@@ -1541,16 +1558,16 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
         // properly aligned, and `controller` is initialized before `assume_init_mut`.
         unsafe {
             let ctrl_slot = &mut *core::ptr::addr_of_mut!((*ptr).controller)
-                .cast::<MaybeUninit<crate::controller::WifiController<B>>>();
+                .cast::<MaybeUninit<crate::controller::WifiController<C, B>>>();
             crate::controller::WifiController::init_in_place(ctrl_slot, bus);
             slot.assume_init_mut()
         }
     }
 
-    /// Creates an uninitialized Wi-Fi driver bound to the specified MMIO bus.
-    pub const fn new(bus: B) -> Self {
+    /// Creates an uninitialized Wi-Fi driver for chip backend `C` bound to `bus`.
+    pub const fn new_for_chip(bus: B) -> Self {
         Self {
-            controller: crate::controller::WifiController::new(bus),
+            controller: crate::controller::WifiController::new_for_chip(bus),
         }
     }
 
@@ -1567,27 +1584,27 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<B> {
     }
 }
 
-impl<B: WifiMmioBus> core::ops::Deref for Esp32StaWifiDriver<B> {
-    type Target = crate::controller::WifiController<B>;
+impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> core::ops::Deref for Esp32StaWifiDriver<C, B> {
+    type Target = crate::controller::WifiController<C, B>;
 
     fn deref(&self) -> &Self::Target {
         &self.controller
     }
 }
 
-impl<B: WifiMmioBus> core::ops::DerefMut for Esp32StaWifiDriver<B> {
+impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> core::ops::DerefMut for Esp32StaWifiDriver<C, B> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.controller
     }
 }
 
-impl<B: WifiMmioBus> smoltcp::phy::Device for Esp32StaWifiDriver<B> {
+impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> smoltcp::phy::Device for Esp32StaWifiDriver<C, B> {
     type RxToken<'a>
         = StaRxToken<'a>
     where
         Self: 'a;
     type TxToken<'a>
-        = StaTxToken<'a, B>
+        = StaTxToken<'a, C, B>
     where
         Self: 'a;
 
@@ -1630,8 +1647,11 @@ mod tests {
     use smoltcp::phy::TxToken;
     use smoltcp::time::Instant;
 
-    fn alloc_test_driver<B: WifiMmioBus>(bus: B) -> Pin<std::boxed::Box<Esp32StaWifiDriver<B>>> {
-        let mut boxed = std::boxed::Box::<Esp32StaWifiDriver<B>>::new_uninit();
+    fn alloc_test_driver<B: WifiMmioBus>(
+        bus: B,
+    ) -> Pin<std::boxed::Box<Esp32StaWifiDriver<crate::hal::Esp32Chip, B>>> {
+        let mut boxed =
+            std::boxed::Box::<Esp32StaWifiDriver<crate::hal::Esp32Chip, B>>::new_uninit();
         Esp32StaWifiDriver::init_in_place(&mut boxed, bus);
         // JUSTIFICATION: Every field of `Esp32StaWifiDriver` was initialized
         // in-place by `Esp32StaWifiDriver::init_in_place`.
@@ -1652,7 +1672,7 @@ mod tests {
     }
 
     fn sim_hw_rx_slot(
-        driver: &mut Esp32StaWifiDriver<MockWifiMmioBus>,
+        driver: &mut Esp32StaWifiDriver<crate::hal::Esp32Chip, MockWifiMmioBus>,
         idx: usize,
         rssi_byte: u8,
         rx_state: u8,
@@ -4054,7 +4074,7 @@ mod tests {
     }
 
     fn connect_sta_for_test(
-        drv: &mut Esp32StaWifiDriver<MockWifiMmioBus>,
+        drv: &mut Esp32StaWifiDriver<crate::hal::Esp32Chip, MockWifiMmioBus>,
         sta_mac: [u8; 6],
         bssid: [u8; 6],
         ssid: &[u8],

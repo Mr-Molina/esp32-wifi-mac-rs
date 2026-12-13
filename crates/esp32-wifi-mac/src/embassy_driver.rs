@@ -34,20 +34,20 @@ impl RxToken for EmbassyRxToken<'_> {
     }
 }
 
-impl<B: WifiMmioBus> TxToken for VifTxToken<'_, B> {
+impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> TxToken for VifTxToken<'_, C, B> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         self.tx
             .with_mut(|tx| tx.consume_tx_token_for_vif(self.vif, len, f))
     }
 }
 
-impl<B: WifiMmioBus> Driver for StaNetDevice<'_, B> {
+impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> Driver for StaNetDevice<'_, C, B> {
     type RxToken<'r>
         = EmbassyRxToken<'r>
     where
         Self: 'r;
     type TxToken<'r>
-        = VifTxToken<'r, B>
+        = VifTxToken<'r, C, B>
     where
         Self: 'r;
 
@@ -122,13 +122,13 @@ impl<B: WifiMmioBus> Driver for StaNetDevice<'_, B> {
     }
 }
 
-impl<B: WifiMmioBus> Driver for ApNetDevice<'_, B> {
+impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> Driver for ApNetDevice<'_, C, B> {
     type RxToken<'r>
         = EmbassyRxToken<'r>
     where
         Self: 'r;
     type TxToken<'r>
-        = VifTxToken<'r, B>
+        = VifTxToken<'r, C, B>
     where
         Self: 'r;
 
@@ -271,7 +271,8 @@ mod tests {
         let mut bus = MockWifiMmioBus::new();
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
-        let mut slot = MaybeUninit::<WifiController<MockWifiMmioBus>>::uninit();
+        let mut slot =
+            MaybeUninit::<WifiController<crate::hal::Esp32Chip, MockWifiMmioBus>>::uninit();
         let ctrl = WifiController::init_in_place(&mut slot, bus);
         // SAFETY: `ctrl` is initialized in `slot` for the duration of this test.
         unsafe { ctrl.init(Some(sta_mac)) }.expect("init");
@@ -328,7 +329,8 @@ mod tests {
         let mut bus = MockWifiMmioBus::new();
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
-        let mut slot = MaybeUninit::<WifiController<MockWifiMmioBus>>::uninit();
+        let mut slot =
+            MaybeUninit::<WifiController<crate::hal::Esp32Chip, MockWifiMmioBus>>::uninit();
         let ctrl = WifiController::init_in_place(&mut slot, bus);
         // SAFETY: `ctrl` is initialized in `slot` for the duration of this test.
         unsafe { ctrl.init(Some(sta_mac)) }.expect("init");
@@ -365,7 +367,8 @@ mod tests {
         let mut bus = MockWifiMmioBus::new();
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
-        let mut slot = MaybeUninit::<WifiController<MockWifiMmioBus>>::uninit();
+        let mut slot =
+            MaybeUninit::<WifiController<crate::hal::Esp32Chip, MockWifiMmioBus>>::uninit();
         let ctrl = WifiController::init_in_place(&mut slot, bus);
         // SAFETY: `ctrl` is initialized in `slot` for the duration of this test.
         unsafe { ctrl.init(Some(sta_mac)) }.expect("init");

@@ -6,6 +6,7 @@ use esp32_wifi_mac::frames_80211::FrameType;
 use esp32_wifi_mac::phy_bridge::host_mock_reset;
 use esp32_wifi_mac::phy_bridge::host_mock_set_phy_enabled;
 use esp32_wifi_mac::phy_bridge::host_mock_snapshot;
+use esp32_wifi_mac::Esp32Chip;
 use esp32_wifi_mac::Esp32StaWifiDriver;
 use esp32_wifi_mac::MockWifiMmioBus;
 use esp32_wifi_mac::StaConnectConfig;
@@ -232,7 +233,7 @@ fn wrap_fromds_ccmp(
     (out, len)
 }
 
-fn read_tx_mpdu(driver: &Esp32StaWifiDriver<MockWifiMmioBus>) -> &[u8] {
+fn read_tx_mpdu(driver: &Esp32StaWifiDriver<Esp32Chip, MockWifiMmioBus>) -> &[u8] {
     let frame_len = driver.tx_slot().desc().payload_len() as usize;
     assert!(frame_len >= 4, "TX DMA frame must include 4-byte FCS");
     let mpdu_len = frame_len - 4;

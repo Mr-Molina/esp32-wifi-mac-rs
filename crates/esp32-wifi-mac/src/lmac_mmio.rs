@@ -370,14 +370,23 @@ impl WifiMmioBus for HardwareWifiMmioBus {
         if !regs::is_valid_wifi_mmio_read_addr(addr) {
             return 0;
         }
-        #[cfg(target_arch = "xtensa")]
+        #[cfg(target_os = "none")]
         {
-            // JUSTIFICATION: Hardware MMIO register access needs volatile read.
-            // SAFETY: `addr` passed `is_valid_wifi_mmio_read_addr` confirming
-            // 4-byte alignment and membership in ESP32 Wi-Fi/eFuse/DPORT MMIO.
-            unsafe { core::ptr::read_volatile(addr as *const u32) }
+            #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+            {
+                // JUSTIFICATION: Hardware MMIO register access needs volatile read.
+                // SAFETY: `addr` passed `is_valid_wifi_mmio_read_addr` confirming
+                // 4-byte alignment and membership in ESP32 Wi-Fi/eFuse/DPORT MMIO.
+                unsafe { core::ptr::read_volatile(addr as *const u32) }
+            }
+            #[cfg(not(any(target_arch = "xtensa", target_arch = "riscv32")))]
+            {
+                compile_error!(
+                    "HardwareWifiMmioBus requires xtensa or riscv32 on target_os = \"none\""
+                );
+            }
         }
-        #[cfg(not(target_arch = "xtensa"))]
+        #[cfg(not(target_os = "none"))]
         {
             let _ = addr;
             0
@@ -390,14 +399,23 @@ impl WifiMmioBus for HardwareWifiMmioBus {
         if !regs::is_valid_wifi_mmio_write_addr(addr) {
             return;
         }
-        #[cfg(target_arch = "xtensa")]
+        #[cfg(target_os = "none")]
         {
-            // JUSTIFICATION: Hardware MMIO register access needs volatile write.
-            // SAFETY: `addr` passed `is_valid_wifi_mmio_write_addr` confirming
-            // 4-byte alignment and membership in writable ESP32 Wi-Fi MMIO.
-            unsafe { core::ptr::write_volatile(addr as *mut u32, val) }
+            #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+            {
+                // JUSTIFICATION: Hardware MMIO register access needs volatile write.
+                // SAFETY: `addr` passed `is_valid_wifi_mmio_write_addr` confirming
+                // 4-byte alignment and membership in writable ESP32 Wi-Fi MMIO.
+                unsafe { core::ptr::write_volatile(addr as *mut u32, val) }
+            }
+            #[cfg(not(any(target_arch = "xtensa", target_arch = "riscv32")))]
+            {
+                compile_error!(
+                    "HardwareWifiMmioBus requires xtensa or riscv32 on target_os = \"none\""
+                );
+            }
         }
-        #[cfg(not(target_arch = "xtensa"))]
+        #[cfg(not(target_os = "none"))]
         {
             let _ = (addr, val);
         }
@@ -700,12 +718,13 @@ impl WifiMmioBus for MockWifiMmioBus {
 /// Validates a DMA descriptor address for alignment and (on Xtensa) ESP32
 /// internal DMA DRAM bounds (`0x3FFA_E000..=0x3FFF_FFFF`).
 #[inline]
-fn validate_dma_desc_addr(addr: u32) -> Result<(), LmacError> {
+#[cfg_attr(not(target_os = "none"), allow(clippy::extra_unused_type_parameters))]
+fn validate_dma_desc_addr<C: crate::hal::ChipLmacHal>(addr: u32) -> Result<(), LmacError> {
     if addr == 0 || (addr & 0x3) != 0 {
         return Err(LmacError::InvalidDmaAddress);
     }
-    #[cfg(target_arch = "xtensa")]
-    if !regs::is_valid_xtensa_dma_addr(addr) {
+    #[cfg(target_os = "none")]
+    if !C::is_valid_dma_addr(addr) {
         return Err(LmacError::InvalidDmaAddress);
     }
     Ok(())
@@ -982,7 +1001,11 @@ impl MulticastFilterTable {
 }
 
 /// Hardware Abstraction Layer for the ESP32 Wi-Fi Low-Level MAC (LMAC).
-pub struct LmacHal<B: WifiMmioBus> {
+pub struct LmacHal<
+    C: crate::hal::ChipLmacHal = crate::hal::Esp32Chip,
+    B: WifiMmioBus = HardwareWifiMmioBus,
+> {
+    _chip: core::marker::PhantomData<C>,
     bus: B,
     mac_initialized: bool,
     vif0_crypto_ctrl: u32,
@@ -996,11 +1019,20 @@ pub struct LmacHal<B: WifiMmioBus> {
     protocol_mode: WifiProtocolMode,
 }
 
-impl<B: WifiMmioBus> LmacHal<B> {
-    /// Creates a new [`LmacHal`] wrapping the provided bus interface.
+impl<B: WifiMmioBus> LmacHal<crate::hal::Esp32Chip, B> {
+    /// Creates a new [`LmacHal`] for [`Esp32Chip`](crate::hal::Esp32Chip) wrapping `bus`.
     #[inline]
     pub const fn new(bus: B) -> Self {
+        Self::new_for_chip(bus)
+    }
+}
+
+impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
+    /// Creates a new [`LmacHal`] for chip backend `C` wrapping the provided bus interface.
+    #[inline]
+    pub const fn new_for_chip(bus: B) -> Self {
         Self {
+            _chip: core::marker::PhantomData,
             bus,
             mac_initialized: false,
             vif0_crypto_ctrl: 0x0003_0000,
@@ -1098,7 +1130,7 @@ impl<B: WifiMmioBus> LmacHal<B> {
     /// enables operational interrupts last.
     pub fn init_mac(&mut self, sta_mac: [u8; 6], rx_ring_base_addr: u32) -> Result<(), LmacError> {
         // Validate RX DMA ring address before touching any hardware register.
-        validate_dma_desc_addr(rx_ring_base_addr)?;
+        validate_dma_desc_addr::<C>(rx_ring_base_addr)?;
 
         self.mac_initialized = false;
         self.vif0_crypto_ctrl = 0x0003_0000;
@@ -1309,9 +1341,9 @@ impl<B: WifiMmioBus> LmacHal<B> {
             crypto_addr += 4;
         }
 
-        let mut key_slot = 0;
-        while key_slot < regs::KEY_SLOT_COUNT {
-            let slot_base = regs::KEY_TABLE_BASE_REG + (key_slot as u32) * regs::KEY_SLOT_STRIDE;
+        let mut key_slot = 0u8;
+        while key_slot < C::KEY_SLOT_COUNT {
+            let slot_base = C::KEY_TABLE_BASE + u32::from(key_slot) * C::KEY_SLOT_STRIDE;
             let mut word_idx = 0;
             while word_idx < 10 {
                 self.bus.write_reg(slot_base + word_idx * 4, 0);
@@ -1527,22 +1559,21 @@ impl<B: WifiMmioBus> LmacHal<B> {
         if slot >= regs::MAC_RX_BA_MAX_SLOTS {
             return Err(LmacError::InvalidParam);
         }
-        let off = u32::from(slot) * regs::MAC_RX_BA_SLOT_STRIDE;
-        let ctrl_reg = regs::MAC_RX_BA_CTRL_BASE_REG - off;
-        let bm_lo_reg = regs::MAC_RX_BA_BITMAP_LO_BASE_REG - off;
-        let bm_hi_reg = regs::MAC_RX_BA_BITMAP_HI_BASE_REG - off;
+        let off = u32::from(slot) * C::REG_MAP.rx_ba_slot_stride;
+        let ctrl_reg = C::REG_MAP.rx_ba_ctrl_base - off;
+        let bm_lo_reg = C::REG_MAP.rx_ba_bitmap_lo_base - off;
+        let bm_hi_reg = C::REG_MAP.rx_ba_bitmap_hi_base - off;
 
         if enable {
             let ta_lo = u32::from_le_bytes([ta[0], ta[1], ta[2], ta[3]]);
             let ta_hi = u32::from(ta[4]) | (u32::from(ta[5]) << 8);
             let win_ssn = (u32::from(win_size & 0x7F) << 13) | u32::from(ssn & 0x0FFF);
 
+            self.bus.write_reg(C::REG_MAP.rx_ba_ta_lo_base - off, ta_lo);
             self.bus
-                .write_reg(regs::MAC_RX_BA_TA_LO_BASE_REG - off, ta_lo);
+                .write_reg(C::REG_MAP.rx_ba_ta_hi_vif_base - off, ta_hi);
             self.bus
-                .write_reg(regs::MAC_RX_BA_TA_HI_VIF_BASE_REG - off, ta_hi);
-            self.bus
-                .write_reg(regs::MAC_RX_BA_WIN_SSN_BASE_REG - off, win_ssn);
+                .write_reg(C::REG_MAP.rx_ba_win_ssn_base - off, win_ssn);
 
             let cur = self.bus.read_reg(ctrl_reg);
             self.bus.write_reg(ctrl_reg, cur & 0x7FFF_FFFF);
@@ -1669,11 +1700,11 @@ impl<B: WifiMmioBus> LmacHal<B> {
     /// `TSF_LO_REG` / `TSF_HI_REG` (`hal_get_tsf_time`) with hi-lo-hi rollover protection.
     #[must_use]
     pub fn read_tsf_us(&self) -> u64 {
-        let hi1 = self.bus.read_reg(regs::TSF_HI_REG);
-        let mut lo = self.bus.read_reg(regs::TSF_LO_REG);
-        let hi2 = self.bus.read_reg(regs::TSF_HI_REG);
+        let hi1 = self.bus.read_reg(C::REG_MAP.tsf_hi);
+        let mut lo = self.bus.read_reg(C::REG_MAP.tsf_lo);
+        let hi2 = self.bus.read_reg(C::REG_MAP.tsf_hi);
         if hi1 != hi2 {
-            lo = self.bus.read_reg(regs::TSF_LO_REG);
+            lo = self.bus.read_reg(C::REG_MAP.tsf_lo);
         }
         u64::from(lo) | (u64::from(hi2) << 32)
     }
@@ -1713,11 +1744,11 @@ impl<B: WifiMmioBus> LmacHal<B> {
             VifId::Sta => matches!(slot, 0..=1 | 4),
             VifId::Ap => matches!(slot, 2..=3 | 5..=19),
         };
-        if !valid_slot || usize::from(slot) >= regs::KEY_SLOT_COUNT {
+        if !valid_slot || slot >= C::KEY_SLOT_COUNT {
             return;
         }
         let addr = peer_mac.unwrap_or([0u8; 6]);
-        let slot_base = regs::KEY_TABLE_BASE_REG + u32::from(slot) * regs::KEY_SLOT_STRIDE;
+        let slot_base = C::KEY_TABLE_BASE + u32::from(slot) * C::KEY_SLOT_STRIDE;
         let word0 = u32::from_le_bytes([addr[0], addr[1], addr[2], addr[3]]);
         let mac_hi = u32::from(u16::from_le_bytes([addr[4], addr[5]]));
         let alg_bits = 3u32 << 18;
@@ -1774,15 +1805,15 @@ impl<B: WifiMmioBus> LmacHal<B> {
             VifId::Sta => matches!(slot, 0..=1 | 4),
             VifId::Ap => matches!(slot, 2..=3 | 5..=19),
         };
-        if !valid_slot || usize::from(slot) >= regs::KEY_SLOT_COUNT {
+        if !valid_slot || slot >= C::KEY_SLOT_COUNT {
             return;
         }
-        let slot_mask = self.bus.read_reg(regs::HW_CRYPTO_DISABLE_END);
+        let slot_mask = self.bus.read_reg(C::REG_MAP.hw_crypto_disable_end);
         self.bus.write_reg(
-            regs::HW_CRYPTO_DISABLE_END,
+            C::REG_MAP.hw_crypto_disable_end,
             slot_mask & !(1u32 << u32::from(slot)),
         );
-        let slot_base = regs::KEY_TABLE_BASE_REG + u32::from(slot) * regs::KEY_SLOT_STRIDE;
+        let slot_base = C::KEY_TABLE_BASE + u32::from(slot) * C::KEY_SLOT_STRIDE;
         let mut word_idx = 0u32;
         while word_idx < 10 {
             self.bus.write_reg(slot_base + word_idx * 4, 0);
@@ -1816,7 +1847,7 @@ impl<B: WifiMmioBus> LmacHal<B> {
 
         for slot in 0..20u32 {
             if (mask & (1u32 << slot)) != 0 {
-                let slot_base = regs::KEY_TABLE_BASE_REG + slot * regs::KEY_SLOT_STRIDE;
+                let slot_base = C::KEY_TABLE_BASE + slot * C::KEY_SLOT_STRIDE;
                 let mut word_idx = 0u32;
                 while word_idx < 10 {
                     self.bus.write_reg(slot_base + word_idx * 4, 0);
@@ -1847,7 +1878,7 @@ impl<B: WifiMmioBus> LmacHal<B> {
 
         let mut slot = 0u32;
         while slot <= 4 {
-            let slot_base = regs::KEY_TABLE_BASE_REG + slot * regs::KEY_SLOT_STRIDE;
+            let slot_base = C::KEY_TABLE_BASE + slot * C::KEY_SLOT_STRIDE;
             let mut word_idx = 0u32;
             while word_idx < 10 {
                 self.bus.write_reg(slot_base + word_idx * 4, 0);
@@ -2268,7 +2299,7 @@ impl<B: WifiMmioBus> LmacHal<B> {
             return Err(LmacError::InvalidPayloadLength);
         }
         // M-073: Validate alignment and ESP32 internal DRAM bounds on Xtensa.
-        validate_dma_desc_addr(desc_addr)?;
+        validate_dma_desc_addr::<C>(desc_addr)?;
         let plcp1 = build_tx_plcp1(
             mpdu_len,
             rate,
@@ -3906,5 +3937,97 @@ mod tests {
             hal.poll_tx_slot_once(regs::HwTxSlot::AcVo),
             TxPollStatus::Completed
         );
+    }
+
+    #[test]
+    fn hal_esp32_golden_trace() {
+        extern crate std;
+        use core::cell::RefCell;
+        use std::vec::Vec;
+
+        use crate::hal::{ChipLmacHal, Esp32Chip};
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum MmioOp {
+            Read(u32),
+            Write(u32, u32),
+        }
+
+        struct TracingBus {
+            inner: MockWifiMmioBus,
+            ops: RefCell<Vec<MmioOp>>,
+        }
+
+        impl WifiMmioBus for TracingBus {
+            fn read_reg(&self, addr: u32) -> u32 {
+                self.ops.borrow_mut().push(MmioOp::Read(addr));
+                self.inner.read_reg(addr)
+            }
+
+            fn write_reg(&mut self, addr: u32, val: u32) {
+                self.ops.borrow_mut().push(MmioOp::Write(addr, val));
+                self.inner.write_reg(addr, val);
+            }
+
+            fn delay_us(&mut self, us: u32) {
+                self.inner.delay_us(us);
+            }
+
+            fn mem_barrier(&mut self) {
+                self.inner.mem_barrier();
+            }
+        }
+
+        // Compile-time parity checks for Esp32Chip against ESP32 silicon constants.
+        const {
+            assert!(Esp32Chip::MAC_BASE == 0x3FF7_3000);
+            assert!(Esp32Chip::KEY_TABLE_BASE == regs::KEY_TABLE_BASE_REG);
+            assert!(Esp32Chip::KEY_SLOT_COUNT as usize == regs::KEY_SLOT_COUNT);
+            assert!(Esp32Chip::KEY_SLOT_STRIDE == regs::KEY_SLOT_STRIDE);
+            assert!(Esp32Chip::REG_MAP.rx_ctrl == regs::RX_CTRL_REG);
+            assert!(Esp32Chip::REG_MAP.rx_base_dscr == regs::RX_BASE_DSCR_REG);
+            assert!(Esp32Chip::REG_MAP.tx_plcp0_trig_slots[0] == 0x3FF7_3D20);
+            assert!(Esp32Chip::REG_MAP.tx_plcp0_trig_slots[2] == 0x3FF7_3D10);
+            assert!(Esp32Chip::REG_MAP.tx_plcp0_trig_slots[4] == 0x3FF7_3D00);
+            assert!(Esp32Chip::REG_MAP.int_enable == regs::INT_ENABLE_REG);
+            assert!(Esp32Chip::REG_MAP.tsf_lo == regs::TSF_LO_REG);
+            assert!(Esp32Chip::REG_MAP.tsf_hi == regs::TSF_HI_REG);
+            assert!(Esp32Chip::REG_MAP.coex_wifi_ctrl == regs::COEX_WIFI_CTRL_REG);
+        }
+
+        let mut mock = MockWifiMmioBus::new();
+        mock.auto_init_3d24 = true;
+        mock.auto_tx_done = true;
+        mock.set_reg(regs::TSF_LO_REG, 0x1122_3344);
+        mock.set_reg(regs::TSF_HI_REG, 0x0000_0055);
+
+        let mut hal: LmacHal<Esp32Chip, TracingBus> = LmacHal::new_for_chip(TracingBus {
+            inner: mock,
+            ops: RefCell::new(Vec::new()),
+        });
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        assert_eq!(hal.init_mac(sta_mac, 0x3FFE_0000), Ok(()));
+        hal.set_vif_bssid(VifId::Sta, Some(bssid));
+        hal.install_vif_ccmp_key(VifId::Sta, 4, Some(bssid), 0, &[0x5Au8; 16]);
+        assert_eq!(hal.read_tsf_us(), 0x0000_0055_1122_3344);
+
+        let ops = hal.bus().ops.borrow();
+        // Verify key golden-trace landmarks match classic ESP32 MMIO addresses & order.
+        assert_eq!(ops[0], MmioOp::Read(regs::MAC_CLK_RST_REG));
+        assert!(ops.contains(&MmioOp::Write(regs::RX_BASE_DSCR_REG, 0x3FFE_0000)));
+        assert!(ops.contains(&MmioOp::Write(regs::sta_mac_low_reg(0), 0x3322_1102)));
+        assert!(ops.contains(&MmioOp::Write(
+            regs::INT_ENABLE_REG,
+            regs::INT_ENABLE_OPERATIONAL
+        )));
+        assert!(ops.contains(&MmioOp::Write(regs::bssid_filter_low_reg(0), 0xDDCC_BBAA)));
+        assert!(ops.contains(&MmioOp::Write(
+            regs::KEY_TABLE_BASE_REG + 4 * regs::KEY_SLOT_STRIDE + 8,
+            0x5A5A_5A5A
+        )));
+        assert!(ops.contains(&MmioOp::Read(regs::TSF_LO_REG)));
+        assert!(ops.contains(&MmioOp::Read(regs::TSF_HI_REG)));
     }
 }
