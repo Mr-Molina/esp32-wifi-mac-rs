@@ -45,6 +45,9 @@ pub enum DriverError {
     Sta(StaError),
     /// 802.11 Open SoftAP state machine or protocol failure.
     Ap(ApError),
+    /// ESP-NOW protocol or peer table failure.
+    #[cfg(feature = "esp-now")]
+    EspNow(crate::espnow::EspNowError),
     /// The driver has not been initialized via [`Esp32StaWifiDriver::init`].
     NotInitialized,
 }
@@ -57,6 +60,8 @@ impl Display for DriverError {
             Self::Phy(e) => write!(f, "PHY bridge error: {e}"),
             Self::Sta(e) => write!(f, "STA FSM error: {e}"),
             Self::Ap(e) => write!(f, "AP FSM error: {e}"),
+            #[cfg(feature = "esp-now")]
+            Self::EspNow(e) => write!(f, "ESP-NOW error: {e:?}"),
             Self::NotInitialized => write!(f, "Wi-Fi driver not initialized"),
         }
     }

@@ -15,6 +15,7 @@ smoltcp = { version = "0.13", default-features = false, features = ["medium-ethe
 [features]
 embassy-net = ["dep:embassy-net-driver"]
 enterprise-eap = ["dep:esp32-eap"]
+esp-now = []
 legacy-crypto = ["esp32-wpa2/legacy-crypto"]
 wapi = ["esp32-wpa2/wapi"]
 wps-dpp = ["esp32-wpa2/wps-dpp"]

@@ -13,6 +13,8 @@ pub mod controller;
 pub mod dma_ring;
 #[cfg(feature = "embassy-net")]
 pub mod embassy_driver;
+#[cfg(feature = "esp-now")]
+pub mod espnow;
 pub mod frames_80211;
 pub mod irq;
 pub mod lmac_mmio;
@@ -73,6 +75,13 @@ pub use crate::dma_ring::WifiTxSlot;
 
 #[cfg(feature = "embassy-net")]
 pub use crate::embassy_driver::EmbassyRxToken;
+
+#[cfg(feature = "esp-now")]
+pub use crate::espnow::{
+    EspNowError, EspNowManager, EspNowPeer, EspNowRecvCallback, EspNowRxPacket, EspNowSendCallback,
+    EspNowSendStatus, EspNowTxCompleteAction, EspNowVersion, EspNowWakeWindow,
+    ESPNOW_MAX_DATA_LEN_V1, ESPNOW_MAX_DATA_LEN_V2, ESPNOW_MAX_PEERS,
+};
 
 pub use crate::irq::on_wifi_mac_isr;
 pub use crate::irq::WifiIrqNotify;

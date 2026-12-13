@@ -259,6 +259,8 @@ pub struct WifiController<B: WifiMmioBus = HardwareWifiMmioBus> {
     tx: TxCell<B>,
     diag: RxDiagCounters,
     coex: CoexArbiter,
+    #[cfg(feature = "esp-now")]
+    espnow: crate::espnow::EspNowManager,
     _pin: PhantomPinned,
 }
 
@@ -277,6 +279,8 @@ impl<B: WifiMmioBus> WifiController<B> {
                 tx: _,
                 diag: _,
                 coex: _,
+                #[cfg(feature = "esp-now")]
+                    espnow: _,
                 _pin: _,
             } = s;
         };
@@ -301,6 +305,8 @@ impl<B: WifiMmioBus> WifiController<B> {
             TxCell::init_in_place(tx_slot, bus);
             core::ptr::addr_of_mut!((*ptr).diag).write(RxDiagCounters::new());
             core::ptr::addr_of_mut!((*ptr).coex).write(CoexArbiter::new(CoexPreference::Balance));
+            #[cfg(feature = "esp-now")]
+            core::ptr::addr_of_mut!((*ptr).espnow).write(crate::espnow::EspNowManager::new());
             core::ptr::addr_of_mut!((*ptr)._pin).write(PhantomPinned);
             slot.assume_init_mut()
         }
@@ -317,6 +323,8 @@ impl<B: WifiMmioBus> WifiController<B> {
             tx: TxCell::new(bus),
             diag: RxDiagCounters::new(),
             coex: CoexArbiter::new(CoexPreference::Balance),
+            #[cfg(feature = "esp-now")]
+            espnow: crate::espnow::EspNowManager::new(),
             _pin: PhantomPinned,
         }
     }
@@ -834,6 +842,60 @@ impl<B: WifiMmioBus> WifiController<B> {
             crate::phy_bridge::phy_arm_bb_wdt(true);
         }
         let was_in_flight = tx.tx_slot.is_in_flight();
+        #[cfg(feature = "esp-now")]
+        if self.espnow.has_pending_tx() {
+            match tx.lmac.poll_tx_once() {
+                crate::lmac_mmio::TxPollStatus::Completed => {
+                    // JUSTIFICATION: LMAC confirmed ESP-NOW TX finished.
+                    // SAFETY: Hardware TX DMA is quiescent (`TX_ACTIVE == 0`).
+                    unsafe {
+                        tx.tx_slot.mark_completed();
+                    }
+                    let _ = self.espnow.on_tx_complete(true);
+                }
+                crate::lmac_mmio::TxPollStatus::Timeout
+                | crate::lmac_mmio::TxPollStatus::Error(_) => {
+                    // JUSTIFICATION: LMAC confirmed ESP-NOW TX terminated.
+                    // SAFETY: Hardware TX DMA is quiescent.
+                    unsafe {
+                        tx.tx_slot.mark_completed();
+                    }
+                    if let crate::espnow::EspNowTxCompleteAction::Retry { rate, len, .. } =
+                        self.espnow.on_tx_complete(false)
+                    {
+                        if let Some(frame) = self.espnow.pending_tx_frame() {
+                            tx.sta.tx_buf_mut()[..len].copy_from_slice(&frame[..len]);
+                            // JUSTIFICATION: `tx.tx_slot` remains pinned until `shutdown()`.
+                            // SAFETY: `tx.tx_slot` is never moved while TX DMA is in flight.
+                            let retry_res = unsafe {
+                                send_mpdu_on_slot_with_crypto(
+                                    &mut tx.lmac,
+                                    &mut tx.tx_slot,
+                                    &tx.sta.tx_buf_mut()[..len],
+                                    rate,
+                                    true,
+                                    TxCrypto::SoftwareBypass,
+                                )
+                            };
+                            if retry_res.is_err() {
+                                let _ = self.espnow.on_tx_complete(false);
+                            }
+                        }
+                    }
+                }
+                crate::lmac_mmio::TxPollStatus::Pending => {
+                    if irq.tx_timeout {
+                        let _ = tx.lmac.abort_tx_timeout();
+                        // JUSTIFICATION: `abort_tx_timeout` halted TX DMA.
+                        // SAFETY: Hardware TX DMA is quiescent.
+                        unsafe {
+                            tx.tx_slot.mark_completed();
+                        }
+                        let _ = self.espnow.on_tx_complete(false);
+                    }
+                }
+            }
+        }
         if tx.tx_pending_idle() {
             reclaim_tx_slot_if_drained(&mut tx.lmac, &mut tx.tx_slot);
         } else {
@@ -910,22 +972,41 @@ impl<B: WifiMmioBus> WifiController<B> {
             let mut rx_accepted = false;
             if is_valid_rx_mpdu(&ctrl, mpdu, payload_no_fcs_len) {
                 let mpdu_no_fcs = &mpdu[..payload_no_fcs_len];
-                if from_bssid_data
-                    && mpdu_no_fcs.len() >= 10
-                    && !(mpdu_no_fcs[4..10] == tx.sta.sta_mac() || (mpdu_no_fcs[4] & 1) != 0)
-                {
-                    self.diag.rx_bssid_not_for_us = self.diag.rx_bssid_not_for_us.saturating_add(1);
+                #[cfg(feature = "esp-now")]
+                let handled_espnow = if self.espnow.is_wake_window_active(now_ms) {
+                    match self.espnow.on_rx_frame(mpdu_no_fcs, ctrl.rssi) {
+                        Ok(true) => {
+                            rx_accepted = true;
+                            true
+                        }
+                        Ok(false) => false,
+                        Err(_) => true,
+                    }
+                } else {
+                    false
+                };
+                #[cfg(not(feature = "esp-now"))]
+                let handled_espnow = false;
+
+                if !handled_espnow {
+                    if from_bssid_data
+                        && mpdu_no_fcs.len() >= 10
+                        && !(mpdu_no_fcs[4..10] == tx.sta.sta_mac() || (mpdu_no_fcs[4] & 1) != 0)
+                    {
+                        self.diag.rx_bssid_not_for_us =
+                            self.diag.rx_bssid_not_for_us.saturating_add(1);
+                    }
+                    rx_accepted = Self::dispatch_rx_mpdu(
+                        tx,
+                        &mut self.sta_rx_queue,
+                        &mut self.ap_rx_queue,
+                        &mut self.diag,
+                        mpdu_no_fcs,
+                        &ctrl,
+                        now_ms,
+                        &mut spill,
+                    );
                 }
-                rx_accepted = Self::dispatch_rx_mpdu(
-                    tx,
-                    &mut self.sta_rx_queue,
-                    &mut self.ap_rx_queue,
-                    &mut self.diag,
-                    mpdu_no_fcs,
-                    &ctrl,
-                    now_ms,
-                    &mut spill,
-                );
             } else if from_bssid_data {
                 self.diag.rx_bssid_invalid_frame =
                     self.diag.rx_bssid_invalid_frame.saturating_add(1);
@@ -1566,6 +1647,7 @@ impl<B: WifiMmioBus> WifiController<B> {
     }
 
     /// Sends an ESP-NOW vendor-specific Action frame to `peer` with `payload`.
+    #[cfg(not(feature = "esp-now"))]
     pub fn send_espnow_frame(&mut self, peer: [u8; 6], payload: &[u8]) -> Result<(), DriverError> {
         let tx = self.tx.get_mut();
         if !tx.initialized {
@@ -1601,6 +1683,134 @@ impl<B: WifiMmioBus> WifiController<B> {
             SlotTxError::Lmac(le) => DriverError::Lmac(le),
             SlotTxError::Ring(re) => DriverError::Ring(re),
         })
+    }
+
+    /// Sends an ESP-NOW V1/V2 Action frame to `peer` with `payload`, encrypting
+    /// with CCMP-128 when `peer` has an LMK and awaiting ACK for unicast peers.
+    #[cfg(feature = "esp-now")]
+    pub fn send_espnow_frame(&mut self, peer: [u8; 6], payload: &[u8]) -> Result<(), DriverError> {
+        let tx = self.tx.get_mut();
+        if !tx.initialized {
+            return Err(DriverError::NotInitialized);
+        }
+        if !tx.tx_pending_idle() || tx.tx_slot.is_in_flight() || self.espnow.has_pending_tx() {
+            return Err(DriverError::Lmac(LmacError::TxBusy));
+        }
+        let src = tx.sta.sta_mac();
+        let (len, rate, wait_ack) = self
+            .espnow
+            .build_tx_frame(peer, src, payload, tx.sta.tx_buf_mut())
+            .map_err(DriverError::EspNow)?;
+        self.espnow
+            .stage_pending_tx(peer, rate, wait_ack, &tx.sta.tx_buf_mut()[..len]);
+        let mut attempt_rate = rate;
+        let mut attempt_len = len;
+        loop {
+            let mpdu = &tx.sta.tx_buf_mut()[..attempt_len];
+            // JUSTIFICATION: `WifiController::init` / `init_pinned` guarantees
+            // `tx.tx_slot` remains pinned in place until `shutdown()`.
+            // SAFETY: `tx.tx_slot` is never moved while TX DMA is in flight.
+            let res = unsafe {
+                send_mpdu_on_slot_with_crypto(
+                    &mut tx.lmac,
+                    &mut tx.tx_slot,
+                    mpdu,
+                    attempt_rate,
+                    wait_ack,
+                    TxCrypto::SoftwareBypass,
+                )
+            };
+            match res {
+                Ok(()) => {
+                    let _ = self.espnow.on_tx_complete(true);
+                    return Ok(());
+                }
+                Err(e) => match self.espnow.on_tx_complete(false) {
+                    crate::espnow::EspNowTxCompleteAction::Retry {
+                        rate: r, len: l, ..
+                    } => {
+                        attempt_rate = r;
+                        attempt_len = l;
+                        if let Some(frame) = self.espnow.pending_tx_frame() {
+                            tx.sta.tx_buf_mut()[..attempt_len]
+                                .copy_from_slice(&frame[..attempt_len]);
+                        } else {
+                            return Err(match e {
+                                SlotTxError::Lmac(le) => DriverError::Lmac(le),
+                                SlotTxError::Ring(re) => DriverError::Ring(re),
+                            });
+                        }
+                    }
+                    crate::espnow::EspNowTxCompleteAction::Done => {
+                        return Err(match e {
+                            SlotTxError::Lmac(le) => DriverError::Lmac(le),
+                            SlotTxError::Ring(re) => DriverError::Ring(re),
+                        });
+                    }
+                },
+            }
+        }
+    }
+
+    /// Sets the ESP-NOW Primary Master Key (PMK).
+    #[cfg(feature = "esp-now")]
+    pub fn espnow_set_pmk(&mut self, pmk: [u8; 16]) {
+        self.espnow.set_pmk(pmk);
+    }
+
+    /// Adds an ESP-NOW peer to the peer table.
+    #[cfg(feature = "esp-now")]
+    pub fn espnow_add_peer(
+        &mut self,
+        peer: crate::espnow::EspNowPeer,
+    ) -> Result<(), crate::espnow::EspNowError> {
+        self.espnow.add_peer(peer)
+    }
+
+    /// Modifies an existing ESP-NOW peer in the peer table.
+    #[cfg(feature = "esp-now")]
+    pub fn espnow_mod_peer(
+        &mut self,
+        peer: crate::espnow::EspNowPeer,
+    ) -> Result<(), crate::espnow::EspNowError> {
+        self.espnow.mod_peer(peer)
+    }
+
+    /// Removes an ESP-NOW peer from the peer table.
+    #[cfg(feature = "esp-now")]
+    pub fn espnow_del_peer(&mut self, mac: [u8; 6]) -> Result<(), crate::espnow::EspNowError> {
+        self.espnow.del_peer(mac)
+    }
+
+    /// Looks up a registered ESP-NOW peer by MAC address.
+    #[cfg(feature = "esp-now")]
+    #[must_use]
+    pub fn espnow_get_peer(&self, mac: [u8; 6]) -> Option<&crate::espnow::EspNowPeer> {
+        self.espnow.get_peer(mac)
+    }
+
+    /// Registers an ESP-NOW RX callback.
+    #[cfg(feature = "esp-now")]
+    pub fn espnow_register_recv_cb(&mut self, cb: Option<crate::espnow::EspNowRecvCallback>) {
+        self.espnow.register_recv_cb(cb);
+    }
+
+    /// Registers an ESP-NOW TX completion status callback.
+    #[cfg(feature = "esp-now")]
+    pub fn espnow_register_send_cb(&mut self, cb: Option<crate::espnow::EspNowSendCallback>) {
+        self.espnow.register_send_cb(cb);
+    }
+
+    /// Configures ESP-NOW wake-window duty cycling (`interval_ms`, `window_ms`).
+    #[cfg(feature = "esp-now")]
+    pub fn espnow_set_wake_window(&mut self, interval_ms: u32, window_ms: u32) {
+        self.espnow.set_wake_window(interval_ms, window_ms);
+    }
+
+    /// Pops the oldest received ESP-NOW packet from the bounded RX ring.
+    #[cfg(feature = "esp-now")]
+    pub fn espnow_pop_rx(&mut self) -> Option<crate::espnow::EspNowRxPacket> {
+        self.espnow.pop_rx()
     }
 
     /// Returns the cumulative number of failed outbound Ethernet frames.
@@ -2117,6 +2327,91 @@ mod tests {
         assert_eq!(ctrl.coex().state(), CoexState::Idle);
 
         ctrl.shutdown();
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    #[cfg(feature = "esp-now")]
+    #[test]
+    fn test_controller_espnow_tx_ack_and_rx_dispatch() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        static ACK_OK: AtomicUsize = AtomicUsize::new(0);
+        fn send_cb(_dst: [u8; 6], status: crate::espnow::EspNowSendStatus) {
+            if status == crate::espnow::EspNowSendStatus::Success {
+                ACK_OK.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let mut bus_a = MockWifiMmioBus::new();
+        bus_a.auto_init_3d24 = true;
+        bus_a.auto_tx_done = true;
+        let mut slot_a = Box::new(MaybeUninit::<WifiController<MockWifiMmioBus>>::uninit());
+        let ctrl_a = WifiController::init_in_place(&mut slot_a, bus_a);
+        let mac_a = [0x02, 0x11, 0x22, 0x33, 0x44, 0xAA];
+        // SAFETY: `slot_a` is heap-allocated and stays pinned for this test.
+        unsafe { ctrl_a.init(Some(mac_a)).expect("init A") };
+
+        let mut bus_b = MockWifiMmioBus::new();
+        bus_b.auto_init_3d24 = true;
+        bus_b.auto_tx_done = true;
+        let mut slot_b = Box::new(MaybeUninit::<WifiController<MockWifiMmioBus>>::uninit());
+        let ctrl_b = WifiController::init_in_place(&mut slot_b, bus_b);
+        let mac_b = [0x02, 0x11, 0x22, 0x33, 0x44, 0xBB];
+        // SAFETY: `slot_b` is heap-allocated and stays pinned for this test.
+        unsafe { ctrl_b.init(Some(mac_b)).expect("init B") };
+
+        let pmk = *b"ctrl_pmk_1234567";
+        let lmk = *b"ctrl_lmk_7654321";
+        ctrl_a.espnow_set_pmk(pmk);
+        ctrl_b.espnow_set_pmk(pmk);
+        ctrl_a.espnow_register_send_cb(Some(send_cb));
+
+        ctrl_a
+            .espnow_add_peer(crate::espnow::EspNowPeer {
+                mac: mac_b,
+                channel: 1,
+                ifidx: VifId::Sta,
+                lmk: Some(lmk),
+                rate: WifiPhyRate::Rate6m,
+            })
+            .expect("add peer B");
+        ctrl_b
+            .espnow_add_peer(crate::espnow::EspNowPeer {
+                mac: mac_a,
+                channel: 1,
+                ifidx: VifId::Sta,
+                lmk: Some(lmk),
+                rate: WifiPhyRate::Rate6m,
+            })
+            .expect("add peer A");
+
+        let ack_before = ACK_OK.load(Ordering::Relaxed);
+        let payload = b"controller-espnow-msg";
+        ctrl_a
+            .send_espnow_frame(mac_b, payload)
+            .expect("send_espnow_frame");
+        assert_eq!(ACK_OK.load(Ordering::Relaxed), ack_before + 1);
+
+        let expected_len = 24 + 8 + 6 + payload.len() + 8;
+        let tx_frame = ctrl_a.tx.get_mut().sta.tx_buf_mut()[..expected_len].to_vec();
+
+        // Inject encrypted MPDU into B's RX ring with 4-byte FCS and poll B.
+        let mut rx_with_fcs = tx_frame;
+        rx_with_fcs.extend_from_slice(&[0u8; 4]);
+        ctrl_b
+            .rx_ring
+            .test_inject_hw_rx_frame(0, rx_with_fcs.len(), &rx_with_fcs);
+        ctrl_b.poll(10).expect("poll B");
+
+        let rx_pkt = ctrl_b.espnow_pop_rx().expect("pop espnow rx");
+        assert_eq!(rx_pkt.src_mac, mac_a);
+        assert_eq!(rx_pkt.payload(), b"controller-espnow-msg");
+
+        ctrl_a.shutdown();
+        ctrl_b.shutdown();
         crate::phy_bridge::host_mock_reset();
     }
 }
