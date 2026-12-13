@@ -996,21 +996,22 @@ impl ApMacCore {
         let mut idx = 0usize;
         while idx < MAX_AP_CLIENTS {
             let req = self.clients[idx].as_mut().and_then(|client| {
-                if client.state.is_authorized() {
-                    client.replay_counter = client.replay_counter.saturating_add(1);
-                    client.state = ApClientState::GroupRekeySent;
-                    Some((
-                        client.mac,
-                        client.replay_counter,
-                        client.key_mgmt,
-                        client.ptk.kck,
-                        client.ptk.kek,
-                    ))
-                } else {
-                    None
+                if !client.state.is_authorized() {
+                    return None;
                 }
+                let pn = client.next_tx_pn()?;
+                client.replay_counter = client.replay_counter.saturating_add(1);
+                client.state = ApClientState::GroupRekeySent;
+                Some((
+                    client.mac,
+                    client.replay_counter,
+                    client.key_mgmt,
+                    client.ptk.kck,
+                    client.ptk.kek,
+                    pn,
+                ))
             });
-            if let Some((sta_mac, replay, key_mgmt, mut kck, mut kek)) = req {
+            if let Some((sta_mac, replay, key_mgmt, mut kck, mut kek, pn)) = req {
                 let kver = self.eapol_kver(key_mgmt);
                 let mut eapol = [0u8; 160];
                 if let Ok(len) = build_group_m1(
@@ -1022,7 +1023,7 @@ impl ApMacCore {
                     &kek,
                     &mut eapol,
                 ) {
-                    self.send_eapol_frame(&sta_mac, &eapol[..len], sink);
+                    self.send_encrypted_eapol_frame(idx, &sta_mac, pn, &eapol[..len], sink);
                 }
                 zeroize_bytes(&mut kck);
                 zeroize_bytes(&mut kek);
@@ -2506,9 +2507,11 @@ impl ApMacCore {
             return Some(eth_len);
         }
 
-        // WPA2-PSK mode: unencrypted frames are permitted ONLY for EAPOL-Key (0x888E).
+        // WPA2-PSK mode: unencrypted frames are permitted ONLY for EAPOL-Key (0x888E)
+        // before the client is authorized (CVE-2020-26140).
         if !parsed.is_protected {
-            if parsed.payload.len() >= 8
+            if !client_state.is_authorized()
+                && parsed.payload.len() >= 8
                 && parsed.payload[0..6] == LLC_SNAP_HDR
                 && parsed.payload[6..8] == ETHERTYPE_EAPOL
             {
@@ -2521,7 +2524,7 @@ impl ApMacCore {
             return None;
         }
 
-        self.decrypt_wpa2_data_frame(slot_idx, raw_mpdu, parsed, now_ms, eth_out)
+        self.decrypt_wpa2_data_frame(slot_idx, raw_mpdu, parsed, now_ms, sink, eth_out)
     }
 
     fn decrypt_wpa2_data_frame(
@@ -2530,6 +2533,7 @@ impl ApMacCore {
         raw_mpdu: &[u8],
         parsed: &crate::frames_80211::ParsedFrame<'_>,
         now_ms: u64,
+        sink: &mut impl ApTxSink,
         eth_out: &mut [u8],
     ) -> Option<usize> {
         let mut pt_buf = [0u8; 1600];
@@ -2574,6 +2578,11 @@ impl ApMacCore {
         }
 
         if pt_len < 8 || pt_buf[0..6] != LLC_SNAP_HDR {
+            zeroize_bytes(&mut pt_buf[..pt_len]);
+            return None;
+        }
+        if pt_buf[6..8] == ETHERTYPE_EAPOL {
+            self.handle_eapol_rx(slot_idx, &pt_buf[8..pt_len], now_ms, sink);
             zeroize_bytes(&mut pt_buf[..pt_len]);
             return None;
         }
@@ -2863,6 +2872,60 @@ impl ApMacCore {
         mpdu[30..32].copy_from_slice(&ETHERTYPE_EAPOL);
         mpdu[32..total_len].copy_from_slice(eapol);
         let _ = sink.send_mpdu(&mpdu[..total_len], WifiPhyRate::Rate1mL, true);
+    }
+
+    fn send_encrypted_eapol_frame(
+        &mut self,
+        slot_idx: usize,
+        sta_mac: &[u8; 6],
+        pn: u64,
+        eapol: &[u8],
+        sink: &mut impl ApTxSink,
+    ) {
+        let mut mpdu = [0u8; 384];
+        let Some(total_len) = 48usize.checked_add(eapol.len()) else {
+            return;
+        };
+        if total_len > mpdu.len() {
+            return;
+        }
+        let seq = self.next_seq();
+        let mut hdr = [0u8; 24];
+        hdr[0] = 0x08;
+        hdr[1] = 0x42; // ToDS=0, FromDS=1, Protected=1
+        hdr[4..10].copy_from_slice(sta_mac);
+        hdr[10..16].copy_from_slice(&self.config.ap_mac);
+        hdr[16..22].copy_from_slice(&self.config.ap_mac);
+        hdr[22..24].copy_from_slice(&((seq & 0x0FFF) << 4).to_le_bytes());
+        let mut llc_snap = [0u8; 8];
+        llc_snap[0..6].copy_from_slice(&LLC_SNAP_HDR);
+        llc_snap[6..8].copy_from_slice(&ETHERTYPE_EAPOL);
+
+        let enc_len = {
+            let Some(client) = self.clients[slot_idx].as_ref() else {
+                return;
+            };
+            let fallback_cipher;
+            let aes_key = match client.ptk_cipher.as_ref() {
+                Some(c) => c.expanded(),
+                None => {
+                    fallback_cipher = InstalledCipherKey::new(&client.ptk.tk);
+                    fallback_cipher.expanded()
+                }
+            };
+            ccmp_encrypt_mpdu_split_with_key(
+                aes_key, 0, pn, &hdr, &llc_snap, eapol, &mut mpdu,
+            )
+            .ok()
+        };
+        if let Some(mpdu_len) = enc_len {
+            let _ = sink.send_mpdu_with_crypto(
+                &mpdu[..mpdu_len],
+                WifiPhyRate::Rate1mL,
+                true,
+                TxCrypto::SoftwareBypass,
+            );
+        }
     }
 
     fn send_eapol_m1(&mut self, slot_idx: usize, sink: &mut impl ApTxSink) {
@@ -3599,12 +3662,12 @@ mod tests {
         let cfg = ApConfig::for_setup_mac(AP_MAC, 1);
         assert_eq!(cfg.ssid_bytes(), b"KlipperCam-Setup-D4EC");
         assert_eq!(cfg.channel, 1);
-        assert!(ApMacCore::new(cfg.clone()).is_ok());
+        assert!(ApMacCore::new(cfg).is_ok());
 
-        let mut bad_ch = cfg.clone();
+        let mut bad_ch = cfg;
         bad_ch.channel = 0;
         assert_eq!(
-            ApMacCore::new(bad_ch.clone()).err(),
+            ApMacCore::new(bad_ch).err(),
             Some(ApError::InvalidConfig)
         );
         bad_ch.channel = 12;
@@ -3613,7 +3676,7 @@ mod tests {
         let mut bad_ssid = cfg;
         bad_ssid.ssid_len = 0;
         assert_eq!(
-            ApMacCore::new(bad_ssid.clone()).err(),
+            ApMacCore::new(bad_ssid).err(),
             Some(ApError::InvalidConfig)
         );
         bad_ssid.ssid_len = 33;

@@ -1421,7 +1421,7 @@ mod tests {
 
         // Partial sequence block with bad CRC followed by new header byte 0x80 | 0x42
         assert!(ak.feed(0x80 | 0x01, bssid).is_ok()); // bad crc7
-        assert!(ak.feed(0x80 | 0x00, bssid).is_ok()); // seq_idx = 0
+        assert!(ak.feed(0x80, bssid).is_ok()); // seq_idx = 0
         assert!(ak.feed(0x100 | 0x55, bssid).is_ok()); // 1 byte of data
         assert_eq!(
             ak.feed(0x80 | 0x42, bssid),

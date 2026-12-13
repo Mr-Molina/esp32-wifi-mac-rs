@@ -735,7 +735,7 @@ mod tests {
         assert!(m_min.distance_cm < 0);
 
         // 48-bit 0.1 ns TOD/TOA wraparound: t1 just before 2^48 * 100 ps, t4 wrapped past 0.
-        let period = ((1u64 << 48) * 100) as u64;
+        let period = (1u64 << 48) * 100;
         let t1 = period - 100_000;
         let t4 = 120_000; // resp_delta = 220_000 ps
         let m_wrap = FtmMeasurement::compute(2, t1, 1_050_000, 1_250_000, t4, -45);

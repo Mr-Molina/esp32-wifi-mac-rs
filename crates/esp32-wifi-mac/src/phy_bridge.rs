@@ -2031,7 +2031,7 @@ mod tests {
             register_dual_core_dport_stall_isr();
             reg_c.store(true, Ordering::Release);
             while !stop_c.load(Ordering::Acquire) {
-                let _ = with_mmio_rmw_lock(|| {
+                with_mmio_rmw_lock(|| {
                     iters_c.fetch_add(1, Ordering::Relaxed);
                 });
                 std::thread::yield_now();

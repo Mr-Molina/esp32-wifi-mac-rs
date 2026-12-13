@@ -9,11 +9,6 @@ members = [
     "crates/esp32-wifi-mesh",
 ]
 
-[workspace.package]
-version = "0.1.0"
-edition = "2021"
-license = "Apache-2.0 OR MIT"
-
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 static_mut_refs = "deny"
