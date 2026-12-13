@@ -2,6 +2,13 @@
 
 > **CRITICAL RULE:** All new entries MUST be prepended directly below this block using the `## YYYY-MM-DD HH:MM | Antigravity | [project-tag] Session Title` header format (`[project-tag]` matches `[a-zA-Z0-9_-]+` so `wakeup_bootstrap.py` extracts `recent_project_tags`). When an agent wakes up, it reads the top entry. When it sleeps (`/goodbye`), it prepends the top entry.
 
+## 2026-12-13 17:07 | Antigravity (IDE) | [esp32-wifi-mac-rs] Vendor Parity Phases 0-6, Host E2E Suite, and HIL Prep
+**Scope**: Executed Phases 0-6, Task 7.1 E2E/budget suite, and Task 7.2 HIL script across esp32-wifi-mac, esp32-wpa2, esp32-rf-clock, esp32-eap, esp32-wifi-mesh, and esp-wifi-sys-esp32-seam
+- **Key Outcomes**:
+  - All 53 capability rows implemented; check-no-stubs.py --strict (0 findings), 348 workspace tests, 266 all-feature tests, cargo deny check, and check-size.sh --strict-budget (148288/153600 B Flash, 106/49152 B SRAM) passed
+  - **Repo & Hygiene Telemetry**: branch `main` (github_synced) | hygiene `0 secrets, 0 scratch`
+- **Next-Session Handoff Notes**: Flash target_bench.rs to /dev/ttyUSB1 and run scripts/hil-parity-suite.py on physical ESP32 hardware to sign off Task 7.2
+
 ## 2026-12-13 13:24 | Antigravity (IDE) | [esp32-wifi-mac-rs] Vendor C Wi-Fi parity Phases 0-4 complete
 **Scope**: Implemented all 21 parity gaps (GAP-01..GAP-21) across esp32-wifi-mac, esp32-wpa2, esp32-rf-clock, and esp-wifi-sys-esp32-seam
 - **Key Outcomes**:
