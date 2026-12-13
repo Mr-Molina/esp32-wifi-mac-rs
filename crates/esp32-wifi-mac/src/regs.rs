@@ -285,6 +285,10 @@ pub const RX_LAST_DSCR_REG: u32 = 0x3FF7_3090;
 
 /// MAC RX configuration register 0x309C.
 pub const MAC_RX_REG_309C: u32 = 0x3FF7_309C;
+/// Hardware CSI capture enable bit in `MAC_RX_REG_309C` (`1 << 23`, verified from `libpp.a::hal_mac_set_csi`).
+pub const MAC_RX_CSI_ENABLE_BIT: u32 = 1 << 23;
+/// Hardware CSI 802.11 ACK dump enable bit in `MAC_RX_REG_30F8` / `MAC_RX_REG_30FC` (`1 << 29`, verified from `libpp.a::ic_csi_set_config`).
+pub const MAC_RX_CSI_DUMP_ACK_BIT: u32 = 1 << 29;
 /// MAC RX configuration register 0x30A4.
 pub const MAC_RX_REG_30A4: u32 = 0x3FF7_30A4;
 /// MAC RX configuration register 0x30F8.

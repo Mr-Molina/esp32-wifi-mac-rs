@@ -13,6 +13,7 @@ esp32-wpa2 = { path = "../esp32-wpa2", default-features = false }
 smoltcp = { version = "0.13", default-features = false, features = ["medium-ethernet", "proto-ipv4", "socket-raw"] }
 
 [features]
+csi-ftm = []
 embassy-net = ["dep:embassy-net-driver"]
 enterprise-eap = ["dep:esp32-eap"]
 esp-now = []

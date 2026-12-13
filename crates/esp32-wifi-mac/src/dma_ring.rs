@@ -260,6 +260,21 @@ impl WifiRxCtrl {
             read_le_u32(hdr, 6),
         ))
     }
+
+    /// Splits an RX DMA payload buffer (after the 28-byte `rx_ctrl` header) into
+    /// `(mpdu, csi_slice)` when `csi-ftm` is enabled.
+    #[cfg(feature = "csi-ftm")]
+    #[inline]
+    pub fn extract_csi_slice<'a>(
+        &self,
+        rx_payload: &'a [u8],
+    ) -> Result<(&'a [u8], &'a [u8]), DmaRingError> {
+        let mpdu_len = usize::from(self.sig_len);
+        if rx_payload.len() < mpdu_len {
+            return Err(DmaRingError::BufferTooShort);
+        }
+        Ok(rx_payload.split_at(mpdu_len))
+    }
 }
 
 /// 4-byte aligned hardware RX DMA descriptor (12 bytes).

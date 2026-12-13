@@ -2595,6 +2595,50 @@ impl<B: WifiMmioBus> LmacHal<B> {
         );
         self.bus.mem_barrier();
     }
+
+    /// Enables or disables hardware CSI capture (`MAC_RX_REG_309C` bit 23 from
+    /// `hal_mac_set_csi`) and optional 802.11 ACK CSI dump (`MAC_RX_REG_30F8`/
+    /// `MAC_RX_REG_30FC` bit 29 from `ic_csi_set_config`).
+    #[cfg(feature = "csi-ftm")]
+    pub fn set_csi_enabled(&mut self, enable: bool, dump_ack: bool) {
+        let r309c = self.bus.read_reg(regs::MAC_RX_REG_309C);
+        let next_309c = if enable {
+            r309c | regs::MAC_RX_CSI_ENABLE_BIT
+        } else {
+            r309c & !regs::MAC_RX_CSI_ENABLE_BIT
+        };
+        self.bus.write_reg(regs::MAC_RX_REG_309C, next_309c);
+
+        let r30f8 = self.bus.read_reg(regs::MAC_RX_REG_30F8);
+        let next_30f8 = if enable && dump_ack {
+            r30f8 | regs::MAC_RX_CSI_DUMP_ACK_BIT
+        } else {
+            r30f8 & !regs::MAC_RX_CSI_DUMP_ACK_BIT
+        };
+        self.bus.write_reg(regs::MAC_RX_REG_30F8, next_30f8);
+
+        let r30fc = self.bus.read_reg(regs::MAC_RX_REG_30FC);
+        let next_30fc = if enable && dump_ack {
+            r30fc | regs::MAC_RX_CSI_DUMP_ACK_BIT
+        } else {
+            r30fc & !regs::MAC_RX_CSI_DUMP_ACK_BIT
+        };
+        self.bus.write_reg(regs::MAC_RX_REG_30FC, next_30fc);
+        self.bus.mem_barrier();
+    }
+
+    /// Latches the STA hardware TSF counter (`TSF_CTRL_REG`) and returns the
+    /// timestamp scaled to picoseconds for FTM timing.
+    #[cfg(feature = "csi-ftm")]
+    pub fn latch_ftm_timestamp_ps(&mut self) -> u64 {
+        let ctrl = self.bus.read_reg(regs::TSF_CTRL_REG);
+        self.bus
+            .write_reg(regs::TSF_CTRL_REG, ctrl | regs::TSF_CTRL_LATCH_STA);
+        self.bus.mem_barrier();
+        let lo = u64::from(self.bus.read_reg(regs::TSF_LO_REG));
+        let hi = u64::from(self.bus.read_reg(regs::TSF_HI_REG));
+        ((hi << 32) | lo).saturating_mul(1_000_000)
+    }
 }
 
 #[cfg(test)]

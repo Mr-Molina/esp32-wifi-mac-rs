@@ -10,6 +10,8 @@ pub mod ba_reorder;
 pub mod chip_hal;
 pub mod coex;
 pub mod controller;
+#[cfg(feature = "csi-ftm")]
+pub mod csi_ftm;
 pub mod dma_ring;
 #[cfg(feature = "embassy-net")]
 pub mod embassy_driver;
@@ -92,6 +94,12 @@ pub use crate::controller::ApNetDevice;
 pub use crate::controller::StaNetDevice;
 pub use crate::controller::VifTxToken;
 pub use crate::controller::WifiController;
+
+#[cfg(feature = "csi-ftm")]
+pub use crate::csi_ftm::{
+    CsiConfig, CsiFtmError, CsiRxCallback, CsiRxInfo, CsiSubcarrierIter, FtmConfig, FtmMeasurement,
+    FtmRole, FtmSession, FtmState, FtmStatus,
+};
 
 pub use crate::lmac_mmio::HardwareWifiMmioBus;
 pub use crate::lmac_mmio::LmacError;

@@ -261,6 +261,14 @@ pub struct WifiController<B: WifiMmioBus = HardwareWifiMmioBus> {
     coex: CoexArbiter,
     #[cfg(feature = "esp-now")]
     espnow: crate::espnow::EspNowManager,
+    #[cfg(feature = "csi-ftm")]
+    csi_config: crate::csi_ftm::CsiConfig,
+    #[cfg(feature = "csi-ftm")]
+    csi_enabled: bool,
+    #[cfg(feature = "csi-ftm")]
+    csi_cb: Option<crate::csi_ftm::CsiRxCallback>,
+    #[cfg(feature = "csi-ftm")]
+    ftm_session: Option<crate::csi_ftm::FtmSession>,
     promiscuous_enabled: bool,
     promiscuous_filter: crate::sniffer::PromiscuousFilter,
     promiscuous_ctrl_filter: crate::sniffer::PromiscuousCtrlFilter,
@@ -288,6 +296,14 @@ impl<B: WifiMmioBus> WifiController<B> {
                 coex: _,
                 #[cfg(feature = "esp-now")]
                     espnow: _,
+                #[cfg(feature = "csi-ftm")]
+                    csi_config: _,
+                #[cfg(feature = "csi-ftm")]
+                    csi_enabled: _,
+                #[cfg(feature = "csi-ftm")]
+                    csi_cb: _,
+                #[cfg(feature = "csi-ftm")]
+                    ftm_session: _,
                 promiscuous_enabled: _,
                 promiscuous_filter: _,
                 promiscuous_ctrl_filter: _,
@@ -321,6 +337,14 @@ impl<B: WifiMmioBus> WifiController<B> {
             core::ptr::addr_of_mut!((*ptr).coex).write(CoexArbiter::new(CoexPreference::Balance));
             #[cfg(feature = "esp-now")]
             core::ptr::addr_of_mut!((*ptr).espnow).write(crate::espnow::EspNowManager::new());
+            #[cfg(feature = "csi-ftm")]
+            {
+                core::ptr::addr_of_mut!((*ptr).csi_config)
+                    .write(crate::csi_ftm::CsiConfig::default());
+                core::ptr::addr_of_mut!((*ptr).csi_enabled).write(false);
+                core::ptr::addr_of_mut!((*ptr).csi_cb).write(None);
+                core::ptr::addr_of_mut!((*ptr).ftm_session).write(None);
+            }
             core::ptr::addr_of_mut!((*ptr).promiscuous_enabled).write(false);
             core::ptr::addr_of_mut!((*ptr).promiscuous_filter)
                 .write(crate::sniffer::PromiscuousFilter::NONE);
@@ -348,6 +372,14 @@ impl<B: WifiMmioBus> WifiController<B> {
             coex: CoexArbiter::new(CoexPreference::Balance),
             #[cfg(feature = "esp-now")]
             espnow: crate::espnow::EspNowManager::new(),
+            #[cfg(feature = "csi-ftm")]
+            csi_config: crate::csi_ftm::CsiConfig::new(),
+            #[cfg(feature = "csi-ftm")]
+            csi_enabled: false,
+            #[cfg(feature = "csi-ftm")]
+            csi_cb: None,
+            #[cfg(feature = "csi-ftm")]
+            ftm_session: None,
             promiscuous_enabled: false,
             promiscuous_filter: crate::sniffer::PromiscuousFilter::NONE,
             promiscuous_ctrl_filter: crate::sniffer::PromiscuousCtrlFilter::ALL,
@@ -2177,6 +2209,137 @@ impl<B: WifiMmioBus> WifiController<B> {
     /// received management frames.
     pub fn set_vendor_ie_callback(&mut self, cb: Option<crate::sniffer::VendorIeCallback>) {
         self.vendor_ie_cb = cb;
+    }
+
+    /// Validates and stores hardware CSI capture configuration.
+    #[cfg(feature = "csi-ftm")]
+    pub fn set_csi_config(&mut self, config: crate::csi_ftm::CsiConfig) -> Result<(), DriverError> {
+        config
+            .validate()
+            .map_err(|_| DriverError::Lmac(LmacError::InvalidParam))?;
+        self.csi_config = config;
+        Ok(())
+    }
+
+    /// Returns the active hardware CSI capture configuration.
+    #[cfg(feature = "csi-ftm")]
+    #[must_use]
+    pub const fn csi_config(&self) -> crate::csi_ftm::CsiConfig {
+        self.csi_config
+    }
+
+    /// Enables or disables hardware CSI capture (`MAC_RX_REG_309C` bit 23) and registers `cb`.
+    #[cfg(feature = "csi-ftm")]
+    pub fn set_csi_enabled(
+        &mut self,
+        enable: bool,
+        cb: Option<crate::csi_ftm::CsiRxCallback>,
+    ) -> Result<(), DriverError> {
+        self.csi_enabled = enable;
+        self.csi_cb = if enable { cb } else { None };
+        let dump_ack = enable && self.csi_config.lltf_en;
+        self.tx.get_mut().lmac.set_csi_enabled(enable, dump_ack);
+        Ok(())
+    }
+
+    /// Returns `true` if hardware CSI capture is enabled.
+    #[cfg(feature = "csi-ftm")]
+    #[must_use]
+    pub const fn is_csi_enabled(&self) -> bool {
+        self.csi_enabled
+    }
+
+    /// Dispatches a captured CSI RX buffer to the registered callback if CSI is enabled.
+    #[cfg(feature = "csi-ftm")]
+    pub fn dispatch_csi_rx(
+        &self,
+        rx_ctrl: WifiRxCtrl,
+        mpdu: &[u8],
+        csi_buf: &[u8],
+        first_word_invalid: bool,
+    ) {
+        if !self.csi_enabled {
+            return;
+        }
+        if let Some(cb) = self.csi_cb {
+            if let Ok(info) = crate::csi_ftm::CsiRxInfo::from_rx_buffer(
+                rx_ctrl,
+                mpdu,
+                csi_buf,
+                first_word_invalid,
+            ) {
+                cb(&info);
+            }
+        }
+    }
+
+    /// Starts an IEEE 802.11mc FTM Initiator session.
+    #[cfg(feature = "csi-ftm")]
+    pub fn ftm_initiate_session(
+        &mut self,
+        config: crate::csi_ftm::FtmConfig,
+    ) -> Result<(), DriverError> {
+        self.ftm_session = Some(crate::csi_ftm::FtmSession::new(
+            crate::csi_ftm::FtmRole::Initiator,
+            config,
+        ));
+        Ok(())
+    }
+
+    /// Starts an IEEE 802.11mc FTM Responder session.
+    #[cfg(feature = "csi-ftm")]
+    pub fn ftm_start_responder(
+        &mut self,
+        config: crate::csi_ftm::FtmConfig,
+    ) -> Result<(), DriverError> {
+        self.ftm_session = Some(crate::csi_ftm::FtmSession::new(
+            crate::csi_ftm::FtmRole::Responder,
+            config,
+        ));
+        Ok(())
+    }
+
+    /// Updates FTM Responder T1/T4 calibration offsets in picoseconds.
+    #[cfg(feature = "csi-ftm")]
+    pub fn ftm_set_responder_cal_offset(
+        &mut self,
+        t1_offset_ps: i64,
+        t4_offset_ps: i64,
+    ) -> Result<(), DriverError> {
+        let Some(sess) = self.ftm_session.as_mut() else {
+            return Err(DriverError::Lmac(LmacError::InvalidParam));
+        };
+        sess.set_responder_cal_offset(t1_offset_ps, t4_offset_ps);
+        Ok(())
+    }
+
+    /// Ends the active FTM session.
+    #[cfg(feature = "csi-ftm")]
+    pub fn ftm_end_session(&mut self) -> Result<(), DriverError> {
+        if let Some(sess) = self.ftm_session.as_mut() {
+            sess.end(crate::csi_ftm::FtmStatus::UserTerm);
+        }
+        Ok(())
+    }
+
+    /// Returns a reference to the active FTM session, if any.
+    #[cfg(feature = "csi-ftm")]
+    #[must_use]
+    pub const fn ftm_session(&self) -> Option<&crate::csi_ftm::FtmSession> {
+        self.ftm_session.as_ref()
+    }
+
+    /// Returns a mutable reference to the active FTM session, if any.
+    #[cfg(feature = "csi-ftm")]
+    pub fn ftm_session_mut(&mut self) -> Option<&mut crate::csi_ftm::FtmSession> {
+        self.ftm_session.as_mut()
+    }
+
+    /// Latches the hardware TSF counter and returns the timestamp in picoseconds.
+    #[cfg(feature = "csi-ftm")]
+    #[must_use]
+    pub fn ftm_latch_timestamp_ps(&mut self) -> u64 {
+        self.tx.get_mut().lmac.latch_ftm_timestamp_ps()
     }
 
     #[allow(clippy::too_many_arguments)]
