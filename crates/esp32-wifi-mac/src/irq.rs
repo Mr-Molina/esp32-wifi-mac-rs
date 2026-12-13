@@ -13,6 +13,7 @@ use core::sync::atomic::AtomicU8;
 use core::sync::atomic::Ordering;
 use core::task::Waker;
 
+use crate::lmac_mmio::VifId;
 use crate::regs;
 
 /// Interrupt status bit indicating scan completion (`1 << 12`).
@@ -29,40 +30,29 @@ const WAKER_READY: u8 = 2;
 /// and async / polling network drivers.
 pub static WIFI_IRQ_NOTIFY: WifiIrqNotify = WifiIrqNotify::new();
 
-/// Lock-free ISR-to-task notification state for Wi-Fi MAC interrupts.
+/// Lock-free 3-state (`IDLE` / `WRITING` / `READY`) atomic [`Waker`] slot.
 ///
-/// Uses atomic flags and counters for event signaling alongside a 3-state
-/// (`IDLE` / `WRITING` / `READY`) lock-free [`Waker`] slot so [`Self::wake`]
-/// never spins or deadlocks when invoked from an interrupt handler.
-pub struct WifiIrqNotify {
-    rx_pending: AtomicBool,
-    tx_done: AtomicBool,
-    scan_done: AtomicBool,
-    rx_count: AtomicU32,
-    tx_count: AtomicU32,
-    waker_state: AtomicU8,
-    waker_slot: UnsafeCell<MaybeUninit<Waker>>,
+/// [`Self::wake`] never spins if the slot is `WAKER_IDLE` or `WAKER_WRITING`,
+/// making it safe to invoke directly from an interrupt handler.
+pub struct AtomicWakerSlot {
+    state: AtomicU8,
+    slot: UnsafeCell<MaybeUninit<Waker>>,
 }
 
-// JUSTIFICATION: All flag/counter fields are atomic; `waker_slot` is accessed
-// exclusively by whichever caller atomically transitions `waker_state` to
-// `WAKER_WRITING`, and `core::task::Waker` is `Send + Sync`.
-// SAFETY: Exclusive access to `waker_slot` is enforced by the `waker_state`
-// atomic state machine (`WAKER_IDLE` <-> `WAKER_WRITING` <-> `WAKER_READY`).
-unsafe impl Sync for WifiIrqNotify {}
+// JUSTIFICATION: `state` is atomic and `slot` is accessed exclusively by the
+// caller that atomically transitions `state` to `WAKER_WRITING`; `Waker` is
+// `Send + Sync`.
+// SAFETY: Exclusive access to `slot` is enforced by the `state` atomic state
+// machine (`WAKER_IDLE` <-> `WAKER_WRITING` <-> `WAKER_READY`).
+unsafe impl Sync for AtomicWakerSlot {}
 
-impl WifiIrqNotify {
-    /// Creates a new [`WifiIrqNotify`] with all flags cleared and no waker.
+impl AtomicWakerSlot {
+    /// Creates an empty [`AtomicWakerSlot`].
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            rx_pending: AtomicBool::new(false),
-            tx_done: AtomicBool::new(false),
-            scan_done: AtomicBool::new(false),
-            rx_count: AtomicU32::new(0),
-            tx_count: AtomicU32::new(0),
-            waker_state: AtomicU8::new(WAKER_IDLE),
-            waker_slot: UnsafeCell::new(MaybeUninit::uninit()),
+            state: AtomicU8::new(WAKER_IDLE),
+            slot: UnsafeCell::new(MaybeUninit::uninit()),
         }
     }
 
@@ -70,9 +60,9 @@ impl WifiIrqNotify {
     ///
     /// Replaces any previously registered waker if it differs according to
     /// [`Waker::will_wake`].
-    pub fn register_waker(&self, waker: &Waker) {
+    pub fn register(&self, waker: &Waker) {
         loop {
-            match self.waker_state.compare_exchange_weak(
+            match self.state.compare_exchange_weak(
                 WAKER_IDLE,
                 WAKER_WRITING,
                 Ordering::Acquire,
@@ -80,18 +70,18 @@ impl WifiIrqNotify {
             ) {
                 Ok(_) => {
                     // JUSTIFICATION: State transitioned `IDLE -> WRITING`,
-                    // granting exclusive write access to `waker_slot`.
-                    // SAFETY: No other reader or writer can access `waker_slot`
-                    // while `waker_state == WAKER_WRITING`.
+                    // granting exclusive write access to `slot`.
+                    // SAFETY: No other reader or writer can access `slot`
+                    // while `state == WAKER_WRITING`.
                     unsafe {
-                        (*self.waker_slot.get()).write(waker.clone());
+                        (*self.slot.get()).write(waker.clone());
                     }
-                    self.waker_state.store(WAKER_READY, Ordering::Release);
+                    self.state.store(WAKER_READY, Ordering::Release);
                     return;
                 }
                 Err(WAKER_READY) => {
                     if self
-                        .waker_state
+                        .state
                         .compare_exchange_weak(
                             WAKER_READY,
                             WAKER_WRITING,
@@ -101,30 +91,30 @@ impl WifiIrqNotify {
                         .is_ok()
                     {
                         // JUSTIFICATION: State transitioned `READY -> WRITING`,
-                        // so `waker_slot` holds an initialized `Waker` owned
+                        // so `slot` holds an initialized `Waker` owned
                         // exclusively by this caller.
-                        // SAFETY: `waker_slot` was initialized before entering
+                        // SAFETY: `slot` was initialized before entering
                         // `WAKER_READY`, and `WAKER_WRITING` prevents aliasing.
-                        let old = unsafe { (*self.waker_slot.get()).assume_init_read() };
+                        let old = unsafe { (*self.slot.get()).assume_init_read() };
                         if old.will_wake(waker) {
                             // JUSTIFICATION: Re-store existing `Waker` without
                             // cloning when `will_wake` reports equivalence.
-                            // SAFETY: `waker_state == WAKER_WRITING` gives
-                            // exclusive access to `waker_slot`.
+                            // SAFETY: `state == WAKER_WRITING` gives exclusive
+                            // access to `slot`.
                             unsafe {
-                                (*self.waker_slot.get()).write(old);
+                                (*self.slot.get()).write(old);
                             }
                         } else {
                             drop(old);
                             // JUSTIFICATION: Replace stale `Waker` with the
                             // newly registered one under `WAKER_WRITING`.
-                            // SAFETY: `waker_state == WAKER_WRITING` gives
-                            // exclusive access to `waker_slot`.
+                            // SAFETY: `state == WAKER_WRITING` gives exclusive
+                            // access to `slot`.
                             unsafe {
-                                (*self.waker_slot.get()).write(waker.clone());
+                                (*self.slot.get()).write(waker.clone());
                             }
                         }
-                        self.waker_state.store(WAKER_READY, Ordering::Release);
+                        self.state.store(WAKER_READY, Ordering::Release);
                         return;
                     }
                 }
@@ -142,7 +132,7 @@ impl WifiIrqNotify {
     #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     pub fn wake(&self) {
         if self
-            .waker_state
+            .state
             .compare_exchange(
                 WAKER_READY,
                 WAKER_WRITING,
@@ -151,28 +141,199 @@ impl WifiIrqNotify {
             )
             .is_ok()
         {
-            // JUSTIFICATION: State transitioned `READY -> WRITING`, so
-            // `waker_slot` holds an initialized `Waker` and we hold exclusive
-            // ownership to move it out before returning to `WAKER_IDLE`.
-            // SAFETY: `waker_slot` was initialized before `WAKER_READY` was
+            // JUSTIFICATION: State transitioned `READY -> WRITING`, so `slot`
+            // holds an initialized `Waker` and we hold exclusive ownership to
+            // move it out before returning to `WAKER_IDLE`.
+            // SAFETY: `slot` was initialized before `WAKER_READY` was
             // published, and `WAKER_WRITING` prevents concurrent access.
-            let waker = unsafe { (*self.waker_slot.get()).assume_init_read() };
-            self.waker_state.store(WAKER_IDLE, Ordering::Release);
+            let waker = unsafe { (*self.slot.get()).assume_init_read() };
+            self.state.store(WAKER_IDLE, Ordering::Release);
             waker.wake();
         }
     }
 
+    /// Drops any stored [`Waker`] without waking it.
+    pub fn reset(&self) {
+        if self
+            .state
+            .compare_exchange(
+                WAKER_READY,
+                WAKER_WRITING,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            // JUSTIFICATION: State transitioned `READY -> WRITING`, granting
+            // exclusive ownership to drop the stored `Waker`.
+            // SAFETY: `slot` was initialized before `WAKER_READY`.
+            let old = unsafe { (*self.slot.get()).assume_init_read() };
+            self.state.store(WAKER_IDLE, Ordering::Release);
+            drop(old);
+        }
+    }
+}
+
+impl Default for AtomicWakerSlot {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for AtomicWakerSlot {
+    fn drop(&mut self) {
+        if *self.state.get_mut() == WAKER_READY {
+            // JUSTIFICATION: `&mut self` guarantees exclusive access and
+            // `state == WAKER_READY` guarantees `slot` is initialized.
+            // SAFETY: Dropping the initialized `Waker` once on struct drop.
+            unsafe {
+                self.slot.get_mut().assume_init_drop();
+            }
+            *self.state.get_mut() = WAKER_IDLE;
+        }
+    }
+}
+
+/// Per-VIF async waker slots for RX frame arrival, TX buffer availability,
+/// and link state transitions.
+pub struct VifWakers {
+    /// Waker notified when an RX Ethernet frame is ready for this VIF.
+    pub rx_waker: AtomicWakerSlot,
+    /// Waker notified when TX capacity becomes available for this VIF.
+    pub tx_waker: AtomicWakerSlot,
+    /// Waker notified when this VIF's link state changes.
+    pub link_waker: AtomicWakerSlot,
+}
+
+impl VifWakers {
+    /// Creates a new [`VifWakers`] with all three slots empty.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            rx_waker: AtomicWakerSlot::new(),
+            tx_waker: AtomicWakerSlot::new(),
+            link_waker: AtomicWakerSlot::new(),
+        }
+    }
+
+    /// Clears all three waker slots without waking them.
+    pub fn reset(&self) {
+        self.rx_waker.reset();
+        self.tx_waker.reset();
+        self.link_waker.reset();
+    }
+}
+
+impl Default for VifWakers {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Lock-free ISR-to-task notification state for Wi-Fi MAC interrupts.
+///
+/// Uses atomic flags and counters for event signaling alongside 3-state
+/// (`IDLE` / `WRITING` / `READY`) lock-free [`Waker`] slots so [`Self::wake`]
+/// never spins or deadlocks when invoked from an interrupt handler.
+pub struct WifiIrqNotify {
+    rx_pending: AtomicBool,
+    tx_done: AtomicBool,
+    scan_done: AtomicBool,
+    rx_count: AtomicU32,
+    tx_count: AtomicU32,
+    waker: AtomicWakerSlot,
+    vifs: [VifWakers; 2],
+}
+
+impl WifiIrqNotify {
+    /// Creates a new [`WifiIrqNotify`] with all flags cleared and no wakers.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            rx_pending: AtomicBool::new(false),
+            tx_done: AtomicBool::new(false),
+            scan_done: AtomicBool::new(false),
+            rx_count: AtomicU32::new(0),
+            tx_count: AtomicU32::new(0),
+            waker: AtomicWakerSlot::new(),
+            vifs: [VifWakers::new(), VifWakers::new()],
+        }
+    }
+
+    /// Returns the per-VIF waker slots for `vif`.
+    #[inline]
+    #[must_use]
+    pub const fn vif_wakers(&self, vif: VifId) -> &VifWakers {
+        &self.vifs[vif as usize]
+    }
+
+    /// Registers `waker` on the global slot to be notified on the next [`Self::wake`] call.
+    pub fn register_waker(&self, waker: &Waker) {
+        self.waker.register(waker);
+    }
+
+    /// Wakes the global registered [`Waker`], if one is currently stored.
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    pub fn wake(&self) {
+        self.waker.wake();
+    }
+
+    /// Registers `waker` for RX readiness notifications on `vif`.
+    #[inline]
+    pub fn register_vif_rx_waker(&self, vif: VifId, waker: &Waker) {
+        self.vif_wakers(vif).rx_waker.register(waker);
+    }
+
+    /// Registers `waker` for TX readiness notifications on `vif`.
+    #[inline]
+    pub fn register_vif_tx_waker(&self, vif: VifId, waker: &Waker) {
+        self.vif_wakers(vif).tx_waker.register(waker);
+    }
+
+    /// Registers `waker` for link state change notifications on `vif`.
+    #[inline]
+    pub fn register_vif_link_waker(&self, vif: VifId, waker: &Waker) {
+        self.vif_wakers(vif).link_waker.register(waker);
+    }
+
+    /// Wakes the RX waker for `vif`, if one is registered.
+    #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    pub fn wake_vif_rx(&self, vif: VifId) {
+        self.vif_wakers(vif).rx_waker.wake();
+    }
+
+    /// Wakes the TX waker for `vif`, if one is registered.
+    #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    pub fn wake_vif_tx(&self, vif: VifId) {
+        self.vif_wakers(vif).tx_waker.wake();
+    }
+
+    /// Wakes the link waker for `vif`, if one is registered.
+    #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    pub fn wake_vif_link(&self, vif: VifId) {
+        self.vif_wakers(vif).link_waker.wake();
+    }
+
     /// Records MAC interrupt events from `irq_bits` and wakes any registered
-    /// [`Waker`].
+    /// [`Waker`]s.
     #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     pub fn record_isr(&self, irq_bits: u32) {
         if (irq_bits & regs::INT_RX_MASK) != 0 {
             self.rx_pending.store(true, Ordering::Release);
             self.rx_count.fetch_add(1, Ordering::Relaxed);
+            self.vifs[0].rx_waker.wake();
+            self.vifs[1].rx_waker.wake();
         }
         if (irq_bits & (regs::INT_TX_DONE | regs::INT_TX_COLL | regs::INT_TX_TIMEOUT)) != 0 {
             self.tx_done.store(true, Ordering::Release);
             self.tx_count.fetch_add(1, Ordering::Relaxed);
+            self.vifs[0].tx_waker.wake();
+            self.vifs[1].tx_waker.wake();
         }
         if (irq_bits & INT_SCAN_DONE) != 0 {
             self.scan_done.store(true, Ordering::Release);
@@ -235,30 +396,16 @@ impl WifiIrqNotify {
         self.tx_count.load(Ordering::Relaxed)
     }
 
-    /// Clears all pending flags, resets counters, and drops any stored waker.
+    /// Clears all pending flags, resets counters, and drops any stored wakers.
     pub fn reset(&self) {
         self.rx_pending.store(false, Ordering::Release);
         self.tx_done.store(false, Ordering::Release);
         self.scan_done.store(false, Ordering::Release);
         self.rx_count.store(0, Ordering::Release);
         self.tx_count.store(0, Ordering::Release);
-        if self
-            .waker_state
-            .compare_exchange(
-                WAKER_READY,
-                WAKER_WRITING,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            )
-            .is_ok()
-        {
-            // JUSTIFICATION: State transitioned `READY -> WRITING`, granting
-            // exclusive ownership to drop the stored `Waker`.
-            // SAFETY: `waker_slot` was initialized before `WAKER_READY`.
-            let old = unsafe { (*self.waker_slot.get()).assume_init_read() };
-            self.waker_state.store(WAKER_IDLE, Ordering::Release);
-            drop(old);
-        }
+        self.waker.reset();
+        self.vifs[0].reset();
+        self.vifs[1].reset();
     }
 }
 
@@ -266,20 +413,6 @@ impl Default for WifiIrqNotify {
     #[inline]
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl Drop for WifiIrqNotify {
-    fn drop(&mut self) {
-        if *self.waker_state.get_mut() == WAKER_READY {
-            // JUSTIFICATION: `&mut self` guarantees exclusive access and
-            // `waker_state == WAKER_READY` guarantees `waker_slot` is initialized.
-            // SAFETY: Dropping the initialized `Waker` once on struct drop.
-            unsafe {
-                self.waker_slot.get_mut().assume_init_drop();
-            }
-            *self.waker_state.get_mut() = WAKER_IDLE;
-        }
     }
 }
 
@@ -384,5 +517,39 @@ mod tests {
         assert!(WIFI_IRQ_NOTIFY.take_scan_done());
 
         WIFI_IRQ_NOTIFY.reset();
+    }
+
+    #[test]
+    fn test_per_vif_waker_slots_are_independent() {
+        let notify = WifiIrqNotify::new();
+        let sta_rx = AtomicUsize::new(0);
+        let sta_tx = AtomicUsize::new(0);
+        let sta_link = AtomicUsize::new(0);
+        let ap_rx = AtomicUsize::new(0);
+
+        let w_sta_rx = make_test_waker(&sta_rx);
+        let w_sta_tx = make_test_waker(&sta_tx);
+        let w_sta_link = make_test_waker(&sta_link);
+        let w_ap_rx = make_test_waker(&ap_rx);
+
+        notify.register_vif_rx_waker(VifId::Sta, &w_sta_rx);
+        notify.register_vif_tx_waker(VifId::Sta, &w_sta_tx);
+        notify.register_vif_link_waker(VifId::Sta, &w_sta_link);
+        notify.register_vif_rx_waker(VifId::Ap, &w_ap_rx);
+
+        notify.wake_vif_rx(VifId::Sta);
+        assert_eq!(sta_rx.load(Ordering::SeqCst), 1);
+        assert_eq!(sta_tx.load(Ordering::SeqCst), 0);
+        assert_eq!(sta_link.load(Ordering::SeqCst), 0);
+        assert_eq!(ap_rx.load(Ordering::SeqCst), 0);
+
+        notify.wake_vif_tx(VifId::Sta);
+        notify.wake_vif_link(VifId::Sta);
+        assert_eq!(sta_tx.load(Ordering::SeqCst), 1);
+        assert_eq!(sta_link.load(Ordering::SeqCst), 1);
+        assert_eq!(ap_rx.load(Ordering::SeqCst), 0);
+
+        notify.wake_vif_rx(VifId::Ap);
+        assert_eq!(ap_rx.load(Ordering::SeqCst), 1);
     }
 }

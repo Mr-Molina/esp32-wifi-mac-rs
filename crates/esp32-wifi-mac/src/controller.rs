@@ -51,8 +51,8 @@ use crate::sta_fsm::StaState;
 /// `smoltcp` TX token bound to a specific virtual interface ([`VifId::Sta`] or
 /// [`VifId::Ap`]).
 pub struct VifTxToken<'a, B: WifiMmioBus = HardwareWifiMmioBus> {
-    tx: &'a TxCell<B>,
-    vif: VifId,
+    pub(crate) tx: &'a TxCell<B>,
+    pub(crate) vif: VifId,
 }
 
 impl<'a, B: WifiMmioBus> smoltcp::phy::TxToken for VifTxToken<'a, B> {
@@ -65,8 +65,8 @@ impl<'a, B: WifiMmioBus> smoltcp::phy::TxToken for VifTxToken<'a, B> {
 /// Independent `smoltcp::phy::Device` representing the Station (VIF 0) interface
 /// returned by [`WifiController::split_devices`].
 pub struct StaNetDevice<'a, B: WifiMmioBus = HardwareWifiMmioBus> {
-    rx_queue: &'a mut RxEthQueue,
-    tx: &'a TxCell<B>,
+    pub(crate) rx_queue: &'a mut RxEthQueue,
+    pub(crate) tx: &'a TxCell<B>,
 }
 
 impl<'a, B: WifiMmioBus> smoltcp::phy::Device for StaNetDevice<'a, B> {
@@ -137,8 +137,8 @@ impl<'a, B: WifiMmioBus> smoltcp::phy::Device for StaNetDevice<'a, B> {
 /// Independent `smoltcp::phy::Device` representing the SoftAP (VIF 1) interface
 /// returned by [`WifiController::split_devices`].
 pub struct ApNetDevice<'a, B: WifiMmioBus = HardwareWifiMmioBus> {
-    rx_queue: &'a mut RxEthQueue,
-    tx: &'a TxCell<B>,
+    pub(crate) rx_queue: &'a mut RxEthQueue,
+    pub(crate) tx: &'a TxCell<B>,
 }
 
 impl<'a, B: WifiMmioBus> smoltcp::phy::Device for ApNetDevice<'a, B> {
@@ -381,6 +381,7 @@ impl<B: WifiMmioBus> WifiController<B> {
             return Err(DriverError::NotInitialized);
         }
         tx.now_ms = now_ms;
+        let was_connected = tx.sta.is_connected();
         tx.cancel_pending_tx();
         let (lmac, tx_slot, sta, tx_pending_active) = tx.sta_sink_and_core();
         let mut sink = DriverTxSink {
@@ -389,6 +390,9 @@ impl<B: WifiMmioBus> WifiController<B> {
             tx_pending_active,
         };
         sta.disconnect(reason, now_ms, &mut sink)?;
+        if was_connected && !tx.sta.is_connected() {
+            crate::irq::WIFI_IRQ_NOTIFY.wake_vif_link(VifId::Sta);
+        }
         Ok(())
     }
 
@@ -410,6 +414,7 @@ impl<B: WifiMmioBus> WifiController<B> {
         ApMacCore::init_in_place(&mut tx.ap, cfg)?;
         tx.ap_active = true;
         tx.sta_active = false;
+        crate::irq::WIFI_IRQ_NOTIFY.wake_vif_link(VifId::Ap);
         Ok(())
     }
 
@@ -434,6 +439,7 @@ impl<B: WifiMmioBus> WifiController<B> {
         tx.ap_active = true;
         tx.sta_active = true;
         tx.now_ms = now_ms;
+        crate::irq::WIFI_IRQ_NOTIFY.wake_vif_link(VifId::Ap);
         Ok(())
     }
 
@@ -454,6 +460,7 @@ impl<B: WifiMmioBus> WifiController<B> {
             tx.clear_ap();
             tx.sta_active = true;
             self.ap_rx_queue.clear();
+            crate::irq::WIFI_IRQ_NOTIFY.wake_vif_link(VifId::Ap);
         }
     }
 
@@ -541,6 +548,7 @@ impl<B: WifiMmioBus> WifiController<B> {
                     };
                     if let Some(len) = eth_len {
                         ap_rx_queue.commit_tail(len);
+                        crate::irq::WIFI_IRQ_NOTIFY.wake_vif_rx(VifId::Ap);
                         accepted = true;
                     }
                 } else if let Some(spill_q) = spill.as_deref_mut() {
@@ -620,6 +628,7 @@ impl<B: WifiMmioBus> WifiController<B> {
                     Ok(Some(len)) => {
                         if !sta_rx_queue.is_full() {
                             sta_rx_queue.commit_tail(len);
+                            crate::irq::WIFI_IRQ_NOTIFY.wake_vif_rx(VifId::Sta);
                             diag.rx_eth_delivered = diag.rx_eth_delivered.saturating_add(1);
                             accepted = true;
                         } else if let Some(spill_q) = spill.as_deref_mut() {
@@ -680,17 +689,23 @@ impl<B: WifiMmioBus> WifiController<B> {
             return Err(DriverError::NotInitialized);
         }
         tx.now_ms = now_ms;
+        let prev_sta_connected = tx.sta.is_connected();
 
         let irq = tx.lmac.poll_and_clear_irqs();
         if irq.panic_wdt {
             crate::phy_bridge::phy_arm_bb_wdt(true);
         }
+        let was_in_flight = tx.tx_slot.is_in_flight();
         if tx.tx_pending_idle() {
             reclaim_tx_slot_if_drained(&mut tx.lmac, &mut tx.tx_slot);
         } else {
             tx.advance_pending_tx(irq.tx_timeout);
         }
         tx.drain_wmm_tx_queue();
+        if was_in_flight && !tx.tx_slot.is_in_flight() {
+            crate::irq::WIFI_IRQ_NOTIFY.wake_vif_tx(VifId::Sta);
+            crate::irq::WIFI_IRQ_NOTIFY.wake_vif_tx(VifId::Ap);
+        }
 
         let mut processed = 0usize;
         let mut recycled = 0usize;
@@ -809,10 +824,16 @@ impl<B: WifiMmioBus> WifiController<B> {
             if !tx.sta.is_connected() && !tx.tx_pending_idle() {
                 tx.cancel_pending_tx();
             }
+            if tx.sta.is_connected() != prev_sta_connected {
+                crate::irq::WIFI_IRQ_NOTIFY.wake_vif_link(VifId::Sta);
+            }
             if let Err(err) = tick_res {
                 tx.last_sta_error = Some(err);
                 return Err(DriverError::Sta(err));
             }
+        }
+        if tx.sta.is_connected() != prev_sta_connected {
+            crate::irq::WIFI_IRQ_NOTIFY.wake_vif_link(VifId::Sta);
         }
 
         tx.drain_wmm_tx_queue();
@@ -859,6 +880,7 @@ impl<B: WifiMmioBus> WifiController<B> {
             rx_state,
         };
         let prev_err = tx.last_sta_error.take();
+        let prev_sta_connected = tx.sta.is_connected();
         let mut no_spill = None;
         let _ = Self::dispatch_rx_mpdu(
             tx,
@@ -870,6 +892,9 @@ impl<B: WifiMmioBus> WifiController<B> {
             now_ms,
             &mut no_spill,
         );
+        if tx.sta.is_connected() != prev_sta_connected {
+            crate::irq::WIFI_IRQ_NOTIFY.wake_vif_link(VifId::Sta);
+        }
         if let Some(err) = tx.last_sta_error.take() {
             return Err(DriverError::Sta(err));
         }

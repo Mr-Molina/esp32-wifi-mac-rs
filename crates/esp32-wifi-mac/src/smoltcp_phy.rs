@@ -758,6 +758,19 @@ impl RxEthQueue {
         self.count -= 1;
         Some(&self.frames[idx][..len])
     }
+
+    #[cfg(feature = "embassy-net")]
+    #[inline]
+    pub(crate) fn pop_slice_mut(&mut self) -> Option<&mut [u8]> {
+        if self.count == 0 {
+            return None;
+        }
+        let idx = self.head;
+        let len = usize::from(self.lens[idx]).min(self.frames[idx].len());
+        self.head = (self.head + 1) % RX_ETH_QUEUE_CAP;
+        self.count -= 1;
+        Some(&mut self.frames[idx][..len])
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

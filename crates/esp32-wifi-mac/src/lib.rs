@@ -8,6 +8,8 @@ pub mod chip_hal;
 pub mod coex;
 pub mod controller;
 pub mod dma_ring;
+#[cfg(feature = "embassy-net")]
+pub mod embassy_driver;
 pub mod frames_80211;
 pub mod irq;
 pub mod lmac_mmio;
@@ -39,6 +41,9 @@ pub use crate::dma_ring::DmaRingError;
 pub use crate::dma_ring::WifiRxCtrl;
 pub use crate::dma_ring::WifiRxRing;
 pub use crate::dma_ring::WifiTxSlot;
+
+#[cfg(feature = "embassy-net")]
+pub use crate::embassy_driver::EmbassyRxToken;
 
 pub use crate::irq::on_wifi_mac_isr;
 pub use crate::irq::WifiIrqNotify;

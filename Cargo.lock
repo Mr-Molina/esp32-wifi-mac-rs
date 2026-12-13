@@ -507,6 +507,7 @@ version = "0.1.0"
 name = "esp32-wifi-mac"
 version = "0.1.0"
 dependencies = [
+ "embassy-net-driver",
  "esp-phy",
  "esp-wifi-sys-esp32",
  "esp32-wpa2",

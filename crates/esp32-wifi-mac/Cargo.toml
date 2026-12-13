@@ -7,8 +7,12 @@ license = "Apache-2.0 OR MIT"
 description = "Pure-Rust ESP32 802.11 STA MAC, LMAC DMA, and smoltcp phy adapter"
 
 [dependencies]
+embassy-net-driver = { version = "0.2", optional = true }
 esp32-wpa2 = { path = "../esp32-wpa2", default-features = false }
 smoltcp = { version = "0.13", default-features = false, features = ["medium-ethernet", "proto-ipv4", "socket-raw"] }
+
+[features]
+embassy-net = ["dep:embassy-net-driver"]
 
 [target.'cfg(target_arch = "xtensa")'.dependencies]
 esp-phy = { version = "0.3.0", features = ["esp32"] }
