@@ -3255,7 +3255,7 @@ impl StaMacCore {
             self.insert_scan_candidate(candidate);
             return;
         }
-        if !info.has_ccmp || !(info.has_psk || info.has_sae || info.has_owe) {
+        if !info.has_ccmp || !(info.has_psk || info.has_sae || info.has_owe || info.has_eap) {
             return;
         }
         if info.has_h2e {
@@ -3281,7 +3281,10 @@ impl StaMacCore {
                     | WPA_KEY_MGMT_SAE
                     | WPA_KEY_MGMT_FT_SAE
                     | WPA_KEY_MGMT_SAE_PK
-                    | WPA_KEY_MGMT_OWE))
+                    | WPA_KEY_MGMT_OWE
+                    | WPA_KEY_MGMT_IEEE8021X
+                    | WPA_KEY_MGMT_IEEE8021X_SHA256
+                    | WPA_KEY_MGMT_IEEE8021X_SUITE_B_192))
                 == 0
             || data.group_cipher != WPA_CIPHER_CCMP
             || !self
@@ -3596,7 +3599,20 @@ impl StaMacCore {
             }
             return Err(StaError::Frame(FrameError::MalformedHeader));
         }
-        if (self.state == StaState::Connected || self.ptk.is_some())
+        let wps_unencrypted_ok = {
+            #[cfg(feature = "wps-dpp")]
+            {
+                self.wps_enrollee.is_some()
+                    && self.ptk.is_none()
+                    && self.active_key_mgmt == WPA_KEY_MGMT_NONE
+            }
+            #[cfg(not(feature = "wps-dpp"))]
+            {
+                false
+            }
+        };
+        if !wps_unencrypted_ok
+            && (self.state == StaState::Connected || self.ptk.is_some())
             && (!parsed.is_protected || ccmp.is_none())
         {
             if from_scratch {

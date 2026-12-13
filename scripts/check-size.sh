@@ -1,6 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+STRICT_BUDGET=0
+for arg in "$@"; do
+    case "$arg" in
+        --strict-budget)
+            STRICT_BUDGET=1
+            ;;
+        *)
+            echo "ERROR: unknown argument '$arg' (supported: --strict-budget)" >&2
+            exit 2
+            ;;
+    esac
+done
+
 if [ -f "$HOME/export-esp.sh" ]; then
     # shellcheck source=/dev/null
     source "$HOME/export-esp.sh"
@@ -44,6 +57,10 @@ if [ -n "$SIZE_BIN" ]; then
         exit 1
     fi
 else
+    if [ "$STRICT_BUDGET" -eq 1 ]; then
+        echo "ERROR: xtensa-esp32-elf-size not found under --strict-budget" >&2
+        exit 1
+    fi
     echo "WARNING: xtensa-esp32-elf-size not found; skipping budget check" >&2
     ls -lh "$RLIB"
 fi
@@ -80,5 +97,9 @@ if [ -n "$OBJDUMP_BIN" ]; then
 
     echo "OK: wifi_mac_hard_isr is in .iram1.text with zero .text Flash relocations."
 else
+    if [ "$STRICT_BUDGET" -eq 1 ]; then
+        echo "ERROR: xtensa-esp32-elf-objdump not found under --strict-budget" >&2
+        exit 1
+    fi
     echo "WARNING: xtensa-esp32-elf-objdump not found; skipping IRAM relocation audit" >&2
 fi
