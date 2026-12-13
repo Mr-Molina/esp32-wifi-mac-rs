@@ -29,10 +29,8 @@ BASELINE_IDS: frozenset[str] = frozenset(
     {
         "STUB-03",  # lmac_mmio.rs:380 non-xtensa read_reg -> let _ = addr; 0
         "STUB-04",  # lmac_mmio.rs:399 non-xtensa write_reg -> let _ = (addr, val);
-        "STUB-05",  # coex.rs unwired from esp32-wifi-mac
         "STUB-06",  # chip_hal.rs unwired from esp32-wifi-mac
         "STUB-09",  # sta_fsm.rs use_hw_ccmp_tx defaults to false
-        "STUB-10",  # esp-wifi-sys-esp32-seam/build.rs ignores libcoexist feature
     }
 )
 
