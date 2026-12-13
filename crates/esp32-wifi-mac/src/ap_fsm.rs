@@ -59,7 +59,7 @@ use crate::frames_80211::build_addba_resp;
 use crate::frames_80211::build_ap_deauth;
 use crate::frames_80211::build_assoc_resp;
 use crate::frames_80211::build_assoc_resp_with_ie;
-use crate::frames_80211::build_beacon;
+use crate::frames_80211::build_beacon_with_tim;
 use crate::frames_80211::build_deauth_frame;
 use crate::frames_80211::build_disassoc_frame;
 use crate::frames_80211::build_open_auth_resp;
@@ -357,6 +357,72 @@ const AP_GTK_KEY_SLOT_2: u8 = 3;
 const AP_PTK_KEY_SLOT_START: u8 = 5;
 const AP_PTK_KEY_SLOT_END: u8 = 19;
 const AP_PTK_SLOT_COUNT: usize = (AP_PTK_KEY_SLOT_END - AP_PTK_KEY_SLOT_START + 1) as usize;
+const AP_PS_QUEUE_CAP: usize = 4;
+const AP_PS_FRAME_MAX: usize = 1600;
+const AP_DTIM_PERIOD: u8 = 2;
+
+/// Fixed-capacity 4-frame FIFO queue for sleeping SoftAP clients and DTIM broadcasts.
+struct PsClientQueue {
+    frames: [[u8; AP_PS_FRAME_MAX]; AP_PS_QUEUE_CAP],
+    lens: [u16; AP_PS_QUEUE_CAP],
+    head: usize,
+    len: usize,
+}
+
+impl PsClientQueue {
+    const fn new() -> Self {
+        Self {
+            frames: [[0u8; AP_PS_FRAME_MAX]; AP_PS_QUEUE_CAP],
+            lens: [0u16; AP_PS_QUEUE_CAP],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    /// Initializes a [`PsClientQueue`] in place without staging `frames` on the stack.
+    ///
+    /// # Safety
+    /// `ptr` must be non-null, properly aligned, and valid for writes of `Self`.
+    unsafe fn init_in_place(ptr: *mut Self) {
+        // SAFETY: Caller guarantees `ptr` is valid for writes of `Self`.
+        // `lens`, `head`, and `len` are initialized; `frames` entries are
+        // written before being read up to `lens[idx]`.
+        unsafe {
+            core::ptr::addr_of_mut!((*ptr).lens).write([0u16; AP_PS_QUEUE_CAP]);
+            core::ptr::addr_of_mut!((*ptr).head).write(0);
+            core::ptr::addr_of_mut!((*ptr).len).write(0);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn push(&mut self, eth_frame: &[u8]) -> bool {
+        if self.len >= AP_PS_QUEUE_CAP || eth_frame.len() > AP_PS_FRAME_MAX {
+            return false;
+        }
+        let tail = (self.head + self.len) % AP_PS_QUEUE_CAP;
+        self.frames[tail][..eth_frame.len()].copy_from_slice(eth_frame);
+        self.lens[tail] = eth_frame.len() as u16;
+        self.len += 1;
+        true
+    }
+
+    fn pop(&mut self, out: &mut [u8]) -> Option<(usize, bool)> {
+        if self.len == 0 {
+            return None;
+        }
+        let n = usize::from(self.lens[self.head]);
+        if out.len() < n || n > AP_PS_FRAME_MAX {
+            return None;
+        }
+        out[..n].copy_from_slice(&self.frames[self.head][..n]);
+        self.head = (self.head + 1) % AP_PS_QUEUE_CAP;
+        self.len -= 1;
+        Some((n, self.len > 0))
+    }
+}
 
 /// Association and security lifecycle state for a tracked SoftAP station.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -399,6 +465,8 @@ struct ApClient {
     mgmt_rx_pn: u64,
     assoc_rsn_ie: [u8; 128],
     assoc_rsn_ie_len: usize,
+    pm_sleeping: bool,
+    ps_queue: PsClientQueue,
 }
 
 impl ApClient {
@@ -427,6 +495,8 @@ impl ApClient {
             mgmt_rx_pn: 0,
             assoc_rsn_ie: [0u8; 128],
             assoc_rsn_ie_len: 0,
+            pm_sleeping: false,
+            ps_queue: PsClientQueue::new(),
         }
     }
 }
@@ -464,6 +534,9 @@ pub struct ApMacCore {
     last_gtk_rekey_ms: u64,
     hw_key_slots: [Option<[u8; 6]>; AP_PTK_SLOT_COUNT],
     use_hw_ccmp_tx: bool,
+    dtim_period: u8,
+    dtim_count: u8,
+    dtim_bcast_queue: PsClientQueue,
 }
 
 impl Drop for ApMacCore {
@@ -561,6 +634,9 @@ impl ApMacCore {
                 last_gtk_rekey_ms: _,
                 hw_key_slots: _,
                 use_hw_ccmp_tx: _,
+                dtim_period: _,
+                dtim_count: _,
+                dtim_bcast_queue: _,
             } = s;
         };
         // JUSTIFICATION: Initializing `ApMacCore` directly inside a
@@ -604,6 +680,9 @@ impl ApMacCore {
             core::ptr::addr_of_mut!((*ptr).last_gtk_rekey_ms).write(0);
             core::ptr::addr_of_mut!((*ptr).hw_key_slots).write([None; AP_PTK_SLOT_COUNT]);
             core::ptr::addr_of_mut!((*ptr).use_hw_ccmp_tx).write(true);
+            core::ptr::addr_of_mut!((*ptr).dtim_period).write(AP_DTIM_PERIOD);
+            core::ptr::addr_of_mut!((*ptr).dtim_count).write(0);
+            PsClientQueue::init_in_place(core::ptr::addr_of_mut!((*ptr).dtim_bcast_queue));
             Ok(slot.assume_init_mut())
         }
     }
@@ -649,6 +728,9 @@ impl ApMacCore {
             last_gtk_rekey_ms: 0,
             hw_key_slots: [None; AP_PTK_SLOT_COUNT],
             use_hw_ccmp_tx: true,
+            dtim_period: AP_DTIM_PERIOD,
+            dtim_count: 0,
+            dtim_bcast_queue: PsClientQueue::new(),
         })
     }
 
@@ -877,14 +959,22 @@ impl ApMacCore {
         }
 
         let seq = self.next_seq();
+        let dtim_count = self.dtim_count;
+        let dtim_period = self.dtim_period.max(1);
+        let bcast_queued = !self.dtim_bcast_queue.is_empty();
+        let aid_bitmap = self.aid_sleeping_bitmap();
         let mut buf = [0u8; 256];
-        if let Ok(base_len) = build_beacon(
+        if let Ok(base_len) = build_beacon_with_tim(
             &self.config.ap_mac,
             self.config.ssid_bytes(),
             self.config.channel,
             BEACON_INTERVAL_TU,
             now_ms.saturating_mul(1_000),
             seq,
+            dtim_count,
+            dtim_period,
+            bcast_queued,
+            aid_bitmap,
             &mut buf,
         ) {
             let sec_offset = if self.config.channel <= 7 {
@@ -915,7 +1005,61 @@ impl ApMacCore {
                 }
             }
         }
+        self.dtim_count = if dtim_count == 0 {
+            dtim_period.saturating_sub(1)
+        } else {
+            dtim_count - 1
+        };
+        if dtim_count == 0 {
+            let mut eth_buf = [0u8; 1600];
+            let mut mpdu_buf = [0u8; 1600];
+            while let Some((eth_len, more_data)) = self.dtim_bcast_queue.pop(&mut eth_buf) {
+                let _ = self.transmit_eth_immediate(
+                    &eth_buf[..eth_len],
+                    more_data,
+                    &mut mpdu_buf,
+                    sink,
+                );
+            }
+        }
         self.last_beacon_ms = Some(now_ms);
+    }
+
+    fn aid_sleeping_bitmap(&self) -> u16 {
+        let mut bitmap = 0u16;
+        for client in self.clients.iter().flatten() {
+            if client.state == ApClientState::Authorized
+                && client.pm_sleeping
+                && !client.ps_queue.is_empty()
+                && (1..=15).contains(&client.aid)
+            {
+                bitmap |= 1u16 << client.aid;
+            }
+        }
+        bitmap
+    }
+
+    fn any_client_sleeping(&self) -> bool {
+        self.clients
+            .iter()
+            .flatten()
+            .any(|c| c.state == ApClientState::Authorized && c.pm_sleeping)
+    }
+
+    fn drain_client_ps_queue(&mut self, slot_idx: usize, sink: &mut impl ApTxSink) {
+        let mut eth_buf = [0u8; 1600];
+        let mut mpdu_buf = [0u8; 1600];
+        loop {
+            let popped = match self.clients[slot_idx].as_mut() {
+                Some(client) => client.ps_queue.pop(&mut eth_buf),
+                None => None,
+            };
+            let Some((eth_len, more_data)) = popped else {
+                break;
+            };
+            let _ =
+                self.transmit_eth_immediate(&eth_buf[..eth_len], more_data, &mut mpdu_buf, sink);
+        }
     }
 
     /// Processes a received 802.11 MPDU (FCS already stripped).
@@ -1002,6 +1146,34 @@ impl ApMacCore {
                 }
                 None
             }
+            FrameType::Control if parsed.subtype == 0x0A => {
+                if parsed.addr1 == self.config.ap_mac {
+                    if let Some(slot_idx) = self.find_client_slot(&parsed.addr2) {
+                        let mut eth_buf = [0u8; 1600];
+                        let popped = if let Some(client) = self.clients[slot_idx].as_mut() {
+                            if client.state == ApClientState::Authorized {
+                                client.last_seen_ms = now_ms;
+                                self.last_activity_ms = now_ms;
+                                client.ps_queue.pop(&mut eth_buf)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((eth_len, more_data)) = popped {
+                            let mut mpdu_buf = [0u8; 1600];
+                            let _ = self.transmit_eth_immediate(
+                                &eth_buf[..eth_len],
+                                more_data,
+                                &mut mpdu_buf,
+                                sink,
+                            );
+                        }
+                    }
+                }
+                None
+            }
             FrameType::Control | FrameType::Extension => None,
         }
     }
@@ -1076,6 +1248,16 @@ impl ApMacCore {
         out_mpdu: &mut [u8],
         sink: Option<&mut dyn ApTxSink>,
     ) -> Result<(usize, bool, TxCrypto), ApError> {
+        self.prepare_eth_mpdu_with_crypto_more_data(eth_frame, false, out_mpdu, sink)
+    }
+
+    fn prepare_eth_mpdu_with_crypto_more_data(
+        &mut self,
+        eth_frame: &[u8],
+        more_data: bool,
+        out_mpdu: &mut [u8],
+        sink: Option<&mut dyn ApTxSink>,
+    ) -> Result<(usize, bool, TxCrypto), ApError> {
         if eth_frame.len() < 14 {
             return Err(ApError::Frame(FrameError::InvalidPayload));
         }
@@ -1095,6 +1277,9 @@ impl ApMacCore {
             } else {
                 ap_eth_to_80211_data(eth_frame, &self.config.ap_mac, seq, out_mpdu)?
             };
+            if more_data && mpdu_len > 1 {
+                out_mpdu[1] |= 0x20;
+            }
             return Ok((mpdu_len, is_group, TxCrypto::SoftwareBypass));
         }
 
@@ -1107,7 +1292,7 @@ impl ApMacCore {
         let is_qos = tid != 0;
         let mut hdr = [0u8; 26];
         hdr[0] = if is_qos { 0x88 } else { 0x08 };
-        hdr[1] = 0x42; // FromDS=1, Protected=1
+        hdr[1] = 0x42 | if more_data { 0x20 } else { 0x00 }; // FromDS=1, Protected=1
         hdr[4..10].copy_from_slice(&da);
         hdr[10..16].copy_from_slice(&self.config.ap_mac);
         hdr[16..22].copy_from_slice(&eth_frame[6..12]);
@@ -1142,6 +1327,9 @@ impl ApMacCore {
                     pn,
                 )
                 .map_err(|_| ApError::BufferTooSmall)?;
+                if more_data && mpdu_len > 1 {
+                    out_mpdu[1] |= 0x20;
+                }
                 Ok((mpdu_len, true, TxCrypto::Hardware { key_slot: gtk_slot }))
             } else {
                 let mpdu_len = ccmp_encrypt_mpdu_split_with_key(
@@ -1181,6 +1369,9 @@ impl ApMacCore {
                     pn,
                 )
                 .map_err(|_| ApError::BufferTooSmall)?;
+                if more_data && mpdu_len > 1 {
+                    out_mpdu[1] |= 0x20;
+                }
                 Ok((mpdu_len, false, TxCrypto::Hardware { key_slot }))
             } else {
                 let fallback_cipher;
@@ -1200,6 +1391,37 @@ impl ApMacCore {
         }
     }
 
+    /// Buffers `eth_frame` if it is a group frame while any client is sleeping
+    /// or a unicast frame targeting a sleeping client. Returns `true` if buffered.
+    pub(crate) fn buffer_eth_if_ps(&mut self, eth_frame: &[u8]) -> bool {
+        if eth_frame.len() < 14 {
+            return false;
+        }
+        let is_group = (eth_frame[0] & 0x01) != 0;
+        if is_group {
+            if self.any_client_sleeping() {
+                let _ = self.dtim_bcast_queue.push(eth_frame);
+                return true;
+            }
+            return false;
+        }
+        let mut da = [0u8; 6];
+        da.copy_from_slice(&eth_frame[0..6]);
+        let Some(slot_idx) = self.find_client_slot(&da) else {
+            return false;
+        };
+        if self.clients[slot_idx]
+            .as_ref()
+            .is_some_and(|c| c.state == ApClientState::Authorized && c.pm_sleeping)
+        {
+            if let Some(client) = self.clients[slot_idx].as_mut() {
+                let _ = client.ps_queue.push(eth_frame);
+            }
+            return true;
+        }
+        false
+    }
+
     /// Encapsulates and transmits an outbound Ethernet-II frame from the SoftAP
     /// using a caller-supplied `mpdu_buf` scratch slice.
     ///
@@ -1212,8 +1434,29 @@ impl ApMacCore {
         mpdu_buf: &mut [u8],
         sink: &mut impl ApTxSink,
     ) -> Result<(), ApError> {
-        let (mpdu_len, is_group, tx_crypto) =
-            self.prepare_eth_mpdu_with_crypto(eth_frame, mpdu_buf, Some(sink))?;
+        if eth_frame.len() < 14 {
+            return Err(ApError::Frame(FrameError::InvalidPayload));
+        }
+        if self.buffer_eth_if_ps(eth_frame) {
+            return Ok(());
+        }
+
+        self.transmit_eth_immediate(eth_frame, false, mpdu_buf, sink)
+    }
+
+    fn transmit_eth_immediate(
+        &mut self,
+        eth_frame: &[u8],
+        more_data: bool,
+        mpdu_buf: &mut [u8],
+        sink: &mut impl ApTxSink,
+    ) -> Result<(), ApError> {
+        let (mpdu_len, is_group, tx_crypto) = self.prepare_eth_mpdu_with_crypto_more_data(
+            eth_frame,
+            more_data,
+            mpdu_buf,
+            Some(sink),
+        )?;
         let mpdu = &mpdu_buf[..mpdu_len];
 
         if is_group {
@@ -1835,6 +2078,23 @@ impl ApMacCore {
         let client_state = self.clients[slot_idx].as_ref()?.state;
         if !client_state.is_associated() {
             return None;
+        }
+
+        if client_state == ApClientState::Authorized {
+            let pm_bit = (raw_mpdu[1] & 0x10) != 0;
+            let was_sleeping = self.clients[slot_idx]
+                .as_ref()
+                .is_some_and(|c| c.pm_sleeping);
+            if pm_bit {
+                if let Some(entry) = &mut self.clients[slot_idx] {
+                    entry.pm_sleeping = true;
+                }
+            } else if was_sleeping {
+                if let Some(entry) = &mut self.clients[slot_idx] {
+                    entry.pm_sleeping = false;
+                }
+                self.drain_client_ps_queue(slot_idx, sink);
+            }
         }
 
         // Null Data / QoS Null keepalive refreshes authorized station activity.

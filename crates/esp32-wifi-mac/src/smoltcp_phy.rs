@@ -1062,6 +1062,9 @@ impl<B: WifiMmioBus> DriverTxState<B> {
             let Some(eth_frame) = self.sta.tx_buf_slice().get(..len) else {
                 return true;
             };
+            if ap.buffer_eth_if_ps(eth_frame) {
+                return false;
+            }
             ap.prepare_eth_mpdu(eth_frame, slot_buf)
         };
         let Ok((mpdu_len, is_group)) = mpdu_meta else {
@@ -2286,12 +2289,16 @@ mod tests {
         // Poll emits initial Beacon through the shared TX DMA slot.
         driver.poll(10).expect("ap poll beacon");
         let mut expected_beacon = [0u8; 128];
-        let beacon_len = crate::frames_80211::build_beacon(
+        let beacon_len = crate::frames_80211::build_beacon_with_tim(
             &ap_mac,
             b"KlipperCam-Setup-D4EC",
             6,
             100,
             10_000,
+            0,
+            0,
+            2,
+            false,
             0,
             &mut expected_beacon,
         )

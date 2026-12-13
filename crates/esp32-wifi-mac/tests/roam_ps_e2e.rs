@@ -604,3 +604,368 @@ fn modem_sleep_maximum_listen_interval_and_uapsd_trigger() {
 
     ctrl.shutdown();
 }
+
+const PHONE_MAC: [u8; 6] = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+const SOFTAP_PASS: &[u8] = b"supersecretpsk";
+
+fn build_ap_open_auth(bssid: [u8; 6], sta: [u8; 6], seq: u16) -> [u8; 30] {
+    let mut buf = [0u8; 30];
+    buf[0] = 0xB0;
+    buf[4..10].copy_from_slice(&bssid);
+    buf[10..16].copy_from_slice(&sta);
+    buf[16..22].copy_from_slice(&bssid);
+    buf[22..24].copy_from_slice(&((seq & 0x0FFF) << 4).to_le_bytes());
+    buf[26..28].copy_from_slice(&1u16.to_le_bytes());
+    buf
+}
+
+fn build_ap_assoc_req_rsn(
+    bssid: [u8; 6],
+    sta: [u8; 6],
+    ssid: &[u8],
+    rsn_ie: &[u8],
+    seq: u16,
+) -> ([u8; 160], usize) {
+    let mut buf = [0u8; 160];
+    buf[0] = 0x00;
+    buf[4..10].copy_from_slice(&bssid);
+    buf[10..16].copy_from_slice(&sta);
+    buf[16..22].copy_from_slice(&bssid);
+    buf[22..24].copy_from_slice(&((seq & 0x0FFF) << 4).to_le_bytes());
+    buf[24..26].copy_from_slice(&0x0411u16.to_le_bytes());
+    buf[26..28].copy_from_slice(&10u16.to_le_bytes());
+    let mut pos = 28;
+    buf[pos] = 0x00;
+    buf[pos + 1] = ssid.len() as u8;
+    buf[pos + 2..pos + 2 + ssid.len()].copy_from_slice(ssid);
+    pos += 2 + ssid.len();
+    buf[pos..pos + rsn_ie.len()].copy_from_slice(rsn_ie);
+    pos += rsn_ie.len();
+    (buf, pos)
+}
+
+fn build_tods_eapol(bssid: [u8; 6], sta: [u8; 6], seq: u16, eapol: &[u8]) -> ([u8; 256], usize) {
+    let mut buf = [0u8; 256];
+    buf[0] = 0x08;
+    buf[1] = 0x01;
+    buf[4..10].copy_from_slice(&bssid);
+    buf[10..16].copy_from_slice(&sta);
+    buf[16..22].copy_from_slice(&bssid);
+    buf[22..24].copy_from_slice(&((seq & 0x0FFF) << 4).to_le_bytes());
+    buf[24..32].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E]);
+    let total = 32 + eapol.len();
+    buf[32..total].copy_from_slice(eapol);
+    (buf, total)
+}
+
+fn build_null_data_pm(bssid: [u8; 6], sta: [u8; 6], seq: u16, pm: bool) -> [u8; 24] {
+    let mut buf = [0u8; 24];
+    buf[0] = 0x48;
+    buf[1] = 0x01 | if pm { 0x10 } else { 0x00 };
+    buf[4..10].copy_from_slice(&bssid);
+    buf[10..16].copy_from_slice(&sta);
+    buf[16..22].copy_from_slice(&bssid);
+    buf[22..24].copy_from_slice(&((seq & 0x0FFF) << 4).to_le_bytes());
+    buf
+}
+
+fn build_eth_frame_bytes(
+    da: [u8; 6],
+    sa: [u8; 6],
+    ethertype: u16,
+    payload: &[u8],
+) -> ([u8; 128], usize) {
+    let mut eth = [0u8; 128];
+    eth[0..6].copy_from_slice(&da);
+    eth[6..12].copy_from_slice(&sa);
+    eth[12..14].copy_from_slice(&ethertype.to_be_bytes());
+    let total = 14 + payload.len();
+    eth[14..total].copy_from_slice(payload);
+    (eth, total)
+}
+
+fn build_phone_eapol_m2_and_ptk(
+    bssid: [u8; 6],
+    sta: [u8; 6],
+    m1_mpdu: &[u8],
+    sta_rsn: &[u8],
+) -> (Ptk, [u8; 160], usize) {
+    let m1_eapol = &m1_mpdu[32..];
+    let mut replay = [0u8; 8];
+    replay.copy_from_slice(&m1_eapol[9..17]);
+    let mut anonce = [0u8; 32];
+    anonce.copy_from_slice(&m1_eapol[17..49]);
+    let snonce = [0x33u8; 32];
+
+    let mut pmk = [0u8; 32];
+    pbkdf2_hmac_sha1(SOFTAP_PASS, SSID, 4096, &mut pmk).expect("PMK");
+    let ptk = wpa_pmk_to_ptk(
+        &pmk,
+        b"Pairwise key expansion",
+        &bssid,
+        &sta,
+        &anonce,
+        &snonce,
+        false,
+    );
+
+    let total = 99 + sta_rsn.len();
+    let mut eapol = [0u8; 160];
+    eapol[0] = 0x02;
+    eapol[1] = 0x03;
+    eapol[2..4].copy_from_slice(&((total - 4) as u16).to_be_bytes());
+    eapol[4] = 0x02;
+    eapol[5..7].copy_from_slice(&0x010Au16.to_be_bytes());
+    eapol[7..9].copy_from_slice(&16u16.to_be_bytes());
+    eapol[9..17].copy_from_slice(&replay);
+    eapol[17..49].copy_from_slice(&snonce);
+    eapol[97..99].copy_from_slice(&(sta_rsn.len() as u16).to_be_bytes());
+    eapol[99..total].copy_from_slice(sta_rsn);
+    let mic = hmac_sha1_vector(&ptk.kck, &[&eapol[..total]]);
+    eapol[81..97].copy_from_slice(&mic[..16]);
+    (ptk, eapol, total)
+}
+
+fn build_phone_eapol_m4(ptk: &Ptk, m3_mpdu: &[u8]) -> ([u8; 99], usize) {
+    let m3_eapol = &m3_mpdu[32..];
+    let mut eapol = [0u8; 99];
+    eapol[0] = 0x02;
+    eapol[1] = 0x03;
+    eapol[2..4].copy_from_slice(&95u16.to_be_bytes());
+    eapol[4] = 0x02;
+    eapol[5..7].copy_from_slice(&0x030Au16.to_be_bytes());
+    eapol[7..9].copy_from_slice(&16u16.to_be_bytes());
+    eapol[9..17].copy_from_slice(&m3_eapol[9..17]);
+    let mic = hmac_sha1_vector(&ptk.kck, &[&eapol[..99]]);
+    eapol[81..97].copy_from_slice(&mic[..16]);
+    (eapol, 99)
+}
+
+fn find_tim_ie_bytes(beacon_mpdu: &[u8]) -> Option<&[u8]> {
+    let mut pos = 36usize;
+    while pos + 2 <= beacon_mpdu.len() {
+        let id = beacon_mpdu[pos];
+        let len = beacon_mpdu[pos + 1] as usize;
+        let end = pos + 2 + len;
+        if end > beacon_mpdu.len() {
+            return None;
+        }
+        if id == 5 {
+            return Some(&beacon_mpdu[pos..end]);
+        }
+        pos = end;
+    }
+    None
+}
+
+#[test]
+fn softap_client_power_save_e2e() {
+    let _lock = HOST_MOCK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    host_mock_reset();
+    host_mock_set_phy_enabled(true);
+
+    let mut bus = MockWifiMmioBus::new();
+    bus.auto_init_3d24 = true;
+    bus.auto_tx_done = true;
+
+    let mut ctrl_storage = Box::new(WifiController::new(bus));
+    let ctrl = &mut *ctrl_storage;
+    // SAFETY: `ctrl` lives inside `ctrl_storage` on the heap for the entire test and is not moved.
+    unsafe { Pin::new_unchecked(&mut *ctrl) }
+        .init_pinned(Some(STA_MAC))
+        .expect("init");
+
+    let ap_cfg = esp32_wifi_mac::ApConfig::new_wpa2(AP_BSSID, SSID, SOFTAP_PASS, 1);
+    ctrl.enter_ap_mode(ap_cfg).expect("enter_ap_mode");
+    let mut now = 1_000u64;
+    ctrl.poll(now).expect("initial beacon");
+
+    let mut rsn_ie = [0u8; 32];
+    let rsn_len = gen_wpa_ie(
+        WPA_PROTO_RSN,
+        WPA_CIPHER_CCMP,
+        WPA_CIPHER_CCMP,
+        WPA_KEY_MGMT_PSK,
+        0,
+        0,
+        &mut rsn_ie,
+    )
+    .expect("RSN IE");
+    let ap_rsn = &rsn_ie[..rsn_len];
+
+    // Associate phone STA (AID = 1) and complete WPA2 4-way handshake.
+    let auth = build_ap_open_auth(AP_BSSID, PHONE_MAC, 1);
+    ctrl.push_mock_rx_mpdu(&auth, -40).expect("push auth");
+    now += 5;
+    ctrl.poll(now).expect("poll auth");
+
+    let (assoc, assoc_len) = build_ap_assoc_req_rsn(AP_BSSID, PHONE_MAC, SSID, ap_rsn, 2);
+    ctrl.push_mock_rx_mpdu(&assoc[..assoc_len], -40)
+        .expect("push assoc");
+    now += 5;
+    ctrl.poll(now).expect("poll assoc");
+
+    let m1_mpdu = read_tx_mpdu(ctrl).to_vec();
+    let (ptk, m2_eapol, m2_len) =
+        build_phone_eapol_m2_and_ptk(AP_BSSID, PHONE_MAC, &m1_mpdu, ap_rsn);
+    let (m2_mpdu, m2_mpdu_len) = build_tods_eapol(AP_BSSID, PHONE_MAC, 3, &m2_eapol[..m2_len]);
+    ctrl.push_mock_rx_mpdu(&m2_mpdu[..m2_mpdu_len], -40)
+        .expect("push m2");
+    now += 5;
+    ctrl.poll(now).expect("poll m2");
+
+    let m3_mpdu = read_tx_mpdu(ctrl).to_vec();
+    let (m4_eapol, m4_len) = build_phone_eapol_m4(&ptk, &m3_mpdu);
+    let (m4_mpdu, m4_mpdu_len) = build_tods_eapol(AP_BSSID, PHONE_MAC, 4, &m4_eapol[..m4_len]);
+    ctrl.push_mock_rx_mpdu(&m4_mpdu[..m4_mpdu_len], -40)
+        .expect("push m4");
+    now += 5;
+    ctrl.poll(now).expect("poll m4");
+
+    // Phone enters power-save sleep via Null-Data (PM=1).
+    let null_pm1 = build_null_data_pm(AP_BSSID, PHONE_MAC, 5, true);
+    ctrl.push_mock_rx_mpdu(&null_pm1, -40)
+        .expect("push null pm=1");
+    now += 5;
+    ctrl.poll(now).expect("poll null pm=1");
+
+    // Queue 2 unicast frames + 1 ARP broadcast on ApNetDevice; zero frames may TX while sleeping.
+    let writes_before = ctrl.lmac().bus().write_count;
+    {
+        let (_sta_dev, mut ap_dev) = ctrl.split_devices();
+        let (eth1, eth1_len) = build_eth_frame_bytes(PHONE_MAC, AP_BSSID, 0x0800, b"uni-1");
+        ap_dev
+            .transmit(Instant::from_millis(now as i64))
+            .expect("tx tok 1")
+            .consume(eth1_len, |b| b.copy_from_slice(&eth1[..eth1_len]));
+
+        let (eth2, eth2_len) = build_eth_frame_bytes(PHONE_MAC, AP_BSSID, 0x0800, b"uni-2");
+        ap_dev
+            .transmit(Instant::from_millis(now as i64))
+            .expect("tx tok 2")
+            .consume(eth2_len, |b| b.copy_from_slice(&eth2[..eth2_len]));
+
+        let (arp, arp_len) = build_eth_frame_bytes([0xFF; 6], AP_BSSID, 0x0806, b"arp-bcast");
+        ap_dev
+            .transmit(Instant::from_millis(now as i64))
+            .expect("tx tok 3")
+            .consume(arp_len, |b| b.copy_from_slice(&arp[..arp_len]));
+    }
+    assert_eq!(
+        ctrl.lmac().bus().write_count,
+        writes_before,
+        "zero frames may transmit while phone is sleeping"
+    );
+
+    // Next non-DTIM beacon must set TIM AID-1 bit (PVB = 0x02).
+    now += 100;
+    ctrl.poll(now).expect("non-DTIM beacon");
+    let bcn = read_tx_mpdu(ctrl);
+    assert_eq!(bcn[0], 0x80, "expected Beacon frame");
+    let tim_ie = find_tim_ie_bytes(bcn).expect("TIM IE must be present in beacon");
+    assert_ne!(tim_ie[2], 0, "expected non-DTIM beacon (dtim_count > 0)");
+    assert_eq!(
+        tim_ie[4] & 0x01,
+        0,
+        "non-DTIM beacon must not set bcast bit"
+    );
+    assert_eq!(tim_ie[5], 0x02, "TIM PVB must set AID 1 bit (0x02)");
+
+    // First PS-Poll releases frame 1 with More Data = 1.
+    let mut ps_poll = [0u8; 16];
+    let ps_len = esp32_wifi_mac::frames_80211::build_ps_poll(&mut ps_poll, AP_BSSID, PHONE_MAC, 1)
+        .expect("build ps-poll");
+    ctrl.push_mock_rx_mpdu(&ps_poll[..ps_len], -40)
+        .expect("push ps-poll 1");
+    now += 5;
+    ctrl.poll(now).expect("poll ps-poll 1");
+    let tx1 = read_tx_mpdu(ctrl);
+    let hdr1 = parse_80211_header(tx1).expect("parse tx1");
+    assert_eq!(hdr1.addr1, PHONE_MAC);
+    assert!(
+        hdr1.more_data,
+        "first PS-Poll frame must have More Data = 1"
+    );
+
+    // Second PS-Poll releases frame 2 with More Data = 0.
+    ctrl.push_mock_rx_mpdu(&ps_poll[..ps_len], -40)
+        .expect("push ps-poll 2");
+    now += 5;
+    ctrl.poll(now).expect("poll ps-poll 2");
+    let tx2 = read_tx_mpdu(ctrl);
+    let hdr2 = parse_80211_header(tx2).expect("parse tx2");
+    assert_eq!(hdr2.addr1, PHONE_MAC);
+    assert!(
+        !hdr2.more_data,
+        "second PS-Poll frame must have More Data = 0"
+    );
+
+    // DTIM (dtim_count == 0) releases the ARP broadcast right after the beacon.
+    now += 100;
+    ctrl.poll(now).expect("DTIM beacon + ARP broadcast");
+    let tx3 = read_tx_mpdu(ctrl);
+    let hdr3 = parse_80211_header(tx3).expect("parse tx3");
+    assert_eq!(
+        hdr3.addr1, [0xFF; 6],
+        "DTIM must release queued ARP broadcast"
+    );
+    assert!(
+        !hdr3.more_data,
+        "last DTIM broadcast frame must have More Data = 0"
+    );
+
+    ctrl.shutdown();
+}
+
+#[test]
+fn softap_client_power_save_dtim_beacon_and_arp_sequence() {
+    struct RecordingSink {
+        frames: Vec<Vec<u8>>,
+    }
+    impl esp32_wifi_mac::ApTxSink for RecordingSink {
+        fn send_mpdu(
+            &mut self,
+            mpdu: &[u8],
+            _rate: esp32_wifi_mac::WifiPhyRate,
+            _wait_ack: bool,
+        ) -> Result<(), esp32_wifi_mac::ApError> {
+            self.frames.push(mpdu.to_vec());
+            Ok(())
+        }
+    }
+
+    let cfg = esp32_wifi_mac::ApConfig::new_wpa2(AP_BSSID, SSID, SOFTAP_PASS, 1);
+    let mut ap = esp32_wifi_mac::ApMacCore::new(cfg).expect("ApMacCore::new");
+    let mut sink = RecordingSink { frames: Vec::new() };
+    ap.poll_tick(0, &mut sink);
+    ap.install_authorized_client_for_test(PHONE_MAC, [0x11u8; 16], &mut sink);
+
+    let mut discard = [0u8; 128];
+    let null_pm1 = build_null_data_pm(AP_BSSID, PHONE_MAC, 1, true);
+    ap.handle_rx_mpdu(&null_pm1, 20, &mut sink, &mut discard);
+
+    let (arp, arp_len) = build_eth_frame_bytes([0xFF; 6], AP_BSSID, 0x0806, b"arp-bcast");
+    sink.frames.clear();
+    ap.transmit_eth(&arp[..arp_len], &mut sink)
+        .expect("queue arp");
+    assert!(sink.frames.is_empty(), "ARP must be buffered until DTIM");
+
+    // Non-DTIM beacon (dtim_count = 1).
+    ap.poll_tick(100, &mut sink);
+    assert_eq!(sink.frames.len(), 1, "only non-DTIM beacon sent");
+    let tim1 = find_tim_ie_bytes(&sink.frames[0]).expect("TIM IE");
+    assert_ne!(tim1[2], 0, "expected non-DTIM count");
+    assert_eq!(tim1[4] & 0x01, 0);
+
+    // DTIM beacon (dtim_count = 0) followed immediately by ARP broadcast.
+    sink.frames.clear();
+    ap.poll_tick(200, &mut sink);
+    assert_eq!(sink.frames.len(), 2, "DTIM beacon + ARP broadcast expected");
+    let tim2 = find_tim_ie_bytes(&sink.frames[0]).expect("DTIM TIM IE");
+    assert_eq!(tim2[2], 0, "expected DTIM beacon (dtim_count == 0)");
+    assert_ne!(tim2[4] & 0x01, 0, "DTIM beacon must set bitmap_ctrl & 0x01");
+    let hdr_arp = parse_80211_header(&sink.frames[1]).expect("parse ARP");
+    assert_eq!(hdr_arp.addr1, [0xFF; 6]);
+}

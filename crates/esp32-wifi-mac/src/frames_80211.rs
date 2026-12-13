@@ -2123,9 +2123,6 @@ const AP_OPEN_CAPABILITY: u16 = 0x0401;
 const AP_SUPPORTED_RATES_IE: [u8; 10] =
     [0x01, 0x08, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24];
 
-/// Traffic Indication Map IE (Tag 5) with DTIM count 0, period 1, empty bitmap.
-const AP_TIM_IE: [u8; 6] = [0x05, 0x04, 0x00, 0x01, 0x00, 0x00];
-
 /// Standard IEEE 802.2 LLC/SNAP header prefix for Ethernet-II encapsulation.
 const AP_LLC_SNAP_HDR: [u8; 6] = [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00];
 
@@ -2164,25 +2161,72 @@ fn write_ap_mgmt_header(out: &mut [u8], fc_lo: u8, da: &[u8; 6], bssid: &[u8; 6]
     out[22..24].copy_from_slice(&((seq & 0x0FFF) << 4).to_le_bytes());
 }
 
-/// Builds an Open SoftAP 802.11 Beacon management frame (Subtype 8).
-pub fn build_beacon(
+/// Builds a dynamic IEEE 802.11 Traffic Indication Map (TIM) IE (Tag 5).
+///
+/// Encodes `dtim_count`, `dtim_period`, the DTIM group-traffic bit (`bitmap_ctrl & 0x01`
+/// when `dtim_count == 0 && bcast_queued`), and the Partial Virtual Bitmap for
+/// sleeping AIDs `1..=15` in `aid_sleeping_bitmap` (bit `aid` -> PVB bit `aid`).
+/// Returns the number of bytes written (`6` or `7`), or `0` if `out` is too small.
+#[must_use]
+pub fn build_dynamic_tim_ie(
+    dtim_count: u8,
+    dtim_period: u8,
+    bcast_queued: bool,
+    aid_sleeping_bitmap: u16,
+    out: &mut [u8],
+) -> usize {
+    let lo = (aid_sleeping_bitmap & 0x00FE) as u8;
+    let hi = ((aid_sleeping_bitmap >> 8) & 0x00FF) as u8;
+    let pvb_len = if hi != 0 { 2 } else { 1 };
+    let total_len = 5 + pvb_len;
+    if out.len() < total_len {
+        return 0;
+    }
+    out[0] = 0x05;
+    out[1] = (3 + pvb_len) as u8;
+    out[2] = dtim_count;
+    out[3] = dtim_period.max(1);
+    out[4] = if dtim_count == 0 && bcast_queued {
+        0x01
+    } else {
+        0x00
+    };
+    out[5] = lo;
+    if pvb_len == 2 {
+        out[6] = hi;
+    }
+    total_len
+}
+
+/// Builds an Open SoftAP 802.11 Beacon management frame (Subtype 8) with a dynamic TIM IE.
+#[allow(clippy::too_many_arguments)]
+pub fn build_beacon_with_tim(
     bssid: &[u8; 6],
     ssid: &[u8],
     channel: u8,
     interval_tu: u16,
     timestamp_us: u64,
     seq: u16,
+    dtim_count: u8,
+    dtim_period: u8,
+    bcast_queued: bool,
+    aid_sleeping_bitmap: u16,
     out: &mut [u8],
 ) -> Result<usize, FrameError> {
     if ssid.len() > 32 || !(1..=14).contains(&channel) {
         return Err(FrameError::InvalidPayload);
     }
+    let tim_len = if (aid_sleeping_bitmap & 0xFF00) != 0 {
+        7usize
+    } else {
+        6usize
+    };
     let total_len = 36usize
         .checked_add(2)
         .and_then(|v| v.checked_add(ssid.len()))
         .and_then(|v| v.checked_add(AP_SUPPORTED_RATES_IE.len()))
         .and_then(|v| v.checked_add(3))
-        .and_then(|v| v.checked_add(AP_TIM_IE.len()))
+        .and_then(|v| v.checked_add(tim_len))
         .and_then(|v| v.checked_add(EXT_SUPPORTED_RATES_IE.len()))
         .ok_or(FrameError::BufferTooSmall)?;
     if out.len() < total_len {
@@ -2206,13 +2250,47 @@ pub fn build_beacon(
     out[pos..pos + 3].copy_from_slice(&[0x03, 0x01, channel]);
     pos += 3;
 
-    out[pos..pos + AP_TIM_IE.len()].copy_from_slice(&AP_TIM_IE);
-    pos += AP_TIM_IE.len();
+    let written_tim = build_dynamic_tim_ie(
+        dtim_count,
+        dtim_period,
+        bcast_queued,
+        aid_sleeping_bitmap,
+        &mut out[pos..],
+    );
+    if written_tim == 0 {
+        return Err(FrameError::BufferTooSmall);
+    }
+    pos += written_tim;
 
     out[pos..pos + EXT_SUPPORTED_RATES_IE.len()].copy_from_slice(&EXT_SUPPORTED_RATES_IE);
     pos += EXT_SUPPORTED_RATES_IE.len();
 
     Ok(pos)
+}
+
+/// Builds an Open SoftAP 802.11 Beacon management frame (Subtype 8).
+pub fn build_beacon(
+    bssid: &[u8; 6],
+    ssid: &[u8],
+    channel: u8,
+    interval_tu: u16,
+    timestamp_us: u64,
+    seq: u16,
+    out: &mut [u8],
+) -> Result<usize, FrameError> {
+    build_beacon_with_tim(
+        bssid,
+        ssid,
+        channel,
+        interval_tu,
+        timestamp_us,
+        seq,
+        0,
+        1,
+        false,
+        0,
+        out,
+    )
 }
 
 /// WMM Parameter Element (Tag 221, OUI 00:50:F2:02, Subtype 1 = WMM Parameter).
