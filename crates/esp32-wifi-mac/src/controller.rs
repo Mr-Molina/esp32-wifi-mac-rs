@@ -689,7 +689,17 @@ impl<B: WifiMmioBus> WifiController<B> {
                 );
                 match res {
                     Ok(Some(len)) => {
-                        if !sta_rx_queue.is_full() {
+                        let mut drop_mcast = false;
+                        if len >= 6 {
+                            let mut dst = [0u8; 6];
+                            dst.copy_from_slice(&eth_out[..6]);
+                            if (dst[0] & 0x01) != 0 && !lmac.accepts_multicast_dst(&dst) {
+                                drop_mcast = true;
+                            }
+                        }
+                        if drop_mcast {
+                            // Unregistered multicast group dropped before RxEthQueue.
+                        } else if !sta_rx_queue.is_full() {
                             sta_rx_queue.commit_tail(len);
                             crate::irq::WIFI_IRQ_NOTIFY.wake_vif_rx(VifId::Sta);
                             diag.rx_eth_delivered = diag.rx_eth_delivered.saturating_add(1);
@@ -1245,6 +1255,17 @@ impl<B: WifiMmioBus> WifiController<B> {
             .map_err(DriverError::Lmac)
     }
 
+    /// Programs up to 16 multicast MAC groups using exact hardware slots
+    /// (`<= 2` groups) or hardware multicast-accept policy plus the 16-entry
+    /// FNV-1a software filter table (`3..=16` groups).
+    pub fn set_multicast_groups(&mut self, groups: &[[u8; 6]]) -> Result<(), DriverError> {
+        self.tx
+            .get_mut()
+            .lmac
+            .set_multicast_groups(groups)
+            .map_err(DriverError::Lmac)
+    }
+
     /// Sends an ESP-NOW vendor-specific Action frame to `peer` with `payload`.
     pub fn send_espnow_frame(&mut self, peer: [u8; 6], payload: &[u8]) -> Result<(), DriverError> {
         let tx = self.tx.get_mut();
@@ -1614,5 +1635,126 @@ mod tests {
         }
 
         assert!(sta_dev.receive(Instant::from_millis(200)).is_none());
+    }
+
+    #[test]
+    fn multicast_and_tsf_6_groups_filter_and_drop_unregistered() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let sta_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
+        let bssid = [0x02, 0x00, 0x00, 0x00, 0x00, 0x22];
+        let src_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x33];
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+
+        let mut slot = Box::new(MaybeUninit::<WifiController<MockWifiMmioBus>>::uninit());
+        let ctrl = WifiController::init_in_place(&mut slot, bus);
+        // SAFETY: `slot` is heap-allocated and not moved until drop.
+        unsafe { Pin::new_unchecked(&mut *ctrl) }
+            .init_pinned(Some(sta_mac))
+            .expect("init_pinned");
+        ctrl.tx_mut().sta.force_open_connected_for_test(bssid);
+
+        // 6 multicast groups: mDNS IPv4, mDNS IPv6, SSDP, IGMP, solicited-node NDP, PTP.
+        let groups: [[u8; 6]; 6] = [
+            [0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB], // mDNS IPv4 (224.0.0.251)
+            [0x33, 0x33, 0x00, 0x00, 0x00, 0xFB], // mDNS IPv6 (ff02::fb)
+            [0x01, 0x00, 0x5E, 0x7F, 0xFF, 0xFA], // SSDP (239.255.255.250)
+            [0x01, 0x00, 0x5E, 0x00, 0x00, 0x16], // IGMPv3 (224.0.0.22)
+            [0x33, 0x33, 0xFF, 0x00, 0x00, 0x11], // Solicited-node NDP (ff02::1:ff00:11)
+            [0x01, 0x1B, 0x19, 0x00, 0x00, 0x00], // PTP (IEEE 1588)
+        ];
+        ctrl.set_multicast_groups(&groups)
+            .expect("set_multicast_groups with 6 groups");
+
+        // Hardware slot 1 must be in multicast-accept policy (01:00:00:00:00:00 / mask 0x01).
+        assert_eq!(
+            ctrl.tx_mut().lmac.bus().reg(regs::sta_mac_low_reg(1)),
+            0x0000_0001
+        );
+        assert_eq!(
+            ctrl.tx_mut().lmac.bus().reg(regs::sta_mac_mask_low_reg(1)),
+            0x0000_0001
+        );
+
+        let unregistered = [0x01, 0x00, 0x5E, 0x01, 0x02, 0x03];
+        let gtk = [0xAAu8; 16];
+        let inject_ccmp_mcast =
+            |ctrl: &mut WifiController<MockWifiMmioBus>, dst: [u8; 6], seq_id: u8, pn: u64| {
+                let mut hdr = [0u8; 24];
+                hdr[0] = 0x08;
+                hdr[1] = 0x42; // FromDS | Protected
+                hdr[4..10].copy_from_slice(&dst);
+                hdr[10..16].copy_from_slice(&bssid);
+                hdr[16..22].copy_from_slice(&src_mac);
+                let mut pt = [0u8; 14];
+                pt[..6].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
+                pt[6..8].copy_from_slice(&[0x08, 0x00]);
+                pt[8] = seq_id;
+                pt[9] = 0xA5;
+                let mut mpdu = [0u8; 128];
+                let enc_len =
+                    esp32_wpa2::crypto::ccm::ccmp_encrypt_mpdu(&gtk, 1, pn, &hdr, &pt, &mut mpdu)
+                        .expect("ccmp_encrypt_mpdu");
+                let sig_len = enc_len + 4; // + 4-byte FCS
+                let ring_idx = ctrl.rx_ring().head_index();
+                ctrl.rx_ring_mut()
+                    .test_inject_hw_rx_frame(ring_idx, sig_len, &mpdu[..sig_len]);
+            };
+
+        // Inject all 6 registered multicast frames + 1 unregistered multicast frame.
+        for (idx, dst) in groups.iter().enumerate() {
+            inject_ccmp_mcast(ctrl, *dst, idx as u8, (idx + 1) as u64);
+            ctrl.poll(100 + idx as u64).expect("poll");
+            assert_eq!(
+                ctrl.take_last_sta_error(),
+                None,
+                "unexpected sta error at idx {idx}"
+            );
+        }
+        assert_eq!(ctrl.diag.rx_popped_total, 6, "rx_popped_total");
+        assert_eq!(ctrl.diag.rx_eth_delivered, 6, "rx_eth_delivered");
+        inject_ccmp_mcast(ctrl, unregistered, 0x99, 10);
+        ctrl.poll(110).expect("poll unregistered");
+
+        let (mut sta_dev, _ap_dev) = ctrl.split_devices();
+        for (idx, expected_dst) in groups.iter().enumerate() {
+            let (rx_tok, _tx_tok) = sta_dev
+                .receive(Instant::from_millis(200))
+                .expect("expected registered multicast Ethernet frame");
+            rx_tok.consume(|eth| {
+                assert_eq!(&eth[0..6], expected_dst);
+                assert_eq!(eth[14], idx as u8);
+            });
+        }
+        assert!(
+            sta_dev.receive(Instant::from_millis(200)).is_none(),
+            "unregistered multicast group must be dropped before RxEthQueue"
+        );
+    }
+
+    #[test]
+    fn multicast_and_tsf_read_tsf_and_arm_tbtt_timer() {
+        let mut bus = MockWifiMmioBus::new();
+        let expected_tsf: u64 = 0x0000_0123_4567_89AB;
+        bus.set_reg(regs::TSF_LO_REG, expected_tsf as u32);
+        bus.set_reg(regs::TSF_HI_REG, (expected_tsf >> 32) as u32);
+
+        let mut hal = LmacHal::new(bus);
+        assert_eq!(hal.read_tsf_us(), expected_tsf);
+
+        let target_tbtt = expected_tsf + 102_400;
+        hal.arm_tbtt_timer_us(target_tbtt);
+        assert_eq!(hal.tbtt_target_tsf_us(), Some(target_tbtt));
+        assert!(!hal.is_tbtt_due());
+
+        hal.bus_mut().set_reg(regs::TSF_LO_REG, target_tbtt as u32);
+        hal.bus_mut()
+            .set_reg(regs::TSF_HI_REG, (target_tbtt >> 32) as u32);
+        assert!(hal.is_tbtt_due());
     }
 }

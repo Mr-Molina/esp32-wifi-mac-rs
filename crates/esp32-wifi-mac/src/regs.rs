@@ -338,6 +338,8 @@ pub const INT_TX_TIMEOUT: u32 = 1 << 19;
 pub const INT_HANDLED_MASK: u32 =
     INT_RX_MASK | INT_TX_DONE | INT_TX_COLL | INT_TX_TIMEOUT | INT_PANIC_WDT;
 
+/// MAC microsecond timer register (`0x3FF7_3C00`, verified from `libpp.a::hal_now`).
+pub const MAC_TIMER_US_REG: u32 = 0x3FF7_3C00;
 /// MAC control register 0x3C04 (transceiver enable / power control).
 pub const MAC_CTRL_REG_3C04: u32 = 0x3FF7_3C04;
 /// Mask for transceiver disable bits in `MAC_CTRL_REG_3C04` (`[7:4]`).
@@ -685,6 +687,27 @@ pub const MAC_LOW_RATE_DISABLE_REG_6860: u32 = 0x6001_C860;
 /// Low-rate disable mask register 0x6001_C87C.
 pub const MAC_LOW_RATE_DISABLE_REG_687C: u32 = 0x6001_C87C;
 
+/// TSF control and latch register (`0x3FF7_5010`, verified from `libpp.a::hal_get_tsf_time`).
+pub const TSF_CTRL_REG: u32 = 0x3FF7_5010;
+/// Latch STA TSF0 counter before reading `TSF_LO_REG` / `TSF_HI_REG` (`1 << 0`).
+pub const TSF_CTRL_LATCH_STA: u32 = 1 << 0;
+/// Latch SoftAP TSF1 counter before reading `TSF1_LO_REG` / `TSF1_HI_REG` (`1 << 1`).
+pub const TSF_CTRL_LATCH_AP: u32 = 1 << 1;
+/// STA 64-bit TSF counter low 32 bits (`0x3FF7_5014`, `hal_get_tsf_time`).
+pub const TSF_LO_REG: u32 = 0x3FF7_5014;
+/// STA 64-bit TSF counter high 32 bits (`0x3FF7_5018`, `hal_get_tsf_time`).
+pub const TSF_HI_REG: u32 = 0x3FF7_5018;
+/// STA TSF0 configuration register (`0x3FF7_5020`, `hal_enable_sta_tsf`).
+pub const TSF0_CONF_REG: u32 = 0x3FF7_5020;
+/// STA TSF0 load low 32 bits (`0x3FF7_5024`, `hal_mac_tsf_reset`).
+pub const TSF0_LOAD_LO_REG: u32 = 0x3FF7_5024;
+/// STA TSF0 load high 32 bits (`0x3FF7_5028`, `hal_mac_tsf_reset`).
+pub const TSF0_LOAD_HI_REG: u32 = 0x3FF7_5028;
+/// SoftAP 64-bit TSF1 counter low 32 bits (`0x3FF7_5054`, `hal_get_tsf_time`).
+pub const TSF1_LO_REG: u32 = 0x3FF7_5054;
+/// SoftAP 64-bit TSF1 counter high 32 bits (`0x3FF7_5058`, `hal_get_tsf_time`).
+pub const TSF1_HI_REG: u32 = 0x3FF7_5058;
+
 /// Hardware RNG register (DPORT alias `0x3FF7_5144` for `0x6003_5144`).
 pub const WDEV_RND_REG: u32 = 0x3FF7_5144;
 /// eFuse Block 0 MAC address low word register (`DR_REG_EFUSE_BASE + 0x4`).
@@ -718,12 +741,18 @@ pub const fn is_valid_wifi_mmio_read_addr(addr: u32) -> bool {
         return false;
     }
     let in_wifi_mac_peribus1 = addr >= 0x3FF7_3000 && addr <= 0x3FF7_4FFF;
+    let in_wifi_tsf_block = addr >= 0x3FF7_5000 && addr <= 0x3FF7_50FF;
     let is_wdev_rng = addr == WDEV_RND_REG;
     let is_low_rate_peribus2 =
         addr == MAC_LOW_RATE_DISABLE_REG_6860 || addr == MAC_LOW_RATE_DISABLE_REG_687C;
     let is_efuse_mac = addr == EFUSE_BLK0_RDATA1_REG || addr == EFUSE_BLK0_RDATA2_REG;
     let is_dport_wifi = addr == DPORT_WIFI_CLK_EN_REG || addr == DPORT_CORE_RST_EN_REG;
-    in_wifi_mac_peribus1 || is_wdev_rng || is_low_rate_peribus2 || is_efuse_mac || is_dport_wifi
+    in_wifi_mac_peribus1
+        || in_wifi_tsf_block
+        || is_wdev_rng
+        || is_low_rate_peribus2
+        || is_efuse_mac
+        || is_dport_wifi
 }
 
 /// Returns `true` if `addr` is a 4-byte aligned writable ESP32 Wi-Fi MAC or
@@ -738,9 +767,10 @@ pub const fn is_valid_wifi_mmio_write_addr(addr: u32) -> bool {
         return false;
     }
     let in_wifi_mac_peribus1 = addr >= 0x3FF7_3000 && addr <= 0x3FF7_4FFF;
+    let in_wifi_tsf_block = addr >= 0x3FF7_5000 && addr <= 0x3FF7_50FF;
     let is_low_rate_peribus2 =
         addr == MAC_LOW_RATE_DISABLE_REG_6860 || addr == MAC_LOW_RATE_DISABLE_REG_687C;
-    in_wifi_mac_peribus1 || is_low_rate_peribus2
+    in_wifi_mac_peribus1 || in_wifi_tsf_block || is_low_rate_peribus2
 }
 
 // --- PHY Transmission Rates ---

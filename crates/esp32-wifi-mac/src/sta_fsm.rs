@@ -2205,6 +2205,30 @@ impl StaMacCore {
         s
     }
 
+    #[cfg(test)]
+    pub(crate) fn force_open_connected_for_test(&mut self, bssid: [u8; 6]) {
+        self.state = StaState::Connected;
+        self.ptk = Some([0xBB; 16]);
+        self.gtk[1] = Some([0xAA; 16]);
+        self.active_gtk_id = Some(1);
+        self.selected_candidate = Some(ScanCandidate {
+            bssid,
+            channel: 1,
+            rssi: -40,
+            privacy: false,
+            has_ccmp: false,
+            has_psk: false,
+            group_cipher: 0,
+            proto: 0,
+            ap_ie: [0u8; 128],
+            ap_ie_len: 0,
+            score: 100,
+            supported_rates_mask: 0x00FF,
+            ht_capable: false,
+            ht_mcs_mask: 0,
+        });
+    }
+
     fn ensure_cached_pmk(&mut self) -> Result<(), StaError> {
         let ssid = self.config.ssid_bytes();
         let pass = self.config.passphrase_bytes();

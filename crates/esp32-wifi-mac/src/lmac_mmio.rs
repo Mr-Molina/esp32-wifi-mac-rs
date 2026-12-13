@@ -885,6 +885,101 @@ pub enum VifId {
     Ap = 1,
 }
 
+/// Maximum number of software-filtered multicast MAC groups (3..=16).
+pub const MAX_SW_MULTICAST_GROUPS: usize = 16;
+
+#[inline]
+const fn fnv1a_mac(mac: &[u8; 6]) -> u32 {
+    let mut hash: u32 = 0x811C_9DC5;
+    let mut i = 0;
+    while i < 6 {
+        hash ^= mac[i] as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+        i += 1;
+    }
+    hash
+}
+
+/// 16-entry FNV-1a + exact MAC software filter table used when 3..=16 multicast
+/// groups are registered (hardware slot 1 runs in multicast-accept policy).
+#[derive(Debug, Clone, Copy)]
+struct MulticastFilterTable {
+    active: bool,
+    hashes: [u32; MAX_SW_MULTICAST_GROUPS],
+    addrs: [Option<[u8; 6]>; MAX_SW_MULTICAST_GROUPS],
+    len: usize,
+}
+
+impl MulticastFilterTable {
+    const fn new() -> Self {
+        Self {
+            active: false,
+            hashes: [0u32; MAX_SW_MULTICAST_GROUPS],
+            addrs: [None; MAX_SW_MULTICAST_GROUPS],
+            len: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.active = false;
+        self.hashes = [0u32; MAX_SW_MULTICAST_GROUPS];
+        self.addrs = [None; MAX_SW_MULTICAST_GROUPS];
+        self.len = 0;
+    }
+
+    fn set_groups(&mut self, groups: &[[u8; 6]]) -> Result<(), LmacError> {
+        if groups.len() > MAX_SW_MULTICAST_GROUPS {
+            return Err(LmacError::InvalidParam);
+        }
+        self.clear();
+        self.active = true;
+        for &mac in groups {
+            let hash = fnv1a_mac(&mac);
+            let mut slot = (hash as usize) % MAX_SW_MULTICAST_GROUPS;
+            let mut probes = 0usize;
+            while probes < MAX_SW_MULTICAST_GROUPS {
+                match self.addrs[slot] {
+                    Some(existing) if existing == mac => break,
+                    Some(_) => {
+                        slot = (slot + 1) % MAX_SW_MULTICAST_GROUPS;
+                        probes += 1;
+                    }
+                    None => {
+                        self.hashes[slot] = hash;
+                        self.addrs[slot] = Some(mac);
+                        self.len += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn accepts(&self, dst: &[u8; 6]) -> bool {
+        if !self.active || *dst == [0xFF; 6] {
+            return true;
+        }
+        let hash = fnv1a_mac(dst);
+        let mut slot = (hash as usize) % MAX_SW_MULTICAST_GROUPS;
+        let mut probes = 0usize;
+        while probes < MAX_SW_MULTICAST_GROUPS {
+            match self.addrs[slot] {
+                Some(entry) => {
+                    if self.hashes[slot] == hash && entry == *dst {
+                        return true;
+                    }
+                    slot = (slot + 1) % MAX_SW_MULTICAST_GROUPS;
+                    probes += 1;
+                }
+                None => return false,
+            }
+        }
+        false
+    }
+}
+
 /// Hardware Abstraction Layer for the ESP32 Wi-Fi Low-Level MAC (LMAC).
 pub struct LmacHal<B: WifiMmioBus> {
     bus: B,
@@ -894,6 +989,8 @@ pub struct LmacHal<B: WifiMmioBus> {
     rng_pool: [u32; 8],
     rng_counter: u64,
     last_raw_rng: u32,
+    multicast_filter: MulticastFilterTable,
+    tbtt_target_tsf_us: Option<u64>,
 }
 
 impl<B: WifiMmioBus> LmacHal<B> {
@@ -908,6 +1005,8 @@ impl<B: WifiMmioBus> LmacHal<B> {
             rng_pool: SHA256_IV,
             rng_counter: 0,
             last_raw_rng: 0,
+            multicast_filter: MulticastFilterTable::new(),
+            tbtt_target_tsf_us: None,
         }
     }
 
@@ -1425,6 +1524,89 @@ impl<B: WifiMmioBus> LmacHal<B> {
         }
         self.bus.mem_barrier();
         Ok(())
+    }
+
+    /// Programs hybrid hardware + software multicast group filtering:
+    /// - For `<= 2` groups, uses exact hardware `STA_MAC` slots `1..=2` and
+    ///   disables the software filter.
+    /// - For `3..=16` groups, configures hardware `STA_MAC` slot 1 in
+    ///   multicast-accept policy (`01:00:00:00:00:00` / mask `01:00:00:00:00:00`)
+    ///   and populates the 16-entry FNV-1a software filter table.
+    pub fn set_multicast_groups(&mut self, groups: &[[u8; 6]]) -> Result<(), LmacError> {
+        if groups.len() > MAX_SW_MULTICAST_GROUPS {
+            return Err(LmacError::InvalidParam);
+        }
+        for addr in groups {
+            if (addr[0] & 0x01) == 0 {
+                return Err(LmacError::InvalidParam);
+            }
+        }
+        if groups.len() < regs::STA_MAC_SLOT_COUNT {
+            self.multicast_filter.clear();
+            return self.set_multicast_filter(groups);
+        }
+
+        // Program slot 1 with I/G multicast bit match (01:00:00:00:00:00 / mask 0x01)
+        // and disable slot 2 so all multicast frames reach the software filter.
+        let ctrl1 = regs::sta_mac_mask_high_ctrl_reg(1);
+        let cur1 = self.bus.read_reg(ctrl1);
+        self.bus.write_reg(ctrl1, cur1 & !regs::STA_MAC_BIT_ENABLE);
+        self.bus.write_reg(regs::sta_mac_low_reg(1), 0x0000_0001);
+        self.bus.write_reg(regs::sta_mac_high_reg(1), 0);
+        self.bus
+            .write_reg(regs::sta_mac_mask_low_reg(1), 0x0000_0001);
+        self.bus.write_reg(ctrl1, regs::STA_MAC_BIT_ENABLE);
+
+        let ctrl2 = regs::sta_mac_mask_high_ctrl_reg(2);
+        let cur2 = self.bus.read_reg(ctrl2);
+        self.bus.write_reg(ctrl2, cur2 & !regs::STA_MAC_BIT_ENABLE);
+        self.bus.write_reg(regs::sta_mac_low_reg(2), 0);
+        self.bus.write_reg(regs::sta_mac_high_reg(2), 0);
+        self.bus.write_reg(regs::sta_mac_mask_low_reg(2), 0);
+        self.bus.write_reg(ctrl2, 0);
+        self.bus.mem_barrier();
+
+        self.multicast_filter.set_groups(groups)
+    }
+
+    /// Returns `true` if `dst` is accepted by the active multicast filter.
+    #[inline]
+    #[must_use]
+    pub fn accepts_multicast_dst(&self, dst: &[u8; 6]) -> bool {
+        self.multicast_filter.accepts(dst)
+    }
+
+    /// Reads the 64-bit hardware STA TSF timer in microseconds via
+    /// `TSF_LO_REG` / `TSF_HI_REG` (`hal_get_tsf_time`) with hi-lo-hi rollover protection.
+    #[must_use]
+    pub fn read_tsf_us(&self) -> u64 {
+        let hi1 = self.bus.read_reg(regs::TSF_HI_REG);
+        let mut lo = self.bus.read_reg(regs::TSF_LO_REG);
+        let hi2 = self.bus.read_reg(regs::TSF_HI_REG);
+        if hi1 != hi2 {
+            lo = self.bus.read_reg(regs::TSF_LO_REG);
+        }
+        u64::from(lo) | (u64::from(hi2) << 32)
+    }
+
+    /// Arms the TBTT wakeup target timestamp in microseconds against the 64-bit TSF clock.
+    pub fn arm_tbtt_timer_us(&mut self, target_tsf_us: u64) {
+        self.tbtt_target_tsf_us = Some(target_tsf_us);
+    }
+
+    /// Returns the currently armed TBTT target timestamp in microseconds, if any.
+    #[inline]
+    #[must_use]
+    pub const fn tbtt_target_tsf_us(&self) -> Option<u64> {
+        self.tbtt_target_tsf_us
+    }
+
+    /// Returns `true` if an armed TBTT target timestamp has been reached by [`Self::read_tsf_us`].
+    #[inline]
+    #[must_use]
+    pub fn is_tbtt_due(&self) -> bool {
+        self.tbtt_target_tsf_us
+            .is_some_and(|target| self.read_tsf_us() >= target)
     }
 
     /// Programs a hardware CCMP key into the partitioned MAC key table for `vif`:
