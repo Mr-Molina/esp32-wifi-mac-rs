@@ -11,14 +11,22 @@ use esp32_wpa2::crypto::ccm::ccmp_encrypt_mpdu;
 const AP_MAC: [u8; 6] = [0xD6, 0xD4, 0xDA, 0x5B, 0xD4, 0xEC];
 const STA_MAC: [u8; 6] = [0xD4, 0xD4, 0xDA, 0x5B, 0xD4, 0xEC];
 
+static KEY_EXPANSION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn hw_ccmp_multi_vif_sta_default_true() {
+    let _guard = KEY_EXPANSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let sta = StaMacCore::new(STA_MAC);
     assert!(sta.hw_ccmp_tx(), "STA use_hw_ccmp_tx must default to true");
 }
 
 #[test]
 fn hw_ccmp_multi_vif_softap_default_true_and_slot_alloc_evict() {
+    let _guard = KEY_EXPANSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let cfg = ApConfig::new_wpa2(AP_MAC, b"TestSoftAP", b"correcthorsebatterystaple", 6);
     let mut ap = ApMacCore::new(cfg).expect("ApMacCore::new");
     assert!(
@@ -52,6 +60,9 @@ fn hw_ccmp_multi_vif_softap_default_true_and_slot_alloc_evict() {
 
 #[test]
 fn hw_ccmp_multi_vif_softap_unicast_broadcast_retry_and_rekey() {
+    let _guard = KEY_EXPANSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     struct CaptureApSink {
         tx_calls: Vec<(TxCrypto, u8, usize)>,
         installed_keys: Vec<(u8, u8, Option<[u8; 6]>)>,
@@ -147,6 +158,9 @@ fn hw_ccmp_multi_vif_softap_unicast_broadcast_retry_and_rekey() {
 
 #[test]
 fn hw_ccmp_multi_vif_zero_per_packet_key_reexpansion() {
+    let _guard = KEY_EXPANSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let cfg = ApConfig::new_wpa2(AP_MAC, b"TestSoftAP", b"correcthorsebatterystaple", 6);
     let mut ap = ApMacCore::new(cfg).expect("ApMacCore::new");
     ap.set_hw_ccmp_tx(false);

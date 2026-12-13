@@ -640,6 +640,7 @@ dependencies = [
  "esp-phy",
  "esp-wifi-sys-esp32",
  "esp32-eap",
+ "esp32-wifi-mesh",
  "esp32-wpa2",
  "portable-atomic",
  "smoltcp",
