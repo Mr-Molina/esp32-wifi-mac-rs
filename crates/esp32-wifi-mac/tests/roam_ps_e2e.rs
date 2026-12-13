@@ -969,3 +969,249 @@ fn softap_client_power_save_dtim_beacon_and_arp_sequence() {
     let hdr_arp = parse_80211_header(&sink.frames[1]).expect("parse ARP");
     assert_eq!(hdr_arp.addr1, [0xFF; 6]);
 }
+
+#[test]
+fn roam_80211d_country_ie_jp_adopts_ch_1_to_14() {
+    let _guard = HOST_MOCK_TEST_LOCK.lock().expect("host mock lock");
+    host_mock_reset();
+    host_mock_set_phy_enabled(true);
+
+    let mut bus = MockWifiMmioBus::new();
+    bus.auto_init_3d24 = true;
+    bus.auto_tx_done = true;
+    bus.auto_tx_status = 0;
+
+    let mut boxed = Box::<WifiController<MockWifiMmioBus>>::new_uninit();
+    WifiController::init_in_place(&mut boxed, bus);
+    // SAFETY: `boxed` is fully initialized and stays at a fixed heap address.
+    let mut ctrl_box = unsafe { boxed.assume_init() };
+    let ctrl = &mut *ctrl_box;
+    // SAFETY: `ctrl` heap allocation is never moved for the duration of this test.
+    unsafe { Pin::new_unchecked(&mut *ctrl) }
+        .init_pinned(Some(STA_MAC))
+        .expect("init");
+
+    ctrl.set_country_policy(esp32_wifi_mac::CountryPolicy::Auto80211d);
+
+    let cfg = StaConnectConfig::from_slices(b"JpNet", b"password123", None, -90).expect("cfg");
+    ctrl.connect(cfg, 10).expect("start scan");
+
+    // Beacon on channel 1 carrying 802.11d Country IE ("JP ", ch 1..=14, 20 dBm).
+    let rsn = [0u8; 0];
+    let (mut beacon1, mut len1) =
+        build_beacon_with_tim(AP_BSSID, b"OtherNet", 1, &rsn, 1000, 100, None);
+    beacon1[len1..len1 + 8].copy_from_slice(&[7, 6, b'J', b'P', b' ', 1, 14, 20]);
+    len1 += 8;
+    ctrl.push_mock_rx_mpdu(&beacon1[..len1], -50)
+        .expect("push JP beacon");
+    ctrl.poll(20).expect("poll JP beacon");
+
+    assert_eq!(ctrl.country(), esp32_wifi_mac::sta_fsm::CountryCode::Jp);
+    assert_eq!(ctrl.country().max_channel(), 14);
+    ctrl.shutdown();
+}
+
+#[test]
+fn roam_80211v_btm_and_80211r_ft_seamless_roam() {
+    use esp32_wifi_mac::roam_11kvr::{
+        build_ftie, build_mdie, parse_ft_auth_req, parse_reassoc_req,
+    };
+    use esp32_wpa2::ft::{derive_pmk_r0, derive_pmk_r1, derive_ptk_ft};
+    use esp32_wpa2::ie::{WPA_KEY_MGMT_FT_PSK, WPA_KEY_MGMT_FT_SAE};
+
+    let _guard = HOST_MOCK_TEST_LOCK.lock().expect("host mock lock");
+    host_mock_reset();
+    host_mock_set_phy_enabled(true);
+
+    let mut bus = MockWifiMmioBus::new();
+    bus.auto_init_3d24 = true;
+    bus.auto_tx_done = true;
+    bus.auto_tx_status = 0;
+
+    let mut boxed = Box::<WifiController<MockWifiMmioBus>>::new_uninit();
+    WifiController::init_in_place(&mut boxed, bus);
+    // SAFETY: `boxed` is fully initialized and stays at a fixed heap address.
+    let mut ctrl_box = unsafe { boxed.assume_init() };
+    let ctrl = &mut *ctrl_box;
+    // SAFETY: `ctrl` heap allocation is never moved for the duration of this test.
+    unsafe { Pin::new_unchecked(&mut *ctrl) }
+        .init_pinned(Some(STA_MAC))
+        .expect("init");
+
+    // Verify FT-SAE (AKM :9) and FT-PSK (AKM :4) key hierarchy derivation.
+    let mut pmk = [0u8; 32];
+    pbkdf2_hmac_sha1(b"password123", b"FtNet", 4096, &mut pmk).expect("PMK");
+    let mdid = [0x12, 0x34];
+    let r0kh_id = b"R0KH-TEST";
+    let ap2_bssid = [0x02, 0x11, 0x22, 0x33, 0x44, 0x66];
+    let (pmk_r0, pmk_r0_name) =
+        derive_pmk_r0(&pmk, b"FtNet", mdid, r0kh_id, STA_MAC).expect("pmk_r0");
+    let (pmk_r1, _pmk_r1_name) =
+        derive_pmk_r1(&pmk_r0, &pmk_r0_name, ap2_bssid, STA_MAC).expect("pmk_r1");
+
+    // Connect STA to AP1 with FT-PSK RSN IE + MDIE.
+    let mut rsn_ft_psk = [0u8; 32];
+    let rsn_len = gen_wpa_ie(
+        WPA_PROTO_RSN,
+        WPA_CIPHER_CCMP,
+        WPA_CIPHER_CCMP,
+        WPA_KEY_MGMT_FT_PSK,
+        0,
+        0,
+        &mut rsn_ft_psk,
+    )
+    .expect("gen_wpa_ie FT-PSK");
+    assert!(esp32_wifi_mac::sta_fsm::StaAuthThreshold::Wpa2Psk
+        .allows_rsn(WPA_KEY_MGMT_FT_PSK, WPA_CIPHER_CCMP));
+    assert!(esp32_wifi_mac::sta_fsm::StaAuthThreshold::Wpa3Sae
+        .allows_rsn(WPA_KEY_MGMT_FT_SAE, WPA_CIPHER_CCMP));
+
+    let cfg = StaConnectConfig::from_slices(b"FtNet", b"password123", None, -90).expect("cfg");
+    ctrl.connect(cfg, 10).expect("connect");
+
+    // Feed beacon with FT-PSK RSN + MDIE.
+    let (mut bcn, mut bcn_len) = build_beacon_with_tim(
+        AP_BSSID,
+        b"FtNet",
+        1,
+        &rsn_ft_psk[..rsn_len],
+        1000,
+        100,
+        None,
+    );
+    bcn_len += build_mdie(&mut bcn[bcn_len..], mdid, 0x01);
+    ctrl.push_mock_rx_mpdu(&bcn[..bcn_len + 4], -45)
+        .expect("push AP1 beacon");
+
+    // Advance scan and complete initial association + 4-way handshake.
+    let mut now = 20u64;
+    for _ in 0..20 {
+        now += 150;
+        ctrl.poll(now).expect("scan poll");
+        if ctrl.state() == StaState::AuthWait {
+            break;
+        }
+    }
+    assert_eq!(ctrl.state(), StaState::AuthWait);
+    ctrl.push_mock_rx_mpdu(&build_auth_resp(AP_BSSID, STA_MAC), -45)
+        .expect("auth resp");
+    now += 10;
+    ctrl.poll(now).expect("poll auth");
+    assert_eq!(ctrl.state(), StaState::AssocWait);
+    ctrl.push_mock_rx_mpdu(&build_assoc_resp(AP_BSSID, STA_MAC, 1), -45)
+        .expect("assoc resp");
+    now += 10;
+    ctrl.poll(now).expect("poll assoc");
+    assert_eq!(ctrl.state(), StaState::FourWayWait);
+
+    let anonce = [0xAAu8; 32];
+    let (m1, m1_len) = build_eapol_m1(&anonce, 1);
+    let (m1_mpdu, m1_mpdu_len) = wrap_fromds_eapol(AP_BSSID, STA_MAC, 1, &m1[..m1_len]);
+    ctrl.push_mock_rx_mpdu(&m1_mpdu[..m1_mpdu_len], -45)
+        .expect("M1");
+    now += 10;
+    ctrl.poll(now).expect("poll M1");
+    let m2_mpdu = read_tx_mpdu(ctrl);
+    let m2_eapol = &m2_mpdu[32..];
+    let snonce: [u8; 32] = m2_eapol[17..49].try_into().expect("snonce");
+    let ptk = wpa_pmk_to_ptk(
+        &pmk,
+        b"Pairwise key expansion",
+        &STA_MAC,
+        &AP_BSSID,
+        &snonce,
+        &anonce,
+        false,
+    );
+    let gtk = [0x55u8; 16];
+    let (m3, m3_len) = build_eapol_m3(&anonce, 2, &rsn_ft_psk[..rsn_len], &gtk, 1, &ptk);
+    let (m3_mpdu, m3_mpdu_len) = wrap_fromds_eapol(AP_BSSID, STA_MAC, 2, &m3[..m3_len]);
+    ctrl.push_mock_rx_mpdu(&m3_mpdu[..m3_mpdu_len], -45)
+        .expect("M3");
+    now += 10;
+    ctrl.poll(now).expect("poll M3");
+    assert_eq!(ctrl.state(), StaState::Connected);
+
+    // Seed FT R0KH-ID for mobility domain, then inject 802.11v BTM Request -> AP2 (ch 6).
+    ctrl.set_ft_r0kh_id(r0kh_id);
+    let mut btm_req = [0u8; 64];
+    // 802.11 Mgmt Action (0xD0)
+    btm_req[0] = 0xD0;
+    btm_req[4..10].copy_from_slice(&STA_MAC);
+    btm_req[10..16].copy_from_slice(&AP_BSSID);
+    btm_req[16..22].copy_from_slice(&AP_BSSID);
+    btm_req[24] = 10; // WNM Category
+    btm_req[25] = 7; // BTM Request
+    btm_req[26] = 1; // dialog_token
+    btm_req[27] = 0x05; // Preferred Candidate List + Disassoc Imminent
+    btm_req[28..30].copy_from_slice(&100u16.to_le_bytes()); // disassoc timer
+    btm_req[30] = 10; // validity interval
+                      // Neighbor Report IE (Tag 52, len 13): bssid(6), bssid_info(4), op_class(1), ch(1), phy(1)
+    btm_req[31] = 52;
+    btm_req[32] = 13;
+    btm_req[33..39].copy_from_slice(&ap2_bssid);
+    btm_req[43] = 81; // op_class
+    btm_req[44] = 6; // channel 6
+    btm_req[45] = 7; // HT phy
+    ctrl.push_mock_rx_mpdu(&btm_req[..50], -50)
+        .expect("push BTM req");
+    now += 10;
+    ctrl.poll(now).expect("poll BTM req");
+
+    // STA must transmit FT Auth Req (alg = 2, seq = 1) to AP2!
+    let ft_auth_tx = read_tx_mpdu(ctrl);
+    let ft_req = parse_ft_auth_req(ft_auth_tx).expect("STA must send Auth alg=2 FT Auth Req");
+    assert_eq!(ft_req.bssid, ap2_bssid);
+    assert_eq!(ft_req.mdid, mdid);
+    let ft_snonce = ft_req.snonce;
+
+    // AP2 responds with Auth alg = 2, seq = 2, status = 0, MDIE + FTIE (ANonce + R1KH-ID).
+    let ap2_anonce = [0xBBu8; 32];
+    let mut ft_auth_resp = [0u8; 192];
+    ft_auth_resp[0] = 0xB0;
+    ft_auth_resp[4..10].copy_from_slice(&STA_MAC);
+    ft_auth_resp[10..16].copy_from_slice(&ap2_bssid);
+    ft_auth_resp[16..22].copy_from_slice(&ap2_bssid);
+    ft_auth_resp[24..26].copy_from_slice(&2u16.to_le_bytes()); // alg = 2 (FT)
+    ft_auth_resp[26..28].copy_from_slice(&2u16.to_le_bytes()); // seq = 2
+    ft_auth_resp[28..30].copy_from_slice(&0u16.to_le_bytes()); // status = 0
+    let mut pos = 30;
+    pos += build_mdie(&mut ft_auth_resp[pos..], mdid, 0x01);
+    pos += build_ftie(
+        &mut ft_auth_resp[pos..],
+        &ap2_anonce,
+        &ft_snonce,
+        Some(&ap2_bssid),
+        Some(r0kh_id),
+    );
+    ctrl.push_mock_rx_mpdu(&ft_auth_resp[..pos + 4], -40)
+        .expect("push FT auth resp");
+    now += 10;
+    ctrl.poll(now).expect("poll FT auth resp");
+
+    // STA must transmit ReassocReq (subtype 0x20) with current_ap = AP1 and FTIE.
+    let reassoc_tx = read_tx_mpdu(ctrl);
+    let reassoc = parse_reassoc_req(reassoc_tx).expect("STA must send ReassocReq");
+    assert_eq!(reassoc.current_ap, AP_BSSID);
+
+    // AP2 responds with ReassocResp (subtype 0x30, status = 0, AID = 2).
+    let mut reassoc_resp = [0u8; 34];
+    reassoc_resp[0] = 0x30;
+    reassoc_resp[4..10].copy_from_slice(&STA_MAC);
+    reassoc_resp[10..16].copy_from_slice(&ap2_bssid);
+    reassoc_resp[16..22].copy_from_slice(&ap2_bssid);
+    reassoc_resp[28..30].copy_from_slice(&(2u16 | 0xC000).to_le_bytes());
+    ctrl.push_mock_rx_mpdu(&reassoc_resp, -40)
+        .expect("push ReassocResp");
+    now += 10;
+    ctrl.poll(now).expect("poll ReassocResp");
+
+    // Seamless transition straight to Connected on AP2 without 4-way handshake!
+    assert_eq!(ctrl.state(), StaState::Connected);
+    assert_eq!(ctrl.bssid(), Some(ap2_bssid));
+    let expected_ptk_ft =
+        derive_ptk_ft(&pmk_r1, &ft_snonce, &ap2_anonce, ap2_bssid, STA_MAC).expect("ptk_ft");
+    assert_eq!(ctrl.sta_tk_for_test(), Some(expected_ptk_ft.tk));
+
+    ctrl.shutdown();
+}

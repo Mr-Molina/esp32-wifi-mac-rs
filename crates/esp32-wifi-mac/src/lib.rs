@@ -20,6 +20,7 @@ pub mod phy_bridge;
 pub mod power_save;
 pub mod rate_ctrl;
 pub mod regs;
+pub mod roam_11kvr;
 pub mod smoltcp_phy;
 pub mod sta_fsm;
 
@@ -97,6 +98,11 @@ pub use crate::power_save::SleepAction;
 
 pub use crate::rate_ctrl::estimate_tx_duration_us;
 pub use crate::rate_ctrl::RateController;
+
+pub use crate::roam_11kvr::CountryPolicy;
+pub use crate::roam_11kvr::RoamConfig;
+pub use crate::roam_11kvr::ScanConfig;
+pub use crate::roam_11kvr::ScanType;
 
 pub use crate::regs::WifiPhyRate;
 

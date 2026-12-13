@@ -1,0 +1,862 @@
+//! 802.11d Country IE, 802.11h CSA, 802.11k RRM, 802.11v BTM, 802.11r FT,
+//! `ScanConfig`, and background RSSI-threshold roaming.
+
+use crate::frames_80211::{build_mgmt_frame, FrameError};
+use crate::sta_fsm::CountryCode;
+
+/// IEEE 802.11 scan mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScanType {
+    /// Active scan transmitting Probe Requests on allowed channels.
+    #[default]
+    Active,
+    /// Passive scan listening only for Beacons.
+    Passive,
+}
+
+/// Configurable Wi-Fi scan parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanConfig<'a> {
+    /// Optional target SSID filter (`None` = wildcard scan).
+    pub ssid: Option<&'a [u8]>,
+    /// Optional target BSSID filter (`None` = any BSSID).
+    pub bssid: Option<[u8; 6]>,
+    /// Bitmask of 2.4 GHz channels (`bit (ch - 1)` for `ch in 1..=14`; `0` = all country-allowed).
+    pub channel_mask: u16,
+    /// Active vs passive scan mode.
+    pub scan_type: ScanType,
+    /// Whether to retain hidden-SSID beacons (`ssid_len == 0`).
+    pub show_hidden: bool,
+    /// `(min_ms, max_ms)` dwell range per channel during active scans.
+    pub active_dwell_ms: (u16, u16),
+    /// Dwell time per channel during passive scans.
+    pub passive_dwell_ms: u16,
+}
+
+impl Default for ScanConfig<'_> {
+    fn default() -> Self {
+        Self {
+            ssid: None,
+            bssid: None,
+            channel_mask: 0,
+            scan_type: ScanType::Active,
+            show_hidden: false,
+            active_dwell_ms: (30, 120),
+            passive_dwell_ms: 150,
+        }
+    }
+}
+
+impl ScanConfig<'_> {
+    /// Returns `true` if `channel` is permitted by both `channel_mask` and `country`.
+    #[must_use]
+    pub const fn allows_channel(&self, channel: u8, country: CountryCode) -> bool {
+        if channel == 0 || channel > country.max_channel() {
+            return false;
+        }
+        if self.channel_mask == 0 {
+            return true;
+        }
+        (self.channel_mask & (1u16 << (channel - 1))) != 0
+    }
+
+    /// Returns `(is_passive, dwell_ms)` for `channel` under `country`.
+    #[must_use]
+    pub const fn channel_dwell(&self, channel: u8, country: CountryCode) -> (bool, u16) {
+        let passive =
+            matches!(self.scan_type, ScanType::Passive) || country.is_passive_channel(channel);
+        let dwell = if passive {
+            self.passive_dwell_ms
+        } else {
+            self.active_dwell_ms.1
+        };
+        (passive, dwell)
+    }
+}
+
+/// Regulatory country selection policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountryPolicy {
+    /// Fixed manual regulatory domain.
+    Manual(CountryCode),
+    /// Automatically adopt regulatory domain from 802.11d Country IEs in Beacons/Probe Responses.
+    Auto80211d,
+}
+
+impl Default for CountryPolicy {
+    fn default() -> Self {
+        Self::Manual(CountryCode::World)
+    }
+}
+
+/// Parsed 802.11d Country IE (Tag 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CountryIe {
+    pub code: [u8; 3],
+    pub first_channel: u8,
+    pub num_channels: u8,
+    pub max_tx_power_dbm: i8,
+}
+
+/// Maps a 3-byte 802.11d country string to [`CountryCode`].
+#[must_use]
+pub const fn country_code_from_alpha3(code: &[u8; 3]) -> CountryCode {
+    match (code[0], code[1]) {
+        (b'J', b'P') => CountryCode::Jp,
+        (b'U', b'S') | (b'C', b'A') => CountryCode::Us,
+        (b'E', b'U')
+        | (b'D', b'E')
+        | (b'F', b'R')
+        | (b'G', b'B')
+        | (b'N', b'L')
+        | (b'I', b'T')
+        | (b'E', b'S') => CountryCode::Eu,
+        _ => CountryCode::World,
+    }
+}
+
+/// Parses an 802.11d Country IE payload (Tag 7 body, `>= 6` bytes).
+#[must_use]
+pub fn parse_country_ie(payload: &[u8]) -> Option<CountryIe> {
+    if payload.len() < 6 {
+        return None;
+    }
+    Some(CountryIe {
+        code: [payload[0], payload[1], payload[2]],
+        first_channel: payload[3],
+        num_channels: payload[4],
+        max_tx_power_dbm: payload[5] as i8,
+    })
+}
+
+/// Parsed 802.11h Channel Switch Announcement (Tag 37 or Tag 60).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CsaInfo {
+    pub mode: u8,
+    pub new_channel: u8,
+    pub count: u8,
+    pub op_class: Option<u8>,
+}
+
+/// Parses Tag 37 Channel Switch Announcement payload (3 bytes).
+#[must_use]
+pub fn parse_csa_ie(payload: &[u8]) -> Option<CsaInfo> {
+    if payload.len() < 3 {
+        return None;
+    }
+    let new_channel = payload[1];
+    if new_channel == 0 || new_channel > 14 {
+        return None;
+    }
+    Some(CsaInfo {
+        mode: payload[0],
+        new_channel,
+        count: payload[2],
+        op_class: None,
+    })
+}
+
+/// Parses Tag 60 Extended Channel Switch Announcement payload (4 bytes).
+#[must_use]
+pub fn parse_ext_csa_ie(payload: &[u8]) -> Option<CsaInfo> {
+    if payload.len() < 4 {
+        return None;
+    }
+    let new_channel = payload[2];
+    if new_channel == 0 || new_channel > 14 {
+        return None;
+    }
+    Some(CsaInfo {
+        mode: payload[0],
+        new_channel,
+        count: payload[3],
+        op_class: Some(payload[1]),
+    })
+}
+
+/// Searches a Beacon or Probe Response MPDU for Tag 37 or Tag 60 CSA IE.
+#[must_use]
+pub fn find_csa_ie_in_beacon(mpdu: &[u8]) -> Option<CsaInfo> {
+    if mpdu.len() < 36 {
+        return None;
+    }
+    let mut ies = &mpdu[36..];
+    while ies.len() >= 2 {
+        let id = ies[0];
+        let len = ies[1] as usize;
+        if ies.len() < 2 + len {
+            break;
+        }
+        let payload = &ies[2..2 + len];
+        if id == 37 {
+            if let Some(info) = parse_csa_ie(payload) {
+                return Some(info);
+            }
+        } else if id == 60 {
+            if let Some(info) = parse_ext_csa_ie(payload) {
+                return Some(info);
+            }
+        }
+        ies = &ies[2 + len..];
+    }
+    None
+}
+
+/// Parses a Spectrum Management (`Category 0, Action 4`) or Public Action (`Category 4, Action 4`) CSA frame body.
+#[must_use]
+pub fn parse_csa_action(body: &[u8]) -> Option<CsaInfo> {
+    if body.len() < 5 {
+        return None;
+    }
+    match (body[0], body[1]) {
+        (0, 4) => {
+            if body.len() >= 7 && body[2] == 37 && body[3] >= 3 {
+                parse_csa_ie(&body[4..4 + body[3] as usize])
+            } else {
+                None
+            }
+        }
+        (4, 4) => parse_ext_csa_ie(&body[2..]),
+        _ => None,
+    }
+}
+
+/// Writes a Tag 37 CSA IE (`5` bytes) into `out` and returns `5`.
+pub fn build_csa_ie(out: &mut [u8], mode: u8, new_channel: u8, count: u8) -> usize {
+    if out.len() < 5 {
+        return 0;
+    }
+    out[0] = 37;
+    out[1] = 3;
+    out[2] = mode;
+    out[3] = new_channel;
+    out[4] = count;
+    5
+}
+
+/// Tracks an active 802.11h Channel Switch Announcement countdown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CsaState {
+    pub pending: Option<CsaInfo>,
+}
+
+impl CsaState {
+    /// Creates an empty CSA state.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self { pending: None }
+    }
+
+    /// Arms a new CSA. Returns `Some(new_channel)` immediately if `info.count == 0`.
+    pub fn arm(&mut self, info: CsaInfo) -> Option<u8> {
+        if info.count == 0 {
+            self.pending = None;
+            Some(info.new_channel)
+        } else {
+            self.pending = Some(info);
+            None
+        }
+    }
+
+    /// Advances the CSA countdown by one beacon interval.
+    ///
+    /// Returns `Some(new_channel)` when the countdown reaches zero.
+    pub fn on_beacon_tick(&mut self) -> Option<u8> {
+        let mut info = self.pending?;
+        if info.count <= 1 {
+            self.pending = None;
+            Some(info.new_channel)
+        } else {
+            info.count -= 1;
+            self.pending = Some(info);
+            None
+        }
+    }
+}
+
+/// 802.11k / 802.11v Neighbor Report entry (Tag 52).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NeighborReportEntry {
+    pub bssid: [u8; 6],
+    pub bssid_info: u32,
+    pub op_class: u8,
+    pub channel: u8,
+    pub phy_type: u8,
+}
+
+impl NeighborReportEntry {
+    /// Creates an empty neighbor report entry.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            bssid: [0u8; 6],
+            bssid_info: 0,
+            op_class: 0,
+            channel: 0,
+            phy_type: 0,
+        }
+    }
+}
+
+/// Builds an 802.11k Radio Measurement Neighbor Report Request (`Category 5, Action 4`).
+pub fn build_neighbor_report_req(
+    out: &mut [u8],
+    bssid: [u8; 6],
+    sta_mac: [u8; 6],
+    dialog_token: u8,
+    ssid: Option<&[u8]>,
+    seq: u16,
+) -> Result<usize, FrameError> {
+    let mut body = [0u8; 40];
+    body[0] = 5; // Radio Measurement
+    body[1] = 4; // Neighbor Report Request
+    body[2] = dialog_token;
+    let mut body_len = 3;
+    if let Some(s) = ssid {
+        if s.len() <= 32 {
+            body[3] = 0; // SSID subelement
+            body[4] = s.len() as u8;
+            body[5..5 + s.len()].copy_from_slice(s);
+            body_len = 5 + s.len();
+        }
+    }
+    build_mgmt_frame(out, 0x0D, bssid, sta_mac, bssid, &body[..body_len], seq)
+}
+
+/// Parses an 802.11k Neighbor Report Response (`Category 5, Action 5`) action body.
+#[must_use]
+pub fn parse_neighbor_report_resp(
+    body: &[u8],
+    out: &mut [NeighborReportEntry],
+) -> Option<(u8, usize)> {
+    if body.len() < 3 || body[0] != 5 || body[1] != 5 {
+        return None;
+    }
+    let dialog_token = body[2];
+    let count = parse_neighbor_report_ies(&body[3..], out);
+    Some((dialog_token, count))
+}
+
+fn parse_neighbor_report_ies(mut ies: &[u8], out: &mut [NeighborReportEntry]) -> usize {
+    let mut count = 0usize;
+    while ies.len() >= 2 && count < out.len() {
+        let id = ies[0];
+        let len = ies[1] as usize;
+        if ies.len() < 2 + len {
+            break;
+        }
+        let payload = &ies[2..2 + len];
+        if id == 52 && payload.len() >= 13 {
+            let mut bssid = [0u8; 6];
+            bssid.copy_from_slice(&payload[..6]);
+            let bssid_info = u32::from_le_bytes([payload[6], payload[7], payload[8], payload[9]]);
+            out[count] = NeighborReportEntry {
+                bssid,
+                bssid_info,
+                op_class: payload[10],
+                channel: payload[11],
+                phy_type: payload[12],
+            };
+            count += 1;
+        }
+        ies = &ies[2 + len..];
+    }
+    count
+}
+
+/// Parsed 802.11v BSS Transition Management Request (`Category 10, Action 7`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BtmRequest {
+    pub dialog_token: u8,
+    pub request_mode: u8,
+    pub disassoc_timer: u16,
+    pub validity_interval: u8,
+    pub candidate_count: usize,
+    pub candidates: [NeighborReportEntry; 4],
+}
+
+/// Parses an 802.11v BTM Request action body (`Category 10, Action 7`).
+#[must_use]
+pub fn parse_btm_req(body: &[u8]) -> Option<BtmRequest> {
+    if body.len() < 7 || body[0] != 10 || body[1] != 7 {
+        return None;
+    }
+    let dialog_token = body[2];
+    let request_mode = body[3];
+    let disassoc_timer = u16::from_le_bytes([body[4], body[5]]);
+    let validity_interval = body[6];
+    let mut off = 7usize;
+    // Bit 3: BSS Termination Included -> 12-byte BSS Termination Duration subelement.
+    if (request_mode & 0x08) != 0 {
+        off = off.saturating_add(12);
+    }
+    // Bit 4: ESS Disassociation Imminent -> Session Information URL (1 + url_len).
+    if (request_mode & 0x10) != 0 && off < body.len() {
+        let url_len = body[off] as usize;
+        off = off.saturating_add(1 + url_len);
+    }
+    let mut candidates = [NeighborReportEntry::default(); 4];
+    let candidate_count = if (request_mode & 0x01) != 0 && off < body.len() {
+        parse_neighbor_report_ies(&body[off..], &mut candidates)
+    } else {
+        0
+    };
+    Some(BtmRequest {
+        dialog_token,
+        request_mode,
+        disassoc_timer,
+        validity_interval,
+        candidate_count,
+        candidates,
+    })
+}
+
+/// Builds an 802.11v BSS Transition Management Response (`Category 10, Action 8`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_btm_resp(
+    out: &mut [u8],
+    bssid: [u8; 6],
+    sta_mac: [u8; 6],
+    dialog_token: u8,
+    status_code: u8,
+    bss_termination_delay: u8,
+    target_bssid: Option<[u8; 6]>,
+    seq: u16,
+) -> Result<usize, FrameError> {
+    let mut body = [0u8; 11];
+    body[0] = 10; // WNM
+    body[1] = 8; // BTM Response
+    body[2] = dialog_token;
+    body[3] = status_code;
+    body[4] = bss_termination_delay;
+    let body_len = if status_code == 0 {
+        if let Some(target) = target_bssid {
+            body[5..11].copy_from_slice(&target);
+            11
+        } else {
+            5
+        }
+    } else {
+        5
+    };
+    build_mgmt_frame(out, 0x0D, bssid, sta_mac, bssid, &body[..body_len], seq)
+}
+
+/// Writes an 802.11r Mobility Domain IE (Tag 54, 5 bytes total) into `out`.
+pub fn build_mdie(out: &mut [u8], mdid: [u8; 2], ft_capab: u8) -> usize {
+    if out.len() < 5 {
+        return 0;
+    }
+    out[0] = 54;
+    out[1] = 3;
+    out[2..4].copy_from_slice(&mdid);
+    out[4] = ft_capab;
+    5
+}
+
+/// Parses an 802.11r MDIE payload (Tag 54, 3 bytes).
+#[must_use]
+pub fn parse_mdie(payload: &[u8]) -> Option<([u8; 2], u8)> {
+    if payload.len() < 3 {
+        return None;
+    }
+    Some(([payload[0], payload[1]], payload[2]))
+}
+
+/// Writes an 802.11r Fast BSS Transition IE (Tag 55) into `out` and returns total IE length.
+pub fn build_ftie(
+    out: &mut [u8],
+    anonce: &[u8; 32],
+    snonce: &[u8; 32],
+    r1kh_id: Option<&[u8; 6]>,
+    r0kh_id: Option<&[u8]>,
+) -> usize {
+    let mut sub_len = 0usize;
+    if r1kh_id.is_some() {
+        sub_len += 8;
+    }
+    if let Some(r0) = r0kh_id {
+        if r0.len() <= 48 {
+            sub_len += 2 + r0.len();
+        }
+    }
+    let body_len = 82 + sub_len;
+    if out.len() < 2 + body_len {
+        return 0;
+    }
+    out[0] = 55;
+    out[1] = body_len as u8;
+    out[2..20].fill(0); // MIC Control (2) + MIC (16)
+    out[20..52].copy_from_slice(anonce);
+    out[52..84].copy_from_slice(snonce);
+    let mut pos = 84;
+    if let Some(r1) = r1kh_id {
+        out[pos] = 1; // R1KH-ID subelement
+        out[pos + 1] = 6;
+        out[pos + 2..pos + 8].copy_from_slice(r1);
+        pos += 8;
+    }
+    if let Some(r0) = r0kh_id {
+        if r0.len() <= 48 {
+            out[pos] = 3; // R0KH-ID subelement
+            out[pos + 1] = r0.len() as u8;
+            out[pos + 2..pos + 2 + r0.len()].copy_from_slice(r0);
+            pos += 2 + r0.len();
+        }
+    }
+    pos
+}
+
+/// Parsed 802.11r FTIE (Tag 55) fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FtieData<'a> {
+    pub anonce: [u8; 32],
+    pub snonce: [u8; 32],
+    pub r1kh_id: Option<[u8; 6]>,
+    pub r0kh_id: Option<&'a [u8]>,
+}
+
+/// Parses an 802.11r FTIE payload (Tag 55 body, `>= 82` bytes).
+#[must_use]
+pub fn parse_ftie(payload: &[u8]) -> Option<FtieData<'_>> {
+    if payload.len() < 82 {
+        return None;
+    }
+    let mut anonce = [0u8; 32];
+    let mut snonce = [0u8; 32];
+    anonce.copy_from_slice(&payload[18..50]);
+    snonce.copy_from_slice(&payload[50..82]);
+    let mut r1kh_id = None;
+    let mut r0kh_id = None;
+    let mut sub = &payload[82..];
+    while sub.len() >= 2 {
+        let id = sub[0];
+        let len = sub[1] as usize;
+        if sub.len() < 2 + len {
+            break;
+        }
+        let val = &sub[2..2 + len];
+        if id == 1 && val.len() == 6 {
+            let mut r1 = [0u8; 6];
+            r1.copy_from_slice(val);
+            r1kh_id = Some(r1);
+        } else if id == 3 && !val.is_empty() {
+            r0kh_id = Some(val);
+        }
+        sub = &sub[2 + len..];
+    }
+    Some(FtieData {
+        anonce,
+        snonce,
+        r1kh_id,
+        r0kh_id,
+    })
+}
+
+/// Builds an 802.11r Over-the-Air FT Authentication Request (`alg = 2, seq = 1`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_ft_auth_req(
+    out: &mut [u8],
+    target_bssid: [u8; 6],
+    sta_mac: [u8; 6],
+    seq: u16,
+    rsn_ie: &[u8],
+    mdid: [u8; 2],
+    ft_capab: u8,
+    snonce: &[u8; 32],
+    r0kh_id: &[u8],
+) -> Result<usize, FrameError> {
+    let mut body = [0u8; 256];
+    body[0..2].copy_from_slice(&2u16.to_le_bytes()); // Auth alg = 2 (FT)
+    body[2..4].copy_from_slice(&1u16.to_le_bytes()); // Seq = 1
+    body[4..6].copy_from_slice(&0u16.to_le_bytes()); // Status = 0
+    let mut pos = 6;
+    if pos + rsn_ie.len() + 5 + 84 + 2 + r0kh_id.len() > body.len() {
+        return Err(FrameError::BufferTooSmall);
+    }
+    body[pos..pos + rsn_ie.len()].copy_from_slice(rsn_ie);
+    pos += rsn_ie.len();
+    pos += build_mdie(&mut body[pos..], mdid, ft_capab);
+    pos += build_ftie(&mut body[pos..], &[0u8; 32], snonce, None, Some(r0kh_id));
+    build_mgmt_frame(
+        out,
+        0x0B,
+        target_bssid,
+        sta_mac,
+        target_bssid,
+        &body[..pos],
+        seq,
+    )
+}
+
+/// Parsed 802.11r FT Authentication Request (`alg = 2, seq = 1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FtAuthReqInfo<'a> {
+    pub bssid: [u8; 6],
+    pub mdid: [u8; 2],
+    pub snonce: [u8; 32],
+    pub r0kh_id: Option<&'a [u8]>,
+}
+
+/// Parses an 802.11r FT Authentication Request MPDU (`alg = 2, seq = 1`).
+#[must_use]
+pub fn parse_ft_auth_req(mpdu: &[u8]) -> Option<FtAuthReqInfo<'_>> {
+    if mpdu.len() < 30 || (mpdu[0] & 0xFC) != 0xB0 {
+        return None;
+    }
+    let alg = u16::from_le_bytes([mpdu[24], mpdu[25]]);
+    let seq = u16::from_le_bytes([mpdu[26], mpdu[27]]);
+    if alg != 2 || seq != 1 {
+        return None;
+    }
+    let mut bssid = [0u8; 6];
+    bssid.copy_from_slice(&mpdu[16..22]);
+    let (mdid, ftie) = scan_ft_ies(&mpdu[30..]);
+    let mdid = mdid?;
+    let ftie = ftie?;
+    Some(FtAuthReqInfo {
+        bssid,
+        mdid,
+        snonce: ftie.snonce,
+        r0kh_id: ftie.r0kh_id,
+    })
+}
+
+/// Parsed 802.11r FT Authentication Response (`alg = 2, seq = 2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FtAuthRespInfo<'a> {
+    pub status: u16,
+    pub mdid: [u8; 2],
+    pub anonce: [u8; 32],
+    pub snonce: [u8; 32],
+    pub r1kh_id: Option<[u8; 6]>,
+    pub r0kh_id: Option<&'a [u8]>,
+}
+
+/// Parses an 802.11r FT Authentication Response MPDU (`alg = 2, seq = 2`).
+#[must_use]
+pub fn parse_ft_auth_resp(mpdu: &[u8]) -> Option<FtAuthRespInfo<'_>> {
+    if mpdu.len() < 30 || (mpdu[0] & 0xFC) != 0xB0 {
+        return None;
+    }
+    let alg = u16::from_le_bytes([mpdu[24], mpdu[25]]);
+    let seq = u16::from_le_bytes([mpdu[26], mpdu[27]]);
+    if alg != 2 || seq != 2 {
+        return None;
+    }
+    let status = u16::from_le_bytes([mpdu[28], mpdu[29]]);
+    let (mdid, ftie) = scan_ft_ies(&mpdu[30..]);
+    let mdid = mdid?;
+    let ftie = ftie?;
+    Some(FtAuthRespInfo {
+        status,
+        mdid,
+        anonce: ftie.anonce,
+        snonce: ftie.snonce,
+        r1kh_id: ftie.r1kh_id,
+        r0kh_id: ftie.r0kh_id,
+    })
+}
+
+fn scan_ft_ies(mut ies: &[u8]) -> (Option<[u8; 2]>, Option<FtieData<'_>>) {
+    let mut mdid = None;
+    let mut ftie = None;
+    while ies.len() >= 2 {
+        let id = ies[0];
+        let len = ies[1] as usize;
+        if ies.len() < 2 + len {
+            break;
+        }
+        let payload = &ies[2..2 + len];
+        if id == 54 {
+            if let Some((m, _)) = parse_mdie(payload) {
+                mdid = Some(m);
+            }
+        } else if id == 55 {
+            ftie = parse_ftie(payload);
+        }
+        ies = &ies[2 + len..];
+    }
+    (mdid, ftie)
+}
+
+/// Borrowed FTIE components `(anonce, snonce, r1kh_id, r0kh_id)` for Reassociation Request.
+pub type FtieBuildParams<'a> = (
+    &'a [u8; 32],
+    &'a [u8; 32],
+    Option<&'a [u8; 6]>,
+    Option<&'a [u8]>,
+);
+
+/// Builds an IEEE 802.11 Reassociation Request (`Subtype 2, 0x20`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_reassoc_req(
+    out: &mut [u8],
+    target_bssid: [u8; 6],
+    current_ap: [u8; 6],
+    sta_mac: [u8; 6],
+    ssid: &[u8],
+    rsn_ie: &[u8],
+    mdie: Option<([u8; 2], u8)>,
+    ftie: Option<FtieBuildParams<'_>>,
+    seq: u16,
+) -> Result<usize, FrameError> {
+    if ssid.len() > 32 {
+        return Err(FrameError::InvalidPayload);
+    }
+    let mut body = [0u8; 320];
+    // Capability Info (ESS + Privacy if RSN present) + Listen Interval (10) + Current AP (6)
+    let cap: u16 = if rsn_ie.is_empty() { 0x0401 } else { 0x0411 };
+    body[0..2].copy_from_slice(&cap.to_le_bytes());
+    body[2..4].copy_from_slice(&10u16.to_le_bytes());
+    body[4..10].copy_from_slice(&current_ap);
+    let mut pos = 10usize;
+    body[pos] = 0x00;
+    body[pos + 1] = ssid.len() as u8;
+    body[pos + 2..pos + 2 + ssid.len()].copy_from_slice(ssid);
+    pos += 2 + ssid.len();
+
+    // Basic supported rates (1, 2, 5.5, 11 Mbps)
+    const BASIC_RATES: [u8; 6] = [0x01, 0x04, 0x82, 0x84, 0x8B, 0x96];
+    body[pos..pos + BASIC_RATES.len()].copy_from_slice(&BASIC_RATES);
+    pos += BASIC_RATES.len();
+
+    if !rsn_ie.is_empty() {
+        if pos + rsn_ie.len() > body.len() {
+            return Err(FrameError::BufferTooSmall);
+        }
+        body[pos..pos + rsn_ie.len()].copy_from_slice(rsn_ie);
+        pos += rsn_ie.len();
+    }
+    if let Some((mdid, ft_capab)) = mdie {
+        pos += build_mdie(&mut body[pos..], mdid, ft_capab);
+    }
+    if let Some((anonce, snonce, r1kh, r0kh)) = ftie {
+        pos += build_ftie(&mut body[pos..], anonce, snonce, r1kh, r0kh);
+    }
+    build_mgmt_frame(
+        out,
+        0x02,
+        target_bssid,
+        sta_mac,
+        target_bssid,
+        &body[..pos],
+        seq,
+    )
+}
+
+/// Parsed Reassociation Request (`Subtype 2, 0x20`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReassocReqInfo<'a> {
+    pub bssid: [u8; 6],
+    pub current_ap: [u8; 6],
+    pub ies: &'a [u8],
+}
+
+/// Parses a Reassociation Request MPDU (`0x20`).
+#[must_use]
+pub fn parse_reassoc_req(mpdu: &[u8]) -> Option<ReassocReqInfo<'_>> {
+    if mpdu.len() < 34 || (mpdu[0] & 0xFC) != 0x20 {
+        return None;
+    }
+    let mut bssid = [0u8; 6];
+    let mut current_ap = [0u8; 6];
+    bssid.copy_from_slice(&mpdu[16..22]);
+    current_ap.copy_from_slice(&mpdu[28..34]);
+    Some(ReassocReqInfo {
+        bssid,
+        current_ap,
+        ies: &mpdu[34..],
+    })
+}
+
+/// Background RSSI-threshold roaming configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoamConfig {
+    /// Enable automatic background roaming when RSSI drops below threshold.
+    pub enabled: bool,
+    /// Trigger roam when current AP RSSI is below this threshold (dBm).
+    pub roam_threshold_dbm: i8,
+    /// Minimum RSSI improvement (dB) required on candidate AP before roaming.
+    pub hysteresis_db: u8,
+}
+
+impl Default for RoamConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            roam_threshold_dbm: -75,
+            hysteresis_db: 8,
+        }
+    }
+}
+
+impl RoamConfig {
+    /// Creates a disabled default roaming configuration.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            enabled: false,
+            roam_threshold_dbm: -75,
+            hysteresis_db: 8,
+        }
+    }
+
+    /// Returns `true` when `current_rssi` is below `roam_threshold_dbm` and
+    /// `best_candidate_rssi` exceeds `current_rssi` by at least `hysteresis_db`.
+    #[must_use]
+    pub const fn should_roam(&self, current_rssi: i8, best_candidate_rssi: i8) -> bool {
+        if !self.enabled || current_rssi >= self.roam_threshold_dbm {
+            return false;
+        }
+        let target = current_rssi.saturating_add_unsigned(self.hysteresis_db);
+        best_candidate_rssi >= target
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_scan_config_and_country_ie() {
+        let cfg = ScanConfig {
+            channel_mask: 0b0000_0000_0000_0101, // ch 1 and ch 3
+            ..ScanConfig::default()
+        };
+        assert!(cfg.allows_channel(1, CountryCode::World));
+        assert!(!cfg.allows_channel(2, CountryCode::World));
+        assert!(cfg.allows_channel(3, CountryCode::World));
+        assert!(!cfg.allows_channel(14, CountryCode::World));
+
+        let ie = parse_country_ie(b"JP \x01\x0e\x14").expect("country ie");
+        let cc = country_code_from_alpha3(&ie.code);
+        assert_eq!(cc, CountryCode::Jp);
+        assert_eq!(cc.max_channel(), 14);
+    }
+
+    #[test]
+    fn test_csa_state_and_roam_hysteresis() {
+        let mut csa = CsaState::default();
+        assert_eq!(
+            csa.arm(CsaInfo {
+                mode: 1,
+                new_channel: 11,
+                count: 2,
+                op_class: None
+            }),
+            None
+        );
+        assert_eq!(csa.on_beacon_tick(), None);
+        assert_eq!(csa.on_beacon_tick(), Some(11));
+
+        let roam = RoamConfig {
+            enabled: true,
+            roam_threshold_dbm: -75,
+            hysteresis_db: 8,
+        };
+        assert!(!roam.should_roam(-70, -50));
+        assert!(!roam.should_roam(-80, -75));
+        assert!(roam.should_roam(-80, -70));
+    }
+}

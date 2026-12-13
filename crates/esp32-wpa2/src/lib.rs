@@ -14,6 +14,8 @@ pub mod authenticator;
 #[deny(unsafe_code)]
 pub mod crypto;
 #[deny(unsafe_code)]
+pub mod ft;
+#[deny(unsafe_code)]
 pub mod gcmp;
 #[deny(unsafe_code)]
 pub mod handshake;

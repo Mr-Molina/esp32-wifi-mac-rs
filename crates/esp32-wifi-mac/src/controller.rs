@@ -920,11 +920,30 @@ impl<B: WifiMmioBus> WifiController<B> {
             tx.lmac.reload_rx_dma();
         }
 
+        if let Some((new_ch, count)) = tx.sta.take_pending_ap_csa() {
+            if tx.ap_active {
+                if let (_, _, Some(ap)) = tx.ap_sink_and_core() {
+                    ap.schedule_csa(new_ch, count);
+                }
+            }
+        }
         if tx.ap_active {
-            let (lmac, tx_slot, ap) = tx.ap_sink_and_core();
-            if let Some(ap) = ap {
-                let mut ap_sink = ApDriverTxSink { lmac, tx_slot };
-                ap.poll_tick(now_ms, &mut ap_sink);
+            let mut switched_ap_ch = None;
+            {
+                let (lmac, tx_slot, ap) = tx.ap_sink_and_core();
+                if let Some(ap) = ap {
+                    let prev_ch = ap.config().channel;
+                    let mut ap_sink = ApDriverTxSink { lmac, tx_slot };
+                    ap.poll_tick(now_ms, &mut ap_sink);
+                    let new_ch = ap.config().channel;
+                    if new_ch != prev_ch {
+                        switched_ap_ch = Some(new_ch);
+                    }
+                }
+            }
+            if let Some(new_ch) = switched_ap_ch {
+                crate::phy_bridge::phy_switch_channel_20mhz(new_ch)?;
+                tx.sta.set_channel_for_csa(new_ch);
             }
         }
         if tx.sta_active {
@@ -1287,6 +1306,175 @@ impl<B: WifiMmioBus> WifiController<B> {
     /// Sets the regulatory country code for active/passive scan channels.
     pub fn set_country(&mut self, country: crate::sta_fsm::CountryCode) {
         self.tx.get_mut().sta.set_country(country);
+    }
+
+    /// Returns the currently active regulatory country code.
+    #[must_use]
+    pub fn country(&self) -> crate::sta_fsm::CountryCode {
+        self.tx.get_ref().sta.country()
+    }
+
+    /// Sets the 802.11d country selection policy (`Manual` or `Auto80211d`).
+    pub fn set_country_policy(&mut self, policy: crate::roam_11kvr::CountryPolicy) {
+        self.tx.get_mut().sta.set_country_policy(policy);
+    }
+
+    /// Configures background RSSI-threshold roaming.
+    pub fn set_roam_config(&mut self, cfg: crate::roam_11kvr::RoamConfig) {
+        self.tx.get_mut().sta.set_roam_config(cfg);
+    }
+
+    /// Configures the 802.11r `R0KH-ID` and initializes `PMK-R0` if connected with an FT AKM.
+    pub fn set_ft_r0kh_id(&mut self, r0kh_id: &[u8]) {
+        self.tx.get_mut().sta.set_ft_r0kh_id(r0kh_id);
+    }
+
+    /// Returns the currently installed STA pairwise Temporal Key (`TK`) for tests.
+    #[must_use]
+    pub fn sta_tk_for_test(&self) -> Option<[u8; 16]> {
+        self.tx.get_ref().sta.sta_tk_for_test()
+    }
+
+    /// Scans channels permitted by `scan_cfg` and the active regulatory domain.
+    pub fn scan_with_config(
+        &mut self,
+        scan_cfg: &crate::roam_11kvr::ScanConfig<'_>,
+        mut now_ms_fn: impl FnMut() -> u64,
+        mut feed_wdt_fn: impl FnMut(),
+        out: &mut [DiscoveredNetwork; MAX_DISCOVERED_NETWORKS],
+    ) -> Result<usize, DriverError> {
+        let tx = self.tx.get_mut();
+        if !tx.initialized {
+            return Err(DriverError::NotInitialized);
+        }
+        for slot in out.iter_mut() {
+            *slot = DiscoveredNetwork::empty();
+        }
+        tx.cancel_pending_tx();
+
+        let country = tx.sta.country();
+        let saved_ch = if let Some(ap) = tx.ap_ref() {
+            ap.config().channel
+        } else {
+            tx.sta.channel()
+        };
+        tx.lmac.set_scan_rx_policy();
+        let mut count = 0usize;
+        let sta_mac = tx.sta.sta_mac();
+
+        let scan_res: Result<(), DriverError> = (|| {
+            for ch in 1u8..=country.max_channel() {
+                if !scan_cfg.allows_channel(ch, country) {
+                    continue;
+                }
+                feed_wdt_fn();
+                crate::phy_bridge::phy_switch_channel_20mhz(ch)?;
+                let (passive, dwell_ms) = scan_cfg.channel_dwell(ch, country);
+
+                if !passive {
+                    let mut probe_buf = [0u8; 64];
+                    if let Ok(len) = crate::frames_80211::build_probe_req(
+                        &mut probe_buf,
+                        sta_mac,
+                        scan_cfg.ssid,
+                        u16::from(ch),
+                    ) {
+                        // SAFETY: `tx.tx_slot` is pinned while `tx.initialized` is true.
+                        let _ = unsafe {
+                            send_mpdu_on_slot(
+                                &mut tx.lmac,
+                                &mut tx.tx_slot,
+                                &probe_buf[..len],
+                                WifiPhyRate::Rate1mL,
+                                false,
+                            )
+                        };
+                    }
+                }
+
+                let ch_start = now_ms_fn();
+                let mut first_pass = true;
+                while first_pass || now_ms_fn().saturating_sub(ch_start) < u64::from(dwell_ms) {
+                    first_pass = false;
+                    feed_wdt_fn();
+                    let mut processed = 0usize;
+                    let mut recycled = 0usize;
+                    while processed < MAX_RX_PER_POLL {
+                        let (ctrl, mpdu) = match self.rx_ring.pop_received() {
+                            RxPop::Empty => break,
+                            RxPop::Malformed => {
+                                processed += 1;
+                                if self.rx_ring.recycle_current_scrub(false).is_ok() {
+                                    recycled += 1;
+                                }
+                                continue;
+                            }
+                            RxPop::Frame(ctrl, mpdu) => (ctrl, mpdu),
+                        };
+                        processed += 1;
+                        let sig_len = usize::from(ctrl.sig_len);
+                        if sig_len > 4 && mpdu.len() >= sig_len {
+                            let no_fcs = &mpdu[..sig_len - 4];
+                            if let Ok(info) =
+                                crate::frames_80211::parse_beacon_or_probe_resp(no_fcs, ctrl.rssi)
+                            {
+                                let ssid_ok = match scan_cfg.ssid {
+                                    Some(target) => info.ssid == target,
+                                    None => scan_cfg.show_hidden || !info.ssid.is_empty(),
+                                };
+                                let bssid_ok = scan_cfg.bssid.is_none_or(|b| b == info.bssid);
+                                if ssid_ok
+                                    && bssid_ok
+                                    && !info.ssid.is_empty()
+                                    && info.ssid.len() <= 32
+                                {
+                                    let entry_ch = info.channel.unwrap_or(ch);
+                                    let encrypted = info.privacy
+                                        || info.rsn_ie.is_some()
+                                        || info.wpa_ie.is_some();
+                                    if let Some(existing) = out[..count]
+                                        .iter_mut()
+                                        .find(|e| &e.ssid[..usize::from(e.ssid_len)] == info.ssid)
+                                    {
+                                        if info.rssi > existing.rssi {
+                                            existing.rssi = info.rssi;
+                                            existing.channel = entry_ch;
+                                            existing.encrypted = encrypted;
+                                        }
+                                    } else if count < MAX_DISCOVERED_NETWORKS {
+                                        let mut net = DiscoveredNetwork::empty();
+                                        net.ssid[..info.ssid.len()].copy_from_slice(info.ssid);
+                                        net.ssid_len = info.ssid.len() as u8;
+                                        net.channel = entry_ch;
+                                        net.rssi = info.rssi;
+                                        net.encrypted = encrypted;
+                                        out[count] = net;
+                                        count += 1;
+                                    }
+                                }
+                            }
+                        }
+                        if self.rx_ring.recycle_current_scrub(false).is_ok() {
+                            recycled += 1;
+                            if recycled >= RX_DMA_RELOAD_BATCH {
+                                tx.lmac.reload_rx_dma();
+                                recycled = 0;
+                            }
+                        }
+                    }
+                    if recycled > 0 {
+                        tx.lmac.reload_rx_dma();
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        if saved_ch != 0 {
+            let _ = crate::phy_bridge::phy_switch_channel_20mhz(saved_ch);
+        }
+        scan_res?;
+        Ok(count)
     }
 
     /// Sets the 802.11 station power-save mode.

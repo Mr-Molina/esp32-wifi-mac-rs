@@ -537,6 +537,7 @@ pub struct ApMacCore {
     dtim_period: u8,
     dtim_count: u8,
     dtim_bcast_queue: PsClientQueue,
+    csa_state: crate::roam_11kvr::CsaState,
 }
 
 impl Drop for ApMacCore {
@@ -637,6 +638,7 @@ impl ApMacCore {
                 dtim_period: _,
                 dtim_count: _,
                 dtim_bcast_queue: _,
+                csa_state: _,
             } = s;
         };
         // JUSTIFICATION: Initializing `ApMacCore` directly inside a
@@ -683,6 +685,7 @@ impl ApMacCore {
             core::ptr::addr_of_mut!((*ptr).dtim_period).write(AP_DTIM_PERIOD);
             core::ptr::addr_of_mut!((*ptr).dtim_count).write(0);
             PsClientQueue::init_in_place(core::ptr::addr_of_mut!((*ptr).dtim_bcast_queue));
+            core::ptr::addr_of_mut!((*ptr).csa_state).write(crate::roam_11kvr::CsaState::default());
             Ok(slot.assume_init_mut())
         }
     }
@@ -731,6 +734,7 @@ impl ApMacCore {
             dtim_period: AP_DTIM_PERIOD,
             dtim_count: 0,
             dtim_bcast_queue: PsClientQueue::new(),
+            csa_state: crate::roam_11kvr::CsaState::default(),
         })
     }
 
@@ -993,6 +997,14 @@ impl ApMacCore {
                             len += lr_len;
                         }
                     }
+                    if let Some(csa) = self.csa_state.pending {
+                        len += crate::roam_11kvr::build_csa_ie(
+                            &mut buf[len..],
+                            csa.mode,
+                            csa.new_channel,
+                            csa.count,
+                        );
+                    }
                     match sink.send_mpdu(&buf[..len], WifiPhyRate::Rate1mL, false) {
                         Ok(()) => {
                             self.stats.beacons_ok = self.stats.beacons_ok.saturating_add(1);
@@ -1022,7 +1034,26 @@ impl ApMacCore {
                 );
             }
         }
+        if let Some(new_ch) = self.csa_state.on_beacon_tick() {
+            if (1..=14).contains(&new_ch) {
+                self.config.channel = new_ch;
+            }
+        }
         self.last_beacon_ms = Some(now_ms);
+    }
+
+    /// Schedules an 802.11h Channel Switch Announcement across `count` SoftAP beacons.
+    pub fn schedule_csa(&mut self, new_channel: u8, count: u8) {
+        if let Some(ch) = self.csa_state.arm(crate::roam_11kvr::CsaInfo {
+            mode: 1,
+            new_channel,
+            count,
+            op_class: None,
+        }) {
+            if (1..=14).contains(&ch) {
+                self.config.channel = ch;
+            }
+        }
     }
 
     fn aid_sleeping_bitmap(&self) -> u16 {
@@ -1618,6 +1649,14 @@ impl ApMacCore {
                         {
                             len += lr_len;
                         }
+                    }
+                    if let Some(csa) = self.csa_state.pending {
+                        len += crate::roam_11kvr::build_csa_ie(
+                            &mut buf[len..],
+                            csa.mode,
+                            csa.new_channel,
+                            csa.count,
+                        );
                     }
                     match sink.send_mpdu(&buf[..len], WifiPhyRate::Rate1mL, false) {
                         Ok(()) => {

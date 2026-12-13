@@ -516,3 +516,111 @@ fn ap_sta_dual_smoltcp_devices_route_independently_after_sta_assoc() {
         "AP RX queue must not receive STA frame"
     );
 }
+
+#[test]
+fn ap_sta_80211h_csa_moves_sta_and_softap_with_two_csa_beacons() {
+    let _guard = HOST_MOCK_TEST_LOCK.lock().expect("host mock lock");
+    host_mock_reset();
+    host_mock_set_phy_enabled(true);
+
+    let mut bus = MockWifiMmioBus::new();
+    bus.auto_init_3d24 = true;
+    bus.auto_tx_done = true;
+    bus.auto_tx_status = 0;
+
+    let mut boxed = Box::<WifiController<MockWifiMmioBus>>::new_uninit();
+    WifiController::init_in_place(&mut boxed, bus);
+    // SAFETY: `boxed` is fully initialized and stays at a fixed heap address.
+    let mut ctrl_box = unsafe { boxed.assume_init() };
+    let ctrl = &mut *ctrl_box;
+    // SAFETY: `ctrl` heap allocation is never moved for the duration of this test.
+    unsafe { Pin::new_unchecked(&mut *ctrl) }
+        .init_pinned(Some(STA_MAC))
+        .expect("init");
+    ctrl.enter_ap_sta_mode(ApConfig::new(AP_BSSID, AP_SSID, 1), 10)
+        .expect("enter_ap_sta_mode on ch 1");
+
+    let cfg = StaConnectConfig::from_slices(STA_SSID, b"", None, -90).expect("open cfg");
+    ctrl.connect(cfg, 10).expect("start STA connect");
+
+    let (bcn, bcn_len) = build_rsn_beacon(ROUTER_BSSID, STA_SSID, 1, &[]);
+    // Note: build_rsn_beacon sets privacy=1; clear privacy bit for open beacon.
+    let mut open_bcn = bcn;
+    open_bcn[34] &= !0x10;
+    ctrl.push_mock_rx_mpdu(&open_bcn[..bcn_len], -45)
+        .expect("push router beacon");
+    let mut now = 20u64;
+    for _ in 0..20 {
+        now += 150;
+        ctrl.poll(now).expect("scan poll");
+        if ctrl.state() == StaState::AuthWait {
+            break;
+        }
+    }
+    assert_eq!(ctrl.state(), StaState::AuthWait);
+    let mut auth_resp = [0u8; 30];
+    auth_resp[0] = 0xB0;
+    auth_resp[4..10].copy_from_slice(&STA_MAC);
+    auth_resp[10..16].copy_from_slice(&ROUTER_BSSID);
+    auth_resp[16..22].copy_from_slice(&ROUTER_BSSID);
+    auth_resp[26] = 0x02;
+    ctrl.push_mock_rx_mpdu(&auth_resp, -45).expect("auth resp");
+    now += 10;
+    ctrl.poll(now).expect("poll auth");
+
+    let mut assoc_resp = [0u8; 30];
+    assoc_resp[0] = 0x10;
+    assoc_resp[4..10].copy_from_slice(&STA_MAC);
+    assoc_resp[10..16].copy_from_slice(&ROUTER_BSSID);
+    assoc_resp[16..22].copy_from_slice(&ROUTER_BSSID);
+    assoc_resp[24] = 0x01;
+    assoc_resp[28..30].copy_from_slice(&(1u16 | 0xC000).to_le_bytes());
+    ctrl.push_mock_rx_mpdu(&assoc_resp, -45)
+        .expect("assoc resp");
+    now += 10;
+    ctrl.poll(now).expect("poll assoc");
+    assert_eq!(ctrl.state(), StaState::Connected);
+    assert_eq!(ctrl.channel(), 1);
+
+    // Router sends 802.11h Spectrum Management CSA Action frame (new_ch = 11, count = 2).
+    let mut csa_action = [0u8; 35];
+    csa_action[0] = 0xD0; // Mgmt Action
+    csa_action[4..10].copy_from_slice(&STA_MAC);
+    csa_action[10..16].copy_from_slice(&ROUTER_BSSID);
+    csa_action[16..22].copy_from_slice(&ROUTER_BSSID);
+    csa_action[24] = 0; // Category: Spectrum Management
+    csa_action[25] = 4; // Action: Channel Switch Announcement
+    csa_action[26] = 37; // Tag 37: CSA IE
+    csa_action[27] = 3; // len = 3
+    csa_action[28] = 1; // mode = 1 (quiet TX)
+    csa_action[29] = 11; // new_ch = 11
+    csa_action[30] = 2; // count = 2
+    ctrl.push_mock_rx_mpdu(&csa_action[..35], -45)
+        .expect("push CSA action");
+    now += 10;
+    ctrl.poll(now).expect("poll CSA action");
+
+    // SoftAP must send 2 CSA beacons (count=2, then count=1) before switching to channel 11.
+    let mut csa_counts = Vec::new();
+    for _ in 0..2 {
+        now += 100;
+        ctrl.poll(now).expect("poll SoftAP beacon");
+        let bcn_tx = read_tx_mpdu(ctrl);
+        let hdr = parse_80211_header(bcn_tx).expect("parse SoftAP beacon");
+        assert_eq!(hdr.addr2, AP_BSSID);
+        if let Some(csa) = esp32_wifi_mac::roam_11kvr::find_csa_ie_in_beacon(bcn_tx) {
+            assert_eq!(csa.new_channel, 11);
+            csa_counts.push(csa.count);
+        }
+    }
+    assert_eq!(
+        csa_counts,
+        vec![2, 1],
+        "SoftAP must send 2 CSA beacons before switching"
+    );
+
+    // After 2 CSA beacons, both STA and SoftAP must be on channel 11.
+    assert_eq!(ctrl.channel(), 11);
+    assert_eq!(host_mock_snapshot().channel, 11);
+    ctrl.shutdown();
+}

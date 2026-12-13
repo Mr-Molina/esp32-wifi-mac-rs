@@ -15,8 +15,8 @@ use esp32_wpa2::crypto::ccm::{
     ccmp_encrypt_mpdu_split_with_key,
 };
 use esp32_wpa2::ie::{
-    parse_owe_dh_ie, parse_wpa_or_rsn_ie, RSNXE_CAPA_SAE_H2E, WPA_CIPHER_CCMP, WPA_KEY_MGMT_FT_SAE,
-    WPA_KEY_MGMT_OWE, WPA_KEY_MGMT_PSK, WPA_KEY_MGMT_SAE, WPA_KEY_MGMT_SAE_PK,
+    parse_owe_dh_ie, parse_wpa_or_rsn_ie, RSNXE_CAPA_SAE_H2E, WPA_CIPHER_CCMP, WPA_KEY_MGMT_FT_PSK,
+    WPA_KEY_MGMT_FT_SAE, WPA_KEY_MGMT_OWE, WPA_KEY_MGMT_PSK, WPA_KEY_MGMT_SAE, WPA_KEY_MGMT_SAE_PK,
 };
 use esp32_wpa2::sae::{
     SaeCommit, SaeConfirm, SAE_GROUP_P256, SAE_STATUS_ANTI_CLOGGING_TOKEN_REQUIRED,
@@ -208,6 +208,12 @@ pub struct BeaconInfo<'a> {
     pub ht_sec_offset: crate::phy_bridge::HtSecondaryOffset,
     /// True if the AP advertises Espressif Long Range (`WIFI_PROTOCOL_LR`) Vendor IE.
     pub lr_capable: bool,
+    /// Parsed 802.11d Country IE (Tag 7), if present.
+    pub country_ie: Option<crate::roam_11kvr::CountryIe>,
+    /// Parsed 802.11h Channel Switch Announcement (Tag 37 or Tag 60), if present.
+    pub csa: Option<crate::roam_11kvr::CsaInfo>,
+    /// Parsed 802.11r Mobility Domain IE `(mdid, ft_capab)` (Tag 54), if present.
+    pub mdid: Option<([u8; 2], u8)>,
 }
 
 /// Action frame category and kind.
@@ -469,6 +475,9 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
     let mut ht_sec_offset = crate::phy_bridge::HtSecondaryOffset::None;
     let mut lr_capable = false;
     let mut has_h2e = false;
+    let mut country_ie = None;
+    let mut csa = None;
+    let mut mdid = None;
 
     let mut pos = body_off + 12;
     while pos < mpdu.len() {
@@ -503,6 +512,26 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
                 // First-wins DS Parameter Set (1-byte channel 1..=14).
                 if ds_channel.is_none() && len == 1 && (1..=14).contains(&elem[2]) {
                     ds_channel = Some(elem[2]);
+                }
+            }
+            7 => {
+                if country_ie.is_none() {
+                    country_ie = crate::roam_11kvr::parse_country_ie(&elem[2..]);
+                }
+            }
+            37 => {
+                if csa.is_none() {
+                    csa = crate::roam_11kvr::parse_csa_ie(&elem[2..]);
+                }
+            }
+            54 => {
+                if mdid.is_none() {
+                    mdid = crate::roam_11kvr::parse_mdie(&elem[2..]);
+                }
+            }
+            60 => {
+                if csa.is_none() {
+                    csa = crate::roam_11kvr::parse_ext_csa_ie(&elem[2..]);
                 }
             }
             45 => {
@@ -570,7 +599,7 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
     if let Some(rie) = rsn_ie {
         if let Ok(data) = parse_wpa_or_rsn_ie(rie) {
             has_ccmp = (data.pairwise_cipher & WPA_CIPHER_CCMP) != 0;
-            has_psk = (data.key_mgmt & WPA_KEY_MGMT_PSK) != 0;
+            has_psk = (data.key_mgmt & (WPA_KEY_MGMT_PSK | WPA_KEY_MGMT_FT_PSK)) != 0;
             has_sae = (data.key_mgmt
                 & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE | WPA_KEY_MGMT_SAE_PK))
                 != 0;
@@ -612,6 +641,9 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
         ht_sgi_40,
         ht_sec_offset,
         lr_capable,
+        country_ie,
+        csa,
+        mdid,
     })
 }
 
