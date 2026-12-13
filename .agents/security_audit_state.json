@@ -1,13 +1,13 @@
 {
-  "workspace": "/home/console-admin/projects/esp32-wifi-mac-rs",
+  "workspace": "/home/console-admin/Github/esp32-wifi-mac-rs",
   "manifests_detected": {
     "cargo": [
-      "/home/console-admin/projects/esp32-wifi-mac-rs/Cargo.lock",
-      "/home/console-admin/projects/esp32-wifi-mac-rs/Cargo.toml",
-      "/home/console-admin/projects/esp32-wifi-mac-rs/crates/esp-wifi-sys-esp32-seam/Cargo.toml",
-      "/home/console-admin/projects/esp32-wifi-mac-rs/crates/esp32-rf-clock/Cargo.toml",
-      "/home/console-admin/projects/esp32-wifi-mac-rs/crates/esp32-wifi-mac/Cargo.toml",
-      "/home/console-admin/projects/esp32-wifi-mac-rs/crates/esp32-wpa2/Cargo.toml"
+      "/home/console-admin/Github/esp32-wifi-mac-rs/Cargo.lock",
+      "/home/console-admin/Github/esp32-wifi-mac-rs/Cargo.toml",
+      "/home/console-admin/Github/esp32-wifi-mac-rs/crates/esp-wifi-sys-esp32-seam/Cargo.toml",
+      "/home/console-admin/Github/esp32-wifi-mac-rs/crates/esp32-rf-clock/Cargo.toml",
+      "/home/console-admin/Github/esp32-wifi-mac-rs/crates/esp32-wifi-mac/Cargo.toml",
+      "/home/console-admin/Github/esp32-wifi-mac-rs/crates/esp32-wpa2/Cargo.toml"
     ],
     "npm": [],
     "python": []
@@ -24,10 +24,10 @@
   },
   "total_findings": 0,
   "scanner_errors": {},
-  "timestamp": 1797166311.5039833,
-  "scanned_at": "2026-12-13T12:51:51.503995+00:00",
+  "timestamp": 1797188429.9690545,
+  "scanned_at": "2026-12-13T19:00:29.969060+00:00",
   "status": "success",
-  "manifest_hash": "36aaab5aa6bab77c6a5dfb59efab82f8665facf2d20922a19790dd25ba4e1029",
-  "manifest_hash_persisted": "/home/console-admin/projects/esp32-wifi-mac-rs/.agents/.manifest_hash",
+  "manifest_hash": "f9fb059375022a49000f02d055ed4c5021faa2997bebcb275beb4ad1292ff43d",
+  "manifest_hash_persisted": "/home/console-admin/Github/esp32-wifi-mac-rs/.agents/.manifest_hash",
   "workspace_marked_scanned": true
 }

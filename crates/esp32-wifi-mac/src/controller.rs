@@ -66,7 +66,17 @@ impl<'a, B: WifiMmioBus> smoltcp::phy::TxToken for VifTxToken<'a, B> {
 /// returned by [`WifiController::split_devices`].
 pub struct StaNetDevice<'a, B: WifiMmioBus = HardwareWifiMmioBus> {
     pub(crate) rx_queue: &'a mut RxEthQueue,
+    pub(crate) rx_spill: Option<&'a mut dyn ExternalRxSpillQueue>,
+    pub(crate) spill_staging: &'a mut [u8; TX_ETH_STAGING_MAX],
     pub(crate) tx: &'a TxCell<B>,
+}
+
+impl<'a, B: WifiMmioBus> StaNetDevice<'a, B> {
+    /// Attaches or detaches an [`ExternalRxSpillQueue`] drained before the
+    /// internal fixed-capacity [`RxEthQueue`] on [`smoltcp::phy::Device::receive`].
+    pub fn attach_rx_spill(&mut self, spill: Option<&'a mut dyn ExternalRxSpillQueue>) {
+        self.rx_spill = spill;
+    }
 }
 
 impl<'a, B: WifiMmioBus> smoltcp::phy::Device for StaNetDevice<'a, B> {
@@ -95,7 +105,16 @@ impl<'a, B: WifiMmioBus> smoltcp::phy::Device for StaNetDevice<'a, B> {
         if !ready {
             return None;
         }
-        let frame = self.rx_queue.pop_slice()?;
+        let frame = if let Some(spill) = self.rx_spill.as_deref_mut() {
+            if let Some(len) = spill.pop(self.spill_staging) {
+                let bounded = len.min(self.spill_staging.len());
+                &self.spill_staging[..bounded]
+            } else {
+                self.rx_queue.pop_slice()?
+            }
+        } else {
+            self.rx_queue.pop_slice()?
+        };
         Some((
             StaRxToken(frame),
             VifTxToken {
@@ -138,7 +157,17 @@ impl<'a, B: WifiMmioBus> smoltcp::phy::Device for StaNetDevice<'a, B> {
 /// returned by [`WifiController::split_devices`].
 pub struct ApNetDevice<'a, B: WifiMmioBus = HardwareWifiMmioBus> {
     pub(crate) rx_queue: &'a mut RxEthQueue,
+    pub(crate) rx_spill: Option<&'a mut dyn ExternalRxSpillQueue>,
+    pub(crate) spill_staging: &'a mut [u8; TX_ETH_STAGING_MAX],
     pub(crate) tx: &'a TxCell<B>,
+}
+
+impl<'a, B: WifiMmioBus> ApNetDevice<'a, B> {
+    /// Attaches or detaches an [`ExternalRxSpillQueue`] drained before the
+    /// internal fixed-capacity [`RxEthQueue`] on [`smoltcp::phy::Device::receive`].
+    pub fn attach_rx_spill(&mut self, spill: Option<&'a mut dyn ExternalRxSpillQueue>) {
+        self.rx_spill = spill;
+    }
 }
 
 impl<'a, B: WifiMmioBus> smoltcp::phy::Device for ApNetDevice<'a, B> {
@@ -167,7 +196,16 @@ impl<'a, B: WifiMmioBus> smoltcp::phy::Device for ApNetDevice<'a, B> {
         if !ready {
             return None;
         }
-        let frame = self.rx_queue.pop_slice()?;
+        let frame = if let Some(spill) = self.rx_spill.as_deref_mut() {
+            if let Some(len) = spill.pop(self.spill_staging) {
+                let bounded = len.min(self.spill_staging.len());
+                &self.spill_staging[..bounded]
+            } else {
+                self.rx_queue.pop_slice()?
+            }
+        } else {
+            self.rx_queue.pop_slice()?
+        };
         Some((
             StaRxToken(frame),
             VifTxToken {
@@ -213,6 +251,8 @@ pub struct WifiController<B: WifiMmioBus = HardwareWifiMmioBus> {
     rx_ring: WifiRxRing<8, 1600>,
     sta_rx_queue: RxEthQueue,
     ap_rx_queue: RxEthQueue,
+    sta_spill_staging: [u8; TX_ETH_STAGING_MAX],
+    ap_spill_staging: [u8; TX_ETH_STAGING_MAX],
     tx: TxCell<B>,
     diag: RxDiagCounters,
     _pin: PhantomPinned,
@@ -228,6 +268,8 @@ impl<B: WifiMmioBus> WifiController<B> {
                 rx_ring: _,
                 sta_rx_queue: _,
                 ap_rx_queue: _,
+                sta_spill_staging: _,
+                ap_spill_staging: _,
                 tx: _,
                 diag: _,
                 _pin: _,
@@ -248,6 +290,8 @@ impl<B: WifiMmioBus> WifiController<B> {
             let ap_q_slot =
                 &mut *core::ptr::addr_of_mut!((*ptr).ap_rx_queue).cast::<MaybeUninit<RxEthQueue>>();
             RxEthQueue::init_in_place(ap_q_slot);
+            core::ptr::addr_of_mut!((*ptr).sta_spill_staging).write_bytes(0, 1);
+            core::ptr::addr_of_mut!((*ptr).ap_spill_staging).write_bytes(0, 1);
             let tx_slot = &mut *core::ptr::addr_of_mut!((*ptr).tx).cast::<MaybeUninit<TxCell<B>>>();
             TxCell::init_in_place(tx_slot, bus);
             core::ptr::addr_of_mut!((*ptr).diag).write(RxDiagCounters::new());
@@ -262,6 +306,8 @@ impl<B: WifiMmioBus> WifiController<B> {
             rx_ring: WifiRxRing::new(),
             sta_rx_queue: RxEthQueue::new(),
             ap_rx_queue: RxEthQueue::new(),
+            sta_spill_staging: [0u8; TX_ETH_STAGING_MAX],
+            ap_spill_staging: [0u8; TX_ETH_STAGING_MAX],
             tx: TxCell::new(bus),
             diag: RxDiagCounters::new(),
             _pin: PhantomPinned,
@@ -274,10 +320,14 @@ impl<B: WifiMmioBus> WifiController<B> {
         (
             StaNetDevice {
                 rx_queue: &mut self.sta_rx_queue,
+                rx_spill: None,
+                spill_staging: &mut self.sta_spill_staging,
                 tx: &self.tx,
             },
             ApNetDevice {
                 rx_queue: &mut self.ap_rx_queue,
+                rx_spill: None,
+                spill_staging: &mut self.ap_spill_staging,
                 tx: &self.tx,
             },
         )
@@ -1408,5 +1458,161 @@ impl<B: WifiMmioBus> Drop for WifiController<B> {
         if self.tx.get_ref().initialized {
             self.shutdown();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::irq::wifi_mac_hard_isr;
+    use crate::irq::WifiIsrContext;
+    use crate::lmac_mmio::MockWifiMmioBus;
+    use crate::regs;
+    use smoltcp::phy::Device as _;
+    use smoltcp::phy::RxToken as _;
+    use smoltcp::time::Instant;
+
+    extern crate alloc;
+    use alloc::boxed::Box;
+
+    struct Spill64Queue {
+        frames: [[u8; 128]; 64],
+        lens: [usize; 64],
+        head: usize,
+        tail: usize,
+        count: usize,
+    }
+
+    impl Spill64Queue {
+        fn new_boxed() -> Box<Self> {
+            Box::new(Self {
+                frames: [[0u8; 128]; 64],
+                lens: [0; 64],
+                head: 0,
+                tail: 0,
+                count: 0,
+            })
+        }
+    }
+
+    impl ExternalRxSpillQueue for Spill64Queue {
+        fn push(&mut self, frame: &[u8]) -> bool {
+            if self.count >= 64 || frame.len() > 128 {
+                return false;
+            }
+            self.frames[self.tail][..frame.len()].copy_from_slice(frame);
+            self.lens[self.tail] = frame.len();
+            self.tail = (self.tail + 1) % 64;
+            self.count += 1;
+            true
+        }
+
+        fn pop(&mut self, out: &mut [u8]) -> Option<usize> {
+            if self.count == 0 {
+                return None;
+            }
+            let n = self.lens[self.head].min(out.len());
+            out[..n].copy_from_slice(&self.frames[self.head][..n]);
+            self.head = (self.head + 1) % 64;
+            self.count -= 1;
+            Some(n)
+        }
+
+        fn len(&self) -> usize {
+            self.count
+        }
+    }
+
+    fn inject_rx_data_frame(
+        ring: &mut WifiRxRing<8, 1600>,
+        slot_idx: usize,
+        sta_mac: [u8; 6],
+        bssid: [u8; 6],
+        src_mac: [u8; 6],
+        seq_id: u8,
+    ) {
+        let mut mpdu = [0u8; 64];
+        // Data frame, FromDS = 1 (AP -> STA).
+        mpdu[0] = 0x08;
+        mpdu[1] = 0x02;
+        mpdu[4..10].copy_from_slice(&sta_mac);
+        mpdu[10..16].copy_from_slice(&bssid);
+        mpdu[16..22].copy_from_slice(&src_mac);
+        // LLC/SNAP header + IPv4 EtherType (0x0800).
+        mpdu[24..30].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
+        mpdu[30..32].copy_from_slice(&[0x08, 0x00]);
+        mpdu[32] = seq_id;
+        mpdu[33] = 0xA5;
+        let mpdu_with_fcs_len = 38 + 4; // 38 bytes payload + 4 bytes FCS
+        ring.test_inject_hw_rx_frame(slot_idx, mpdu_with_fcs_len, &mpdu[..mpdu_with_fcs_len]);
+    }
+
+    #[test]
+    fn test_isr_drains_64_frames_into_spill_during_app_stall() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let sta_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
+        let bssid = [0x02, 0x00, 0x00, 0x00, 0x00, 0x22];
+        let src_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x33];
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+
+        let mut slot = Box::new(MaybeUninit::<WifiController<MockWifiMmioBus>>::uninit());
+        let ctrl = WifiController::init_in_place(&mut slot, bus);
+        // JUSTIFICATION: Heap-allocated controller stays pinned for test lifetime.
+        // SAFETY: `slot` is heap-allocated and not moved until drop.
+        unsafe { Pin::new_unchecked(&mut *ctrl) }
+            .init_pinned(Some(sta_mac))
+            .expect("init_pinned");
+
+        let mut spill = Spill64Queue::new_boxed();
+
+        for seq in 0u8..64 {
+            let ring_idx = ctrl.rx_ring().head_index();
+            inject_rx_data_frame(ctrl.rx_ring_mut(), ring_idx, sta_mac, bssid, src_mac, seq);
+
+            let (rx_ring, tx_state) = (&mut ctrl.rx_ring as *mut _, &mut ctrl.tx);
+            let bus_ptr: *mut dyn WifiMmioBus = tx_state.get_mut().lmac.bus_mut();
+            // Simulate hardware setting INT_RX_MASK and firing ISR during 150ms app stall.
+            // SAFETY: `bus_ptr` is valid for the duration of this test.
+            unsafe {
+                (*bus_ptr).write_reg(regs::INT_STATUS_REG, regs::INT_RX_MASK);
+            }
+            // SAFETY: `rx_ring`, `spill`, and `bus_ptr` remain valid for the ISR call.
+            let mut isr_ctx = unsafe { WifiIsrContext::new(rx_ring, Some(&mut *spill), bus_ptr) };
+            // SAFETY: `isr_ctx` pointers remain valid for the duration of the ISR call.
+            unsafe {
+                wifi_mac_hard_isr(&mut isr_ctx);
+            }
+            assert_eq!(
+                tx_state.get_ref().lmac.bus().read_reg(regs::INT_STATUS_REG),
+                0,
+                "ISR must clear INT_STATUS_REG via INT_CLEAR_REG"
+            );
+        }
+
+        assert_eq!(spill.len(), 64, "all 64 frames must spill with 0 drops");
+
+        let (mut sta_dev, _ap_dev) = ctrl.split_devices();
+        sta_dev.attach_rx_spill(Some(&mut *spill));
+
+        for expected_seq in 0u8..64 {
+            let (rx_tok, _tx_tok) = sta_dev
+                .receive(Instant::from_millis(200))
+                .expect("expected spilled Ethernet frame");
+            rx_tok.consume(|eth| {
+                assert_eq!(&eth[0..6], &sta_mac);
+                assert_eq!(&eth[6..12], &src_mac);
+                assert_eq!(&eth[12..14], &[0x08, 0x00]);
+                assert_eq!(eth[14], expected_seq);
+                assert_eq!(eth[15], 0xA5);
+            });
+        }
+
+        assert!(sta_dev.receive(Instant::from_millis(200)).is_none());
     }
 }

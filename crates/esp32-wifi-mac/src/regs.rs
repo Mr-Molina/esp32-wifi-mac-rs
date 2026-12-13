@@ -712,6 +712,7 @@ pub const fn is_valid_xtensa_dma_addr(addr: u32) -> bool {
 /// register permitted for MMIO reads.
 #[inline]
 #[must_use]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 pub const fn is_valid_wifi_mmio_read_addr(addr: u32) -> bool {
     if (addr & 0x3) != 0 {
         return false;
@@ -731,6 +732,7 @@ pub const fn is_valid_wifi_mmio_read_addr(addr: u32) -> bool {
 /// ECO 3.10 spinlock).
 #[inline]
 #[must_use]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 pub const fn is_valid_wifi_mmio_write_addr(addr: u32) -> bool {
     if (addr & 0x3) != 0 {
         return false;

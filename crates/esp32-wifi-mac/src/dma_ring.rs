@@ -25,6 +25,7 @@ pub const MAX_DMA_BUF_LEN: usize = 0xFFC;
 /// Issues an Acquire memory fence (plus Xtensa `memw`) after observing a
 /// hardware-to-software ownership handoff (`OWNER_HW == 0`).
 #[inline]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 fn dma_acquire_barrier() {
     fence(Ordering::Acquire);
     #[cfg(target_arch = "xtensa")]
@@ -41,6 +42,7 @@ fn dma_acquire_barrier() {
 /// Issues a Release memory fence (plus Xtensa `memw`) before publishing
 /// software-to-hardware ownership (`OWNER_HW = 1`).
 #[inline]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 fn dma_release_barrier() {
     #[cfg(target_arch = "xtensa")]
     {
@@ -184,6 +186,7 @@ impl WifiRxCtrl {
     /// - `w6[31:24]`: `rx_state` (8 bits)
     #[inline]
     #[must_use]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     const fn from_words(w0: u32, w1: u32, w2: u32, w3: u32, w5: u32, w6: u32) -> Self {
         let rssi = (w0 & 0xFF) as u8 as i8;
         let rate = ((w0 >> 8) & 0x1F) as u8;
@@ -233,6 +236,7 @@ impl WifiRxCtrl {
     /// Parses a `WifiRxCtrl` header from a byte slice of at least
     /// [`RX_CTRL_LEN`] bytes.
     #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     pub fn parse_slice(bytes: &[u8]) -> Result<Self, DmaRingError> {
         let Some(slice) = bytes.get(..RX_CTRL_LEN) else {
             return Err(DmaRingError::BufferTooShort);
@@ -683,6 +687,7 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
     }
 
     #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     fn desc_ptr(&self, idx: usize) -> *mut WifiRxDmaDesc {
         // JUSTIFICATION: Accessing individual DMA descriptors via raw pointer
         // derived from `UnsafeCell` avoids creating Rust references over
@@ -692,6 +697,7 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
     }
 
     #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     fn read_desc_word0(&self, idx: usize) -> u32 {
         let p = self.desc_ptr(idx);
         // JUSTIFICATION: Descriptor `word0` is asynchronously updated by DMA;
@@ -857,6 +863,7 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
     /// Returns the current consumer head index.
     #[inline]
     #[must_use]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     pub const fn head_index(&self) -> usize {
         self.head
     }
@@ -978,6 +985,7 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
     /// Note: Real ESP32 Wi-Fi RX silicon leaves `OWNER_HW = 1` and `SOF_BIT = 0`
     /// upon frame completion, signaling completion via `EOF_BIT = 1` (`has_data`).
     #[must_use]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     pub fn peek_received(&self) -> RxPop<'_> {
         if !self.armed || N == 0 || self.head >= N || BUF_LEN < RX_CTRL_LEN {
             return RxPop::Empty;
@@ -1039,6 +1047,7 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
     /// [`Self::recycle_current`] to return the descriptor to hardware ownership
     /// and advance the ring.
     #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     pub fn pop_received(&mut self) -> RxPop<'_> {
         self.peek_received()
     }
@@ -1059,6 +1068,7 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
     /// When `scrub` is `true`, zeroes the consumed header/payload region via
     /// volatile 32-bit stores before re-arming. Callers dropping an unmatched
     /// frame may pass `false` to skip zero-scrubbing.
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     pub fn recycle_current_scrub(&mut self, scrub: bool) -> Result<(), DmaRingError> {
         if !self.armed {
             return Err(DmaRingError::NotArmed);
@@ -1129,6 +1139,33 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
 
         self.head = (self.head + 1) % N;
         Ok(())
+    }
+
+    /// Simulates hardware DMA writing a completed RX frame into descriptor `idx`.
+    #[cfg(test)]
+    pub(crate) fn test_inject_hw_rx_frame(
+        &mut self,
+        idx: usize,
+        sig_len: usize,
+        mpdu_with_fcs: &[u8],
+    ) {
+        assert!(idx < N);
+        assert!(RX_CTRL_LEN + mpdu_with_fcs.len() <= BUF_LEN);
+        let desc_len = ((RX_CTRL_LEN + mpdu_with_fcs.len() + 3) & !3) as u32;
+        // JUSTIFICATION: Host test helper simulates hardware DMA RX completion.
+        // SAFETY: `idx < N` and `self` is exclusively borrowed.
+        unsafe {
+            let b = &mut (*self.buffers.get().cast::<DmaBuffer<BUF_LEN>>().add(idx)).0;
+            b[..RX_CTRL_LEN].fill(0);
+            let w6 = (sig_len as u32) & 0xFFF;
+            b[24..28].copy_from_slice(&w6.to_le_bytes());
+            b[RX_CTRL_LEN..RX_CTRL_LEN + mpdu_with_fcs.len()].copy_from_slice(mpdu_with_fcs);
+
+            let dptr = self.desc_ptr(idx);
+            let cap = ptr::read_volatile(ptr::addr_of!((*dptr).word0)) & 0xFFF;
+            let word0 = WifiRxDmaDesc::OWNER_HW | WifiRxDmaDesc::EOF_BIT | (desc_len << 12) | cap;
+            ptr::write_volatile(ptr::addr_of_mut!((*dptr).word0), word0);
+        }
     }
 }
 
@@ -1355,6 +1392,7 @@ impl<const BUF_LEN: usize> WifiTxSlot<BUF_LEN> {
     // JUSTIFICATION: Reclaiming TX slot ownership requires caller proof that
     // hardware TX DMA has finished or drained cleanly (`M-014` / `M-074`).
     #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     pub(crate) unsafe fn mark_completed(&mut self) {
         let dptr = self.desc.get();
         // JUSTIFICATION: Reclaiming TX descriptor ownership after LMAC confirms

@@ -364,6 +364,7 @@ fn xtensa_read_ccount() -> u32 {
 
 impl WifiMmioBus for HardwareWifiMmioBus {
     #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     fn read_reg(&self, addr: u32) -> u32 {
         if !regs::is_valid_wifi_mmio_read_addr(addr) {
             return 0;
@@ -383,6 +384,7 @@ impl WifiMmioBus for HardwareWifiMmioBus {
     }
 
     #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     fn write_reg(&mut self, addr: u32, val: u32) {
         if !regs::is_valid_wifi_mmio_write_addr(addr) {
             return;
@@ -428,6 +430,7 @@ impl WifiMmioBus for HardwareWifiMmioBus {
     }
 
     #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     fn mem_barrier(&mut self) {
         #[cfg(target_arch = "xtensa")]
         {
