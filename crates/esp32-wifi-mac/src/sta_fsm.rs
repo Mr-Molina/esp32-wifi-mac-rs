@@ -77,6 +77,8 @@ use esp32_wpa2::ie::parse_rsn_ie;
 use esp32_wpa2::ie::WPA_CIPHER_AES_128_CMAC;
 use esp32_wpa2::ie::WPA_CIPHER_CCMP;
 use esp32_wpa2::ie::WPA_KEY_MGMT_FT_SAE;
+use esp32_wpa2::ie::WPA_KEY_MGMT_IEEE8021X;
+use esp32_wpa2::ie::WPA_KEY_MGMT_NONE;
 use esp32_wpa2::ie::WPA_KEY_MGMT_OWE;
 use esp32_wpa2::ie::WPA_KEY_MGMT_PSK;
 use esp32_wpa2::ie::WPA_KEY_MGMT_SAE;
@@ -180,6 +182,58 @@ pub enum StaState {
     Disconnected,
 }
 
+/// Minimum acceptable authentication/encryption threshold for STA association.
+///
+/// The STA will never silently downgrade to an AP below this threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StaAuthThreshold {
+    /// Open (unencrypted) or stronger (OWE, WPA2, WPA3).
+    Open,
+    /// WEP40/104 or stronger.
+    Wep,
+    /// WPA1-TKIP or stronger.
+    WpaTkip,
+    /// WPA2-PSK (CCMP) or stronger (default when passphrase is provided).
+    #[default]
+    Wpa2Psk,
+    /// WPA2/WPA3 transition (PSK or SAE).
+    Wpa2Wpa3,
+    /// WPA3-SAE only (never downgrades to WPA2-PSK).
+    Wpa3Sae,
+    /// Opportunistic Wireless Encryption (OWE) only (never downgrades to Open).
+    Owe,
+    /// WPA2/WPA3-Enterprise (802.1X EAP).
+    Enterprise,
+}
+
+impl StaAuthThreshold {
+    /// Returns `true` if unencrypted Open networks satisfy this threshold.
+    #[must_use]
+    pub const fn allows_open(self) -> bool {
+        matches!(self, Self::Open)
+    }
+
+    /// Returns `true` if an AP advertising `akm_mask` and `pairwise_mask`
+    /// satisfies this minimum security threshold without downgrading.
+    #[must_use]
+    pub const fn allows_rsn(self, akm_mask: u32, pairwise_mask: u32) -> bool {
+        let has_ccmp = (pairwise_mask & WPA_CIPHER_CCMP) != 0;
+        let has_psk = (akm_mask & WPA_KEY_MGMT_PSK) != 0;
+        let has_sae =
+            (akm_mask & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE | WPA_KEY_MGMT_SAE_PK)) != 0;
+        let has_owe = (akm_mask & WPA_KEY_MGMT_OWE) != 0;
+        let has_eap = (akm_mask & WPA_KEY_MGMT_IEEE8021X) != 0;
+        match self {
+            Self::Open => has_ccmp && (has_psk || has_sae || has_owe),
+            Self::Wep | Self::WpaTkip => has_ccmp && (has_psk || has_sae),
+            Self::Wpa2Psk | Self::Wpa2Wpa3 => has_ccmp && (has_psk || has_sae),
+            Self::Wpa3Sae => has_ccmp && has_sae,
+            Self::Owe => has_ccmp && has_owe,
+            Self::Enterprise => has_ccmp && has_eap,
+        }
+    }
+}
+
 /// Configuration for connecting to a target Wi-Fi network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StaConnectConfig {
@@ -197,6 +251,8 @@ pub struct StaConnectConfig {
     pub min_rssi: i8,
     /// IEEE 802.11w Protected Management Frames (PMF) policy.
     pub pmf: PmfConfig,
+    /// Minimum acceptable authentication threshold (never silently downgraded).
+    pub auth_threshold: StaAuthThreshold,
 }
 
 impl StaConnectConfig {
@@ -211,6 +267,7 @@ impl StaConnectConfig {
             target_bssid: None,
             min_rssi: -128,
             pmf: PmfConfig::Disabled,
+            auth_threshold: StaAuthThreshold::Wpa2Psk,
         }
     }
 
@@ -231,6 +288,11 @@ impl StaConnectConfig {
         cfg.passphrase_len = passphrase.len();
         cfg.target_bssid = target_bssid;
         cfg.min_rssi = min_rssi;
+        cfg.auth_threshold = if passphrase.is_empty() {
+            StaAuthThreshold::Open
+        } else {
+            StaAuthThreshold::Wpa2Psk
+        };
         Ok(cfg)
     }
 
@@ -868,6 +930,9 @@ impl StaMacCore {
     /// Returns the [`TxCrypto`] mode used for STA data frame TX.
     #[must_use]
     pub(crate) const fn data_tx_crypto(&self) -> TxCrypto {
+        if self.active_key_mgmt == WPA_KEY_MGMT_NONE {
+            return TxCrypto::SoftwareBypass;
+        }
         if self.use_hw_ccmp_tx {
             TxCrypto::Hardware {
                 key_slot: STA_PTK_KEY_SLOT,
@@ -1439,6 +1504,10 @@ impl StaMacCore {
             return Err(StaError::NotConnected);
         }
         let bssid = self.bssid().ok_or(StaError::NotConnected)?;
+        if self.active_key_mgmt == WPA_KEY_MGMT_NONE {
+            let seq = self.next_tid_seq(tid);
+            return Ok((bssid, 0, seq));
+        }
         if self.ptk.is_none() {
             return Err(StaError::NotConnected);
         }
@@ -1456,11 +1525,24 @@ impl StaMacCore {
         eth_frame: &[u8],
         out_mpdu: &mut [u8],
     ) -> Result<usize, StaError> {
-        let tk = ptk.ok_or(StaError::NotConnected)?;
-        let len = if use_hw_ccmp_tx {
-            eth_to_80211_data_hw_ccmp_tid(out_mpdu, eth_frame, &bssid, sta_mac, seq, tid, 0, pn)?
-        } else {
-            eth_to_80211_data_tid(out_mpdu, eth_frame, bssid, seq, tid, Some((tk, 0u8, pn)))?
+        let len = match ptk {
+            Some(tk) => {
+                if use_hw_ccmp_tx {
+                    eth_to_80211_data_hw_ccmp_tid(
+                        out_mpdu, eth_frame, &bssid, sta_mac, seq, tid, 0, pn,
+                    )?
+                } else {
+                    eth_to_80211_data_tid(
+                        out_mpdu,
+                        eth_frame,
+                        bssid,
+                        seq,
+                        tid,
+                        Some((tk, 0u8, pn)),
+                    )?
+                }
+            }
+            None => eth_to_80211_data_tid(out_mpdu, eth_frame, bssid, seq, tid, None)?,
         };
         Ok(len)
     }
@@ -1473,7 +1555,7 @@ impl StaMacCore {
         seq: u16,
         out_mpdu: &mut [u8],
     ) -> Result<usize, StaError> {
-        if self.ptk.is_none() {
+        if self.active_key_mgmt != WPA_KEY_MGMT_NONE && self.ptk.is_none() {
             return Err(StaError::NotConnected);
         }
         let eth_frame = self.tx_buf.get(..eth_len).ok_or(StaError::BufferTooSmall)?;
@@ -1671,13 +1753,55 @@ impl StaMacCore {
 
         let candidate = self.candidates[best_idx];
 
+        if !candidate.privacy && candidate.proto == 0 {
+            if self.config.passphrase_len != 0 || !self.config.auth_threshold.allows_open() {
+                self.record_bssid_failure(candidate.bssid);
+                let _ = self.handle_disconnection(now_ms, sink);
+                return Err(StaError::InvalidConfig);
+            }
+            self.active_key_mgmt = WPA_KEY_MGMT_NONE;
+            let seq = self.next_seq();
+            let len = build_open_auth_req(&mut self.tx_buf, candidate.bssid, self.sta_mac, seq)?;
+            if let Err(e) = sink
+                .on_channel_switch(candidate.channel)
+                .and_then(|()| sink.on_associated_bssid(candidate.bssid))
+                .and_then(|()| {
+                    sink.send_mpdu(
+                        &self.tx_buf[..len],
+                        self.rate_ctrl.mgmt_rate(),
+                        true,
+                        now_ms,
+                    )
+                })
+            {
+                self.record_bssid_failure(candidate.bssid);
+                let _ = self.handle_disconnection(now_ms, sink);
+                return Err(e);
+            }
+            self.selected_candidate = Some(candidate);
+            self.current_channel = candidate.channel;
+            self.last_rssi = candidate.rssi;
+            self.assoc_ie_len = 0;
+            self.state = StaState::AuthWait;
+            self.state_entered_ms = now_ms;
+            self.last_mgmt_tx_ms = now_ms;
+            self.last_tx_or_rx_ms = now_ms;
+            return Ok(());
+        }
+
         let rsn_data = parse_rsn_ie(&candidate.ap_ie[..candidate.ap_ie_len]).ok();
         let ap_akms = rsn_data.map_or(WPA_KEY_MGMT_PSK, |d| d.key_mgmt);
         let selected_akm = if self.config.passphrase_len == 0 && (ap_akms & WPA_KEY_MGMT_OWE) != 0 {
             WPA_KEY_MGMT_OWE
         } else if self.config.passphrase_len > 0 && (ap_akms & WPA_KEY_MGMT_SAE) != 0 {
             WPA_KEY_MGMT_SAE
-        } else if self.config.passphrase_len > 0 && (ap_akms & WPA_KEY_MGMT_PSK) != 0 {
+        } else if self.config.passphrase_len > 0
+            && (ap_akms & WPA_KEY_MGMT_PSK) != 0
+            && self
+                .config
+                .auth_threshold
+                .allows_rsn(WPA_KEY_MGMT_PSK, WPA_CIPHER_CCMP)
+        {
             WPA_KEY_MGMT_PSK
         } else {
             self.record_bssid_failure(candidate.bssid);
@@ -2119,7 +2243,13 @@ impl StaMacCore {
                                     set_bandwidth(WifiBandwidth::Ht20);
                                 }
                                 sink.on_associated_bssid(cand.bssid)?;
-                                self.state = StaState::FourWayWait;
+                                if self.active_key_mgmt == WPA_KEY_MGMT_NONE {
+                                    self.state = StaState::Connected;
+                                    self.last_connected_channel = Some(cand.channel);
+                                    self.backoff_ms = 0;
+                                } else {
+                                    self.state = StaState::FourWayWait;
+                                }
                                 self.state_entered_ms = now_ms;
                                 self.last_tx_or_rx_ms = now_ms;
                             } else {
@@ -2296,7 +2426,43 @@ impl StaMacCore {
         if info.rssi < self.config.min_rssi {
             return;
         }
-        if !info.privacy || !info.has_ccmp || !(info.has_psk || info.has_sae || info.has_owe) {
+        if !info.privacy {
+            if self.config.passphrase_len != 0 || !self.config.auth_threshold.allows_open() {
+                return;
+            }
+            let mut score: i32 = i32::from(info.rssi);
+            if self.config.target_bssid == Some(info.bssid) {
+                score = score.saturating_add(1000);
+            }
+            let fail_count = self.bssid_failure_count(info.bssid);
+            if fail_count > 0 {
+                let penalty = i32::from(fail_count).saturating_mul(FAILED_BSSID_PENALTY);
+                score = score.saturating_sub(penalty);
+            }
+            let candidate = ScanCandidate {
+                bssid: info.bssid,
+                channel,
+                rssi: info.rssi,
+                privacy: false,
+                has_ccmp: false,
+                has_psk: false,
+                group_cipher: 0,
+                proto: 0,
+                ap_ie: [0u8; 128],
+                ap_ie_len: 0,
+                score,
+                supported_rates_mask: info.supported_rates_mask,
+                ht_capable: info.ht_capable,
+                ht_mcs_mask: info.ht_mcs_mask,
+                ht_40mhz: info.ht_40mhz,
+                ht_sec_offset: info.ht_sec_offset,
+                ht_sgi_20: info.ht_sgi_20,
+                ht_sgi_40: info.ht_sgi_40,
+            };
+            self.insert_scan_candidate(candidate);
+            return;
+        }
+        if !info.has_ccmp || !(info.has_psk || info.has_sae || info.has_owe) {
             return;
         }
         if info.has_h2e {
@@ -2324,6 +2490,10 @@ impl StaMacCore {
                     | WPA_KEY_MGMT_OWE))
                 == 0
             || data.group_cipher != WPA_CIPHER_CCMP
+            || !self
+                .config
+                .auth_threshold
+                .allows_rsn(data.key_mgmt, data.pairwise_cipher)
         {
             return;
         }
@@ -2366,6 +2536,10 @@ impl StaMacCore {
             ht_sec_offset: info.ht_sec_offset,
         };
 
+        self.insert_scan_candidate(candidate);
+    }
+
+    fn insert_scan_candidate(&mut self, candidate: ScanCandidate) {
         let mut existing_idx = None;
         let mut i = 0;
         while i < self.candidate_count {
@@ -2449,7 +2623,7 @@ impl StaMacCore {
             gtk: gtk_arg,
             expected_bssid: &bssid,
             sta_mac: &self.sta_mac,
-            bss_protected: true,
+            bss_protected: self.active_key_mgmt != WPA_KEY_MGMT_NONE,
             hw_ccmp_decrypted,
         };
         let decap = rx_80211_data_decapsulate(raw_mpdu, &mut self.tx_buf, &ctx)?;
@@ -2513,9 +2687,8 @@ impl StaMacCore {
                 // IEEE 802.1X controlled-port invariant: drop Ethernet data
                 // unless Connected with active PTK and verified CCMP.
                 if self.state != StaState::Connected
-                    || !parsed.is_protected
-                    || ccmp.is_none()
-                    || self.ptk.is_none()
+                    || (self.active_key_mgmt != WPA_KEY_MGMT_NONE
+                        && (!parsed.is_protected || ccmp.is_none() || self.ptk.is_none()))
                 {
                     return Err(StaError::Frame(FrameError::UnencryptedPayloadRejected));
                 }

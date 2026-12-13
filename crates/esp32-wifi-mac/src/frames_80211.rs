@@ -1907,6 +1907,8 @@ pub struct AssocReqInfo<'a> {
     pub ssid: &'a [u8],
     /// Optional RFC 8110 OWE Diffie-Hellman public key bytes (Tag 255, Ext ID 32, Group 19).
     pub owe_dh_pubkey: Option<&'a [u8]>,
+    /// Optional RSN Information Element (Tag 48, full TLV bytes).
+    pub rsn_ie: Option<&'a [u8]>,
 }
 
 /// Writes a 24-byte 802.11 AP Management header with `Addr1 = da`,
@@ -2193,6 +2195,7 @@ pub fn parse_assoc_req(payload: &[u8]) -> Result<AssocReqInfo<'_>, FrameError> {
 
     let mut ssid: Option<&[u8]> = None;
     let mut owe_dh_pubkey: Option<&[u8]> = None;
+    let mut rsn_ie: Option<&[u8]> = None;
     let mut pos = 4usize;
     while pos < payload.len() {
         if pos + 2 > payload.len() {
@@ -2213,6 +2216,8 @@ pub fn parse_assoc_req(payload: &[u8]) -> Result<AssocReqInfo<'_>, FrameError> {
                 return Err(FrameError::InvalidPayload);
             }
             ssid = Some(elem);
+        } else if tag == 48 && rsn_ie.is_none() {
+            rsn_ie = Some(&payload[pos..end]);
         } else if tag == 255 && owe_dh_pubkey.is_none() {
             if let Ok((group, pubkey)) = parse_owe_dh_ie(&payload[pos..end]) {
                 if group == SAE_GROUP_P256 {
@@ -2229,6 +2234,7 @@ pub fn parse_assoc_req(payload: &[u8]) -> Result<AssocReqInfo<'_>, FrameError> {
         listen_interval,
         ssid,
         owe_dh_pubkey,
+        rsn_ie,
     })
 }
 
@@ -3497,6 +3503,7 @@ mod tests {
                 listen_interval: 10,
                 ssid,
                 owe_dh_pubkey: None,
+                rsn_ie: None,
             })
         );
         assert_eq!(

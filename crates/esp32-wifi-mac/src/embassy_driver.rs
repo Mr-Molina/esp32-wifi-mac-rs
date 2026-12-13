@@ -297,10 +297,9 @@ mod tests {
         let cfg = StaConnectConfig {
             ssid,
             ssid_len: 4,
-            passphrase: [0; 64],
-            passphrase_len: 0,
             target_bssid: Some(bssid),
             min_rssi: -100,
+            ..StaConnectConfig::new()
         };
         ctrl.connect(cfg, 100).expect("connect");
 

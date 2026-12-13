@@ -103,6 +103,7 @@ pub use crate::smoltcp_phy::StaTxToken;
 pub use crate::smoltcp_phy::MAX_DISCOVERED_NETWORKS;
 
 pub use crate::sta_fsm::ScanCandidate;
+pub use crate::sta_fsm::StaAuthThreshold;
 pub use crate::sta_fsm::StaConnectConfig;
 pub use crate::sta_fsm::StaError;
 pub use crate::sta_fsm::StaMacCore;

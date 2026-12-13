@@ -13,6 +13,7 @@ smoltcp = { version = "0.13", default-features = false, features = ["medium-ethe
 
 [features]
 embassy-net = ["dep:embassy-net-driver"]
+legacy-crypto = ["esp32-wpa2/legacy-crypto"]
 
 [target.'cfg(target_arch = "xtensa")'.dependencies]
 esp-phy = { version = "0.3.0", features = ["esp32"] }
