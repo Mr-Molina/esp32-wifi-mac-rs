@@ -238,14 +238,182 @@ pub(crate) fn with_mmio_rmw_lock<R, F: FnOnce() -> R>(f: F) -> R {
     f()
 }
 
+/// ESP32 DPORT software interrupt 2 register (`DPORT_CPU_INTR_FROM_CPU_2_REG`),
+/// used to trigger the cross-core ECO 3.10 IRAM park ISR on the peer core.
+#[cfg(target_arch = "xtensa")]
+const DPORT_CPU_INTR_FROM_CPU_2_REG: u32 = 0x3FF0_00E4;
+
+/// Bit 0 of [`DPORT_CPU_INTR_FROM_CPU_2_REG`]: assert/clear CPU interrupt 2.
+#[cfg(target_arch = "xtensa")]
+const DPORT_CPU_INTR_FROM_CPU_2: u32 = 1 << 0;
+
+/// Per-core flag indicating whether that core has registered the ECO 3.10
+/// DPORT stall ISR via [`register_dual_core_dport_stall_isr`].
+static CORE_STALL_ISR_REGISTERED: [AtomicBool; 2] =
+    [AtomicBool::new(false), AtomicBool::new(false)];
+
+/// Per-core IRAM park acknowledgment flag (`true` while that core is spinning
+/// in IRAM with flash cache / DPORT reads idle).
+static CORE_STALLED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+/// Set to `true` by the DPORT lock holder while the peer core must remain
+/// parked in IRAM; cleared when the lock drops.
+static DPORT_STALL_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Host simulation latch mirroring `DPORT_CPU_INTR_FROM_CPU_2_REG`.
+#[cfg(not(target_arch = "xtensa"))]
+static HOST_DPORT_INTR_FROM_CPU_2: AtomicBool = AtomicBool::new(false);
+
+/// Returns the active CPU core index (`0` = PRO_CPU, `1` = APP_CPU).
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+#[inline]
+fn current_core_id() -> usize {
+    #[cfg(target_arch = "xtensa")]
+    {
+        let prid: u32;
+        // JUSTIFICATION: Reads the Xtensa `PRID` special register to distinguish
+        // PRO_CPU (0) from APP_CPU (1) for dual-core DPORT stall handshakes.
+        // SAFETY: `rsr.prid` is a read-only processor-ID register instruction.
+        unsafe {
+            core::arch::asm!(
+                "rsr.prid {0}",
+                out(reg) prid,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        ((prid >> 13) & 1) as usize
+    }
+    #[cfg(all(not(target_arch = "xtensa"), test))]
+    {
+        test_sync::host_core_id()
+    }
+    #[cfg(all(not(target_arch = "xtensa"), not(test)))]
+    {
+        0
+    }
+}
+
+/// Registers the calling core as active for ESP32 ECO 3.10 cross-core DPORT
+/// stall handshakes.
+///
+/// Must be called on each active core before [`with_dual_core_dport_lock`]
+/// is used; if the peer core has not registered, [`with_dual_core_dport_lock`]
+/// falls back to single-core locking.
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+pub fn register_dual_core_dport_stall_isr() {
+    let core = current_core_id();
+    CORE_STALLED[core].store(false, Ordering::Release);
+    CORE_STALL_ISR_REGISTERED[core].store(true, Ordering::Release);
+}
+
+/// Parks the current core in IRAM while `DPORT_STALL_REQUESTED` is asserted.
+#[cfg(any(target_arch = "xtensa", test))]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+#[inline]
+fn park_current_core_in_iram() {
+    #[cfg(target_arch = "xtensa")]
+    {
+        // JUSTIFICATION: Clears the `DPORT_CPU_INTR_FROM_CPU_2_REG` software
+        // interrupt latch before acknowledging the IRAM park state.
+        // SAFETY: `DPORT_CPU_INTR_FROM_CPU_2_REG` is a valid 4-byte aligned
+        // ESP32 DPORT register; writing `0` clears CPU interrupt 2.
+        unsafe {
+            core::ptr::write_volatile(DPORT_CPU_INTR_FROM_CPU_2_REG as *mut u32, 0);
+            core::arch::asm!("memw", options(nostack, preserves_flags));
+        }
+    }
+    let core = current_core_id();
+    CORE_STALLED[core].store(true, Ordering::Release);
+    while DPORT_STALL_REQUESTED.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    CORE_STALLED[core].store(false, Ordering::Release);
+}
+
+/// Xtensa C-ABI interrupt handler for `ETS_FROM_CPU_INTR2_SOURCE`, placed in
+/// `.iram1.text` so the peer core can park safely during DPORT/flash ops.
+///
+/// # Safety
+/// Must only be invoked as the `DPORT_CPU_INTR_FROM_CPU_2_REG` ISR on Xtensa.
+#[cfg(target_arch = "xtensa")]
+#[link_section = ".iram1.text"]
+pub unsafe extern "C" fn dual_core_dport_stall_isr(_arg: *mut core::ffi::c_void) {
+    park_current_core_in_iram();
+}
+
+/// RAII guard for the ESP32 ECO 3.10 cross-core DPORT stall critical section.
+struct DualCoreDportGuard {
+    _mmio_guard: MmioRmwGuard,
+    stalled_peer: Option<usize>,
+}
+
+impl DualCoreDportGuard {
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    #[inline]
+    fn acquire() -> Self {
+        let mmio_guard = MmioRmwGuard::acquire();
+        let this_cpu = current_core_id();
+        let other_cpu = 1 - this_cpu;
+        let stalled_peer = if CORE_STALL_ISR_REGISTERED[other_cpu].load(Ordering::Acquire) {
+            DPORT_STALL_REQUESTED.store(true, Ordering::Release);
+            #[cfg(target_arch = "xtensa")]
+            {
+                // JUSTIFICATION: Asserts `DPORT_CPU_INTR_FROM_CPU_2_REG` to
+                // trigger the peer core's IRAM park ISR for ECO 3.10 safety.
+                // SAFETY: `DPORT_CPU_INTR_FROM_CPU_2_REG` is a valid 4-byte
+                // aligned ESP32 DPORT register; `MmioRmwGuard` holds the
+                // cross-core lock and masks local interrupts.
+                unsafe {
+                    core::ptr::write_volatile(
+                        DPORT_CPU_INTR_FROM_CPU_2_REG as *mut u32,
+                        DPORT_CPU_INTR_FROM_CPU_2,
+                    );
+                    core::arch::asm!("memw", options(nostack, preserves_flags));
+                }
+            }
+            #[cfg(not(target_arch = "xtensa"))]
+            {
+                HOST_DPORT_INTR_FROM_CPU_2.store(true, Ordering::Release);
+            }
+            while !CORE_STALLED[other_cpu].load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+            Some(other_cpu)
+        } else {
+            None
+        };
+
+        Self {
+            _mmio_guard: mmio_guard,
+            stalled_peer,
+        }
+    }
+}
+
+impl Drop for DualCoreDportGuard {
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(other_cpu) = self.stalled_peer {
+            DPORT_STALL_REQUESTED.store(false, Ordering::Release);
+            while CORE_STALLED[other_cpu].load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
 /// Executes `f` inside the cross-core DPORT / ECO 3.10 critical section.
 ///
-/// Serializes DPORT register accesses across both Xtensa cores with local
-/// interrupt masking and `memw` bus-drain barriers.
+/// Acquires [`MmioRmwGuard`], triggers `DPORT_CPU_INTR_FROM_CPU_2_REG` to park
+/// the peer core in IRAM when the peer ISR is registered (falling back to
+/// single-core locking when inactive), runs `f`, and releases the peer core on
+/// drop.
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 #[inline]
 pub fn with_dual_core_dport_lock<R>(f: impl FnOnce() -> R) -> R {
-    with_mmio_rmw_lock(f)
+    let _guard = DualCoreDportGuard::acquire();
+    f()
 }
 
 /// Non-elidable calibrated cycle delay on Xtensa using `rsr.ccount`.
@@ -764,6 +932,39 @@ pub fn phy_run_tx_pwctrl_bg() {
 pub(crate) mod test_sync {
     extern crate std;
 
+    std::thread_local! {
+        static HOST_CORE_ID: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    pub(crate) fn host_core_id() -> usize {
+        HOST_CORE_ID.with(|id| id.get())
+    }
+
+    pub(crate) fn set_host_core_id(core_id: usize) {
+        HOST_CORE_ID.with(|id| id.set(core_id & 1));
+    }
+
+    pub(crate) fn host_service_dport_stall_isr() -> bool {
+        if super::HOST_DPORT_INTR_FROM_CPU_2.swap(false, super::Ordering::AcqRel) {
+            super::park_current_core_in_iram();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn host_mock_reset_dport_stall_state() {
+        super::DPORT_STALL_REQUESTED.store(false, super::Ordering::Release);
+        super::HOST_DPORT_INTR_FROM_CPU_2.store(false, super::Ordering::Release);
+        for flag in &super::CORE_STALL_ISR_REGISTERED {
+            flag.store(false, super::Ordering::Release);
+        }
+        for flag in &super::CORE_STALLED {
+            flag.store(false, super::Ordering::Release);
+        }
+        set_host_core_id(0);
+    }
+
     static HOST_PHY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     pub(crate) fn lock_host_phy() -> std::sync::MutexGuard<'static, ()> {
@@ -775,7 +976,12 @@ pub(crate) mod test_sync {
 
 #[cfg(test)]
 mod tests {
-    use super::test_sync::lock_host_phy;
+    extern crate std;
+
+    use super::test_sync::{
+        host_mock_reset_dport_stall_state, host_service_dport_stall_isr, lock_host_phy,
+        set_host_core_id,
+    };
     use super::*;
 
     #[test]
@@ -969,6 +1175,65 @@ mod tests {
 
         assert_eq!(out, 42);
         assert!(!MMIO_RMW_LOCK.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn test_dual_core_dport_stall_handshake() {
+        let _guard = lock_host_phy();
+        host_mock_reset();
+
+        // Single-core fallback: when Core 1 ISR is inactive, lock must not hang.
+        set_host_core_id(0);
+        let fallback_out = with_dual_core_dport_lock(|| {
+            assert!(MMIO_RMW_LOCK.load(Ordering::Acquire));
+            7u32
+        });
+        assert_eq!(fallback_out, 7);
+
+        // Dual-core handshake: spawn Core 1 thread that parks when FROM_CPU_INTR2 fires.
+        let stop_core1 = std::sync::Arc::new(AtomicBool::new(false));
+        let core1_ready = std::sync::Arc::new(AtomicBool::new(false));
+        let core1_parked_seen = std::sync::Arc::new(AtomicBool::new(false));
+
+        let stop_clone = std::sync::Arc::clone(&stop_core1);
+        let ready_clone = std::sync::Arc::clone(&core1_ready);
+        let parked_clone = std::sync::Arc::clone(&core1_parked_seen);
+
+        let handle = std::thread::spawn(move || {
+            set_host_core_id(1);
+            register_dual_core_dport_stall_isr();
+            ready_clone.store(true, Ordering::Release);
+
+            while !stop_clone.load(Ordering::Acquire) {
+                if host_service_dport_stall_isr() {
+                    parked_clone.store(true, Ordering::Release);
+                }
+                std::thread::yield_now();
+            }
+        });
+
+        while !core1_ready.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+
+        let lock_out = with_dual_core_dport_lock(|| {
+            assert!(
+                CORE_STALLED[1].load(Ordering::Acquire),
+                "peer Core 1 must be parked in IRAM before f() executes"
+            );
+            99u32
+        });
+        assert_eq!(lock_out, 99);
+        assert!(
+            !CORE_STALLED[1].load(Ordering::Acquire),
+            "peer Core 1 must be released when dual-core DPORT lock drops"
+        );
+
+        stop_core1.store(true, Ordering::Release);
+        let _ = handle.join();
+        assert!(core1_parked_seen.load(Ordering::Acquire));
+        host_mock_reset_dport_stall_state();
+        host_mock_reset();
     }
 
     #[test]

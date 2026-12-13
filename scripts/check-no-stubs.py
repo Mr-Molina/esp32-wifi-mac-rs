@@ -34,7 +34,6 @@ BASELINE_IDS: frozenset[str] = frozenset(
         "STUB-05",  # coex.rs unwired from esp32-wifi-mac
         "STUB-06",  # chip_hal.rs unwired from esp32-wifi-mac
         "STUB-07",  # sae.rs unwired from esp32-wifi-mac
-        "STUB-08",  # phy_bridge.rs:247 with_dual_core_dport_lock aliases with_mmio_rmw_lock
         "STUB-09",  # sta_fsm.rs use_hw_ccmp_tx defaults to false
         "STUB-10",  # esp-wifi-sys-esp32-seam/build.rs ignores libcoexist feature
     }

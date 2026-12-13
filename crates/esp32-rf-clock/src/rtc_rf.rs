@@ -144,6 +144,7 @@ const COEX_BT_HIGH_PRIO_STEPS: [RmwStep; 13] = [
     },
 ];
 
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 #[inline]
 fn rmw_u32<R: RegOps>(regs: &mut R, addr: u32, and_mask: u32, or_mask: u32) {
     let next = (regs.read_u32(addr) & and_mask) | or_mask;
@@ -151,6 +152,7 @@ fn rmw_u32<R: RegOps>(regs: &mut R, addr: u32, and_mask: u32, or_mask: u32) {
 }
 
 /// Executes the 13 ordered coexistence high-priority RMW steps via `regs`.
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 pub fn coex_bt_high_prio_ops<R: RegOps>(regs: &mut R) {
     for step in COEX_BT_HIGH_PRIO_STEPS {
         rmw_u32(regs, step.addr, step.and_mask, step.or_mask);
@@ -162,6 +164,7 @@ pub fn coex_bt_high_prio_ops<R: RegOps>(regs: &mut R) {
 /// Mirrors `librtc.a:rtc_analog.o:temprature_sens_read` with the exact 11
 /// ordered register accesses and microsecond delays (`100` us, `2` us),
 /// returning `SENS_TSENS_OUT` (`bits [29:22]`).
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 #[must_use]
 pub fn temprature_sens_read_ops<R: RegOps>(regs: &mut R) -> u8 {
     rmw_u32(regs, SENS_SAR_TSENS_CTRL_REG, 0xFF00_FFFF, 0x0002_0000);
@@ -250,6 +253,7 @@ impl AtomicSpinLock {
         }
     }
 
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     fn lock(&self) -> SpinLockGuard<'_> {
         #[cfg(target_arch = "xtensa")]
         let saved_ps: u32 = {
@@ -297,6 +301,7 @@ impl AtomicSpinLock {
 
 #[cfg(any(target_arch = "xtensa", test))]
 impl Drop for SpinLockGuard<'_> {
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
         #[cfg(target_arch = "xtensa")]
@@ -346,6 +351,7 @@ struct HwRegOps;
 
 #[cfg(target_arch = "xtensa")]
 impl RegOps for HwRegOps {
+    #[link_section = ".iram1.text"]
     #[inline]
     fn read_u32(&self, addr: u32) -> u32 {
         if !is_valid_mmio_read_addr(addr) {
@@ -360,6 +366,7 @@ impl RegOps for HwRegOps {
         unsafe { esp_dport_access_reg_read(addr) }
     }
 
+    #[link_section = ".iram1.text"]
     #[inline]
     fn write_u32(&mut self, addr: u32, val: u32) {
         if !is_valid_mmio_write_addr(addr) {
@@ -381,6 +388,7 @@ impl RegOps for HwRegOps {
         }
     }
 
+    #[link_section = ".iram1.text"]
     #[inline]
     fn delay_us(&mut self, us: u32) {
         // JUSTIFICATION: Flushes posted RTC/APB register writes via `memw` and
@@ -410,7 +418,7 @@ impl RegOps for HwRegOps {
 // `HwRegOps` under the caller's `# Safety` hardware-clock precondition.
 #[cfg(target_arch = "xtensa")]
 #[no_mangle]
-#[link_section = ".text.coex_bt_high_prio"]
+#[link_section = ".iram1.text"]
 pub unsafe extern "C" fn coex_bt_high_prio() {
     let _guard = COEX_LOCK.lock();
     let mut hw = HwRegOps;
@@ -429,7 +437,7 @@ pub unsafe extern "C" fn coex_bt_high_prio() {
 // using `HwRegOps` under the caller's `# Safety` hardware-clock precondition.
 #[cfg(target_arch = "xtensa")]
 #[no_mangle]
-#[link_section = ".text.temprature_sens_read"]
+#[link_section = ".iram1.text"]
 pub unsafe extern "C" fn temprature_sens_read() -> u8 {
     let _guard = TSENS_LOCK.lock();
     let mut hw = HwRegOps;
