@@ -5,6 +5,10 @@ targets = [
     { triple = "x86_64-pc-windows-msvc" },
     { triple = "x86_64-unknown-linux-gnu" },
     { triple = "xtensa-esp32-none-elf" },
+    { triple = "xtensa-esp32s2-none-elf" },
+    { triple = "xtensa-esp32s3-none-elf" },
+    { triple = "riscv32imc-unknown-none-elf" },
+    { triple = "riscv32imac-unknown-none-elf" },
 ]
 
 [advisories]
@@ -29,6 +33,7 @@ ignore = [
 allow = [
     "0BSD",
     "Apache-2.0",
+    "ISC",
     "MIT",
     "Unicode-3.0",
     "Zlib",

@@ -8,11 +8,12 @@
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
-use core::sync::atomic::AtomicBool;
-use core::sync::atomic::AtomicU32;
-use core::sync::atomic::AtomicU8;
 use core::sync::atomic::Ordering;
+#[cfg(target_has_atomic = "32")]
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8};
 use core::task::Waker;
+#[cfg(not(target_has_atomic = "32"))]
+use portable_atomic::{AtomicBool, AtomicU32, AtomicU8};
 
 use crate::dma_ring::RxPop;
 use crate::dma_ring::WifiRxRing;

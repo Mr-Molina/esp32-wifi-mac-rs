@@ -28,9 +28,13 @@ def is_mmio(addr: int) -> bool:
 def find_objdump(archive: Path) -> str:
     name = archive.as_posix().lower()
     if any(chip in name for chip in ("esp32c2", "esp32c3", "esp32c6")):
-        candidates = ["riscv32-esp-elf-objdump", "xtensa-esp32-elf-objdump"]
+        candidates = ["riscv32-esp-elf-objdump", "llvm-objdump-19", "llvm-objdump"]
+    elif "esp32s2" in name:
+        candidates = ["xtensa-esp32s2-elf-objdump", "xtensa-esp32-elf-objdump"]
+    elif "esp32s3" in name:
+        candidates = ["xtensa-esp32s3-elf-objdump", "xtensa-esp32-elf-objdump"]
     else:
-        candidates = ["xtensa-esp32-elf-objdump", "riscv32-esp-elf-objdump"]
+        candidates = ["xtensa-esp32-elf-objdump", "riscv32-esp-elf-objdump", "llvm-objdump-19"]
 
     for cand in candidates:
         found = shutil.which(cand)
@@ -39,10 +43,11 @@ def find_objdump(archive: Path) -> str:
 
     export_sh = Path.home() / "export-esp.sh"
     if export_sh.exists():
-        cmd = f"source '{export_sh}' >/dev/null 2>&1 && command -v {candidates[0]}"
-        res = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, check=False)
-        if res.returncode == 0 and res.stdout.strip():
-            return res.stdout.strip()
+        for cand in candidates:
+            cmd = f"source '{export_sh}' >/dev/null 2>&1 && command -v {cand}"
+            res = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, check=False)
+            if res.returncode == 0 and res.stdout.strip():
+                return res.stdout.strip()
 
     raise FileNotFoundError(f"Could not find {candidates[0]} on PATH or via ~/export-esp.sh")
 
@@ -66,7 +71,8 @@ def extract_from_disassembly(disasm: str, symbol_filter: str | None = None) -> d
     slli_re = re.compile(r"\bslli\s+(a\d+),\s+(a\d+),\s+(\d+)\b")
     mem_re = re.compile(r"\b(?:l32i|s32i|l16ui|l8ui|s8i|s16i)(?:\.n)?\s+\S+,\s+(a\d+),\s+(0x[0-9a-fA-F]+|\d+)\b")
     lui_re = re.compile(r"\blui\s+(\w+),\s+(0x[0-9a-fA-F]+|\d+)\b")
-    rv_off_re = re.compile(r"\b(?:addi|lw|sw)\s+\w+,\s*(-?\d+|0x[0-9a-fA-F]+)\((\w+)\)")
+    rv_addi_re = re.compile(r"\baddi\s+(\w+),\s+(\w+),\s+(-?(?:0x[0-9a-fA-F]+|\d+))\b")
+    rv_off_re = re.compile(r"\b(?:lw|sw|lh|sh|lb|sb|lhu|lbu)\s+\w+,\s+(-?(?:0x[0-9a-fA-F]+|\d+))\((\w+)\)")
 
     def record(sym: str, addr: int, source: str, insn: str) -> None:
         if not is_mmio(addr):
@@ -129,10 +135,21 @@ def extract_from_disassembly(disasm: str, symbol_filter: str | None = None) -> d
             lui_vals[reg] = (imm << 12) & 0xFFFF_FFFF
             continue
 
+        m_addi = rv_addi_re.search(line)
+        if m_addi:
+            dst, src, imm_s = m_addi.group(1), m_addi.group(2), m_addi.group(3)
+            imm = int(imm_s, 0)
+            if src in lui_vals:
+                addr = (lui_vals[src] + imm) & 0xFFFF_FFFF
+                lui_vals[dst] = addr
+                if is_mmio(addr):
+                    record(cur_sym, addr, "lui+addi", line)
+            continue
+
         m_rv = rv_off_re.search(line)
         if m_rv:
             off_s, base_reg = m_rv.group(1), m_rv.group(2)
-            off = int(off_s, 16) if off_s.startswith("0x") else int(off_s)
+            off = int(off_s, 0)
             if base_reg in lui_vals:
                 addr = (lui_vals[base_reg] + off) & 0xFFFF_FFFF
                 if is_mmio(addr):

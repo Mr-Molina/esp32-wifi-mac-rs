@@ -27,8 +27,8 @@ jobs:
       # checksum-verifies the .crate before extracting it into .cache/.
       - name: Fetch upstream esp-wifi-sys-esp32 0.3.0
         run: scripts/fetch-upstream.sh
-      - name: Anti-stub gate (baseline)
-        run: python3 scripts/check-no-stubs.py --self-test && python3 scripts/check-no-stubs.py --baseline
+      - name: Anti-stub gate (strict)
+        run: python3 scripts/check-no-stubs.py --self-test && python3 scripts/check-no-stubs.py --strict
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy

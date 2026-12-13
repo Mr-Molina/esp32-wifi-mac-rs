@@ -13,8 +13,11 @@ use crate::regs;
 use crate::regs::WifiPhyRate;
 use core::cell::Cell;
 use core::fmt;
+#[cfg(target_has_atomic = "32")]
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering;
+#[cfg(not(target_has_atomic = "32"))]
+use portable_atomic::AtomicBool;
 
 /// Maximum permitted TX poll iterations in [`LmacHal::submit_and_poll_tx`].
 pub const MAX_TX_POLLS: u32 = 1_000_000;
@@ -558,7 +561,7 @@ impl MockWifiMmioBus {
     /// MMIO allowlist, or if the 512-entry mock register table overflows.
     pub fn set_reg(&mut self, addr: u32, val: u32) {
         assert!(
-            regs::is_valid_wifi_mmio_read_addr(addr),
+            crate::hal::is_valid_any_chip_mmio_read_addr(addr),
             "MockWifiMmioBus: invalid or misaligned MMIO address 0x{addr:08X}"
         );
         let mut idx = 0;
@@ -616,7 +619,7 @@ impl MockWifiMmioBus {
 impl WifiMmioBus for MockWifiMmioBus {
     fn read_reg(&self, addr: u32) -> u32 {
         assert!(
-            regs::is_valid_wifi_mmio_read_addr(addr),
+            crate::hal::is_valid_any_chip_mmio_read_addr(addr),
             "MockWifiMmioBus::read_reg: invalid MMIO address 0x{addr:08X}"
         );
 
@@ -665,7 +668,7 @@ impl WifiMmioBus for MockWifiMmioBus {
 
     fn write_reg(&mut self, addr: u32, val: u32) {
         assert!(
-            regs::is_valid_wifi_mmio_write_addr(addr),
+            crate::hal::is_valid_any_chip_mmio_write_addr(addr),
             "MockWifiMmioBus::write_reg: invalid/RO MMIO address 0x{addr:08X}"
         );
         self.write_count = self.write_count.saturating_add(1);

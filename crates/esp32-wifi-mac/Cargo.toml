@@ -13,6 +13,13 @@ esp32-wpa2 = { path = "../esp32-wpa2", default-features = false }
 smoltcp = { version = "0.13", default-features = false, features = ["medium-ethernet", "proto-ipv4", "socket-raw"] }
 
 [features]
+default = ["esp32"]
+esp32 = ["esp-phy/esp32", "dep:esp-wifi-sys-esp32"]
+esp32s2 = ["esp-phy/esp32s2"]
+esp32s3 = ["esp-phy/esp32s3"]
+esp32c2 = ["esp-phy/esp32c2"]
+esp32c3 = ["esp-phy/esp32c3"]
+esp32c6 = ["esp-phy/esp32c6"]
 csi-ftm = []
 embassy-net = ["dep:embassy-net-driver"]
 enterprise-eap = ["dep:esp32-eap"]
@@ -22,9 +29,12 @@ smartconfig = []
 wapi = ["esp32-wpa2/wapi"]
 wps-dpp = ["esp32-wpa2/wps-dpp"]
 
-[target.'cfg(target_arch = "xtensa")'.dependencies]
-esp-phy = { version = "0.3.0", features = ["esp32"] }
-esp-wifi-sys-esp32 = "0.3.0"
+[target.'cfg(any(target_arch = "xtensa", target_arch = "riscv32"))'.dependencies]
+esp-phy = { version = "0.3.0" }
+esp-wifi-sys-esp32 = { version = "0.3.0", optional = true }
+
+[target.'cfg(not(target_has_atomic = "32"))'.dependencies]
+portable-atomic = { version = "1.15", default-features = false, features = ["unsafe-assume-single-core"] }
 
 [[bench]]
 name = "frame_bench"

@@ -11,8 +11,144 @@ use core::ops::RangeInclusive;
 use crate::lmac_mmio::WifiMmioBus;
 
 pub mod esp32;
+pub mod esp32c2;
+pub mod esp32c3;
+pub mod esp32c6;
+pub mod esp32s2;
+pub mod esp32s3;
 
 pub use esp32::Esp32Chip;
+pub use esp32c2::Esp32C2Chip;
+pub use esp32c3::Esp32C3Chip;
+pub use esp32c6::Esp32C6Chip;
+pub use esp32s2::Esp32S2Chip;
+pub use esp32s3::Esp32S3Chip;
+
+// Enforce mutually exclusive chip features on bare-metal (`target_os = "none"`)
+// while allowing `--all-features` host test builds to compile all 6 backends.
+#[cfg(all(
+    target_os = "none",
+    any(
+        all(
+            feature = "esp32",
+            any(
+                feature = "esp32s2",
+                feature = "esp32s3",
+                feature = "esp32c2",
+                feature = "esp32c3",
+                feature = "esp32c6"
+            )
+        ),
+        all(
+            feature = "esp32s2",
+            any(
+                feature = "esp32s3",
+                feature = "esp32c2",
+                feature = "esp32c3",
+                feature = "esp32c6"
+            )
+        ),
+        all(
+            feature = "esp32s3",
+            any(feature = "esp32c2", feature = "esp32c3", feature = "esp32c6")
+        ),
+        all(feature = "esp32c2", any(feature = "esp32c3", feature = "esp32c6")),
+        all(feature = "esp32c3", feature = "esp32c6"),
+    )
+))]
+compile_error!("Select at most one silicon chip feature (`esp32`, `esp32s2`, `esp32s3`, `esp32c2`, `esp32c3`, `esp32c6`) when building for target_os = \"none\".");
+
+#[cfg(all(
+    target_os = "none",
+    not(any(
+        feature = "esp32",
+        feature = "esp32s2",
+        feature = "esp32s3",
+        feature = "esp32c2",
+        feature = "esp32c3",
+        feature = "esp32c6",
+    ))
+))]
+compile_error!("Enable one silicon chip feature (`esp32`, `esp32s2`, `esp32s3`, `esp32c2`, `esp32c3`, `esp32c6`) when building for target_os = \"none\".");
+
+/// Issues an architecture-appropriate RISC-V `fence iorw, iorw` + atomic barrier.
+#[inline]
+pub(crate) fn riscv_memory_fence() {
+    #[cfg(target_arch = "riscv32")]
+    {
+        // JUSTIFICATION: RISC-V I/O and DMA ordering requires `fence iorw, iorw`.
+        // SAFETY: `fence` only orders memory/MMIO operations and has no operands.
+        unsafe {
+            core::arch::asm!("fence iorw, iorw", options(nostack, preserves_flags));
+        }
+    }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Reads a monotonic microsecond timestamp from RISC-V `SYSTIMER` or `mcycle`.
+#[inline]
+pub(crate) fn riscv_read_cycle_us(
+    #[cfg_attr(not(target_arch = "riscv32"), allow(unused_variables))] systimer_lo_reg: u32,
+    #[cfg_attr(not(target_arch = "riscv32"), allow(unused_variables))] ticks_per_us: u32,
+) -> u64 {
+    #[cfg(target_arch = "riscv32")]
+    {
+        // JUSTIFICATION: Reading `SYSTIMER` unit0 value provides monotonic ticks at 16 MHz.
+        // SAFETY: `systimer_lo_reg` is a 4-byte aligned read-only SYSTIMER MMIO register.
+        let lo = unsafe { core::ptr::read_volatile(systimer_lo_reg as *const u32) };
+        let mcycle_lo: u32;
+        // JUSTIFICATION: Reading `mcycle` CSR is non-privileged/M-mode cycle counter.
+        // SAFETY: `csrr` reads `mcycle` without side effects.
+        unsafe {
+            core::arch::asm!("csrr {0}, mcycle", out(reg) mcycle_lo, options(nomem, nostack, preserves_flags));
+        }
+        let ticks = if lo != 0 { lo } else { mcycle_lo };
+        u64::from(ticks) / u64::from(ticks_per_us.max(1))
+    }
+    #[cfg(not(target_arch = "riscv32"))]
+    {
+        0
+    }
+}
+
+/// Validates 4-byte alignment and membership in a chip's MAC/TSF/clock MMIO windows.
+#[inline]
+pub(crate) const fn is_valid_chip_mmio_addr(
+    addr: u32,
+    mac_start: u32,
+    mac_end: u32,
+    tsf_start: u32,
+    tsf_end: u32,
+    clk_start: u32,
+    clk_end: u32,
+) -> bool {
+    (addr & 0x3) == 0
+        && ((addr >= mac_start && addr <= mac_end)
+            || (addr >= tsf_start && addr <= tsf_end)
+            || (addr >= clk_start && addr <= clk_end))
+}
+
+/// Returns `true` if `addr` is a valid readable MMIO register on any supported silicon target.
+#[inline]
+pub(crate) fn is_valid_any_chip_mmio_read_addr(addr: u32) -> bool {
+    Esp32Chip::is_valid_mmio_read_addr(addr)
+        || Esp32S2Chip::is_valid_mmio_read_addr(addr)
+        || Esp32S3Chip::is_valid_mmio_read_addr(addr)
+        || Esp32C2Chip::is_valid_mmio_read_addr(addr)
+        || Esp32C3Chip::is_valid_mmio_read_addr(addr)
+        || Esp32C6Chip::is_valid_mmio_read_addr(addr)
+}
+
+/// Returns `true` if `addr` is a valid writable MMIO register on any supported silicon target.
+#[inline]
+pub(crate) fn is_valid_any_chip_mmio_write_addr(addr: u32) -> bool {
+    Esp32Chip::is_valid_mmio_write_addr(addr)
+        || Esp32S2Chip::is_valid_mmio_write_addr(addr)
+        || Esp32S3Chip::is_valid_mmio_write_addr(addr)
+        || Esp32C2Chip::is_valid_mmio_write_addr(addr)
+        || Esp32C3Chip::is_valid_mmio_write_addr(addr)
+        || Esp32C6Chip::is_valid_mmio_write_addr(addr)
+}
 
 mod private {
     pub trait Sealed {}
