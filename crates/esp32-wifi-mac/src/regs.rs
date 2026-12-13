@@ -753,9 +753,33 @@ pub const fn is_valid_xtensa_dma_addr(addr: u32) -> bool {
     (addr & 0x3) == 0 && addr >= ESP32_DMA_DRAM_START && addr <= ESP32_DMA_DRAM_END
 }
 
+/// Hardware PTA coexistence registers (verified from `libcoexist.a::coexist_hw.o`).
+/// Wi-Fi coexistence force-mode control register (`0x3FF7_1250`).
+pub const COEX_WIFI_CTRL_REG: u32 = 0x3FF7_1250;
+/// Wi-Fi coexistence force-mode status register (`0x3FF7_1254`).
+pub const COEX_WIFI_STATUS_REG: u32 = 0x3FF7_1254;
+/// Wi-Fi MAC PTA priority control register (`0x3FF7_1300`).
+pub const COEX_PTA_PRIO_REG: u32 = 0x3FF7_1300;
+/// PTA priority field mask `[7:6]` in `COEX_PTA_PRIO_REG`.
+pub const COEX_PTA_PRIO_MASK: u32 = 0x0000_00C0;
+/// Wi-Fi MAC PTA slot/grant control register (`0x3FF7_3D40`).
+pub const COEX_PTA_SLOT_REG: u32 = 0x3FF7_3D40;
+/// PTA slot/grant field mask `[8:6]` in `COEX_PTA_SLOT_REG`.
+pub const COEX_PTA_SLOT_MASK: u32 = 0x0000_01C0;
+/// Wi-Fi force-grant slot value (`0x100`) in `COEX_PTA_SLOT_REG`.
+pub const COEX_PTA_SLOT_WIFI_FORCE: u32 = 0x0000_0100;
+/// BT/Wi-Fi coexistence PTA bias/window register (`0x3FF5_10A0`).
+pub const COEX_BT_PTA_REG: u32 = 0x3FF5_10A0;
+/// Preserved lower bits `[14:0]` of `COEX_BT_PTA_REG`.
+pub const COEX_BT_PTA_LOW_MASK: u32 = 0x0000_7FFF;
+/// Wi-Fi priority bias upper bits (`0x3FFB_0000`) for `COEX_BT_PTA_REG`.
+pub const COEX_BT_PTA_WIFI_BIAS: u32 = 0x3FFB_0000;
+/// Balanced Wi-Fi/BT PTA upper bits (`0x1FF8_0000`) for `COEX_BT_PTA_REG`.
+pub const COEX_BT_PTA_BALANCED_BIAS: u32 = 0x1FF8_0000;
+
 /// Returns `true` if `addr` is a 4-byte aligned ESP32 Wi-Fi MAC, WDEV,
-/// low-rate PeriBus2, DPORT Wi-Fi clock/reset, or eFuse Block 0 MAC
-/// register permitted for MMIO reads.
+/// low-rate PeriBus2, hardware PTA coexistence, DPORT Wi-Fi clock/reset,
+/// or eFuse Block 0 MAC register permitted for MMIO reads.
 #[inline]
 #[must_use]
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
@@ -768,20 +792,25 @@ pub const fn is_valid_wifi_mmio_read_addr(addr: u32) -> bool {
     let is_wdev_rng = addr == WDEV_RND_REG;
     let is_low_rate_peribus2 =
         addr == MAC_LOW_RATE_DISABLE_REG_6860 || addr == MAC_LOW_RATE_DISABLE_REG_687C;
+    let is_coex_pta = addr == COEX_WIFI_CTRL_REG
+        || addr == COEX_WIFI_STATUS_REG
+        || addr == COEX_PTA_PRIO_REG
+        || addr == COEX_BT_PTA_REG;
     let is_efuse_mac = addr == EFUSE_BLK0_RDATA1_REG || addr == EFUSE_BLK0_RDATA2_REG;
     let is_dport_wifi = addr == DPORT_WIFI_CLK_EN_REG || addr == DPORT_CORE_RST_EN_REG;
     in_wifi_mac_peribus1
         || in_wifi_tsf_block
         || is_wdev_rng
         || is_low_rate_peribus2
+        || is_coex_pta
         || is_efuse_mac
         || is_dport_wifi
 }
 
-/// Returns `true` if `addr` is a 4-byte aligned writable ESP32 Wi-Fi MAC or
-/// low-rate PeriBus2 MMIO register (excludes read-only eFuse, hardware RNG,
-/// and DPORT clock/reset registers managed exclusively under `phy_bridge`'s
-/// ECO 3.10 spinlock).
+/// Returns `true` if `addr` is a 4-byte aligned writable ESP32 Wi-Fi MAC,
+/// hardware PTA coexistence, or low-rate PeriBus2 MMIO register (excludes
+/// read-only eFuse, hardware RNG, and DPORT clock/reset registers managed
+/// exclusively under `phy_bridge`'s ECO 3.10 spinlock).
 #[inline]
 #[must_use]
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
@@ -793,7 +822,9 @@ pub const fn is_valid_wifi_mmio_write_addr(addr: u32) -> bool {
     let in_wifi_tsf_block = addr >= 0x3FF7_5000 && addr <= 0x3FF7_50FF;
     let is_low_rate_peribus2 =
         addr == MAC_LOW_RATE_DISABLE_REG_6860 || addr == MAC_LOW_RATE_DISABLE_REG_687C;
-    in_wifi_mac_peribus1 || in_wifi_tsf_block || is_low_rate_peribus2
+    let is_coex_pta =
+        addr == COEX_WIFI_CTRL_REG || addr == COEX_PTA_PRIO_REG || addr == COEX_BT_PTA_REG;
+    in_wifi_mac_peribus1 || in_wifi_tsf_block || is_low_rate_peribus2 || is_coex_pta
 }
 
 // --- PHY Transmission Rates ---

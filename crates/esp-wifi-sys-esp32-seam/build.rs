@@ -38,6 +38,12 @@ const RETAINED_XTENSA_ARCHIVES: [(&str, &str); 1] = [(
     "c2521071695734afa8f6f1ca3d3b604a1d08dd63fe52060449a11cfe8bac5740",
 )];
 
+/// Optional Xtensa coexistence archive (`libcoexist.a`) enabled by `CARGO_FEATURE_LIBCOEXIST`.
+const COEXIST_XTENSA_ARCHIVE: (&str, &str) = (
+    "coexist",
+    "ba2406f9e228b10b86a5c496dd5517a1d437b1677fd6b21e0f6588d3900b8a70",
+);
+
 const SHA256_H0: [u32; 8] = [
     0x6a09_e667,
     0xbb67_ae85,
@@ -334,6 +340,15 @@ fn link_retained_xtensa_archives(
         copy_verified_file(&src, &dst, expected_sha256)?;
         println!("cargo:rustc-link-lib=static={lib}");
     }
+    if env::var_os("CARGO_FEATURE_LIBCOEXIST").is_some() {
+        let (lib, expected_sha256) = COEXIST_XTENSA_ARCHIVE;
+        let archive_name = format!("lib{lib}.a");
+        let src = upstream_dir.join("libs").join(&archive_name);
+        let dst = out_dir.join(&archive_name);
+        println!("cargo:rerun-if-changed={}", src.display());
+        copy_verified_file(&src, &dst, expected_sha256)?;
+        println!("cargo:rustc-link-lib=static={lib}");
+    }
     Ok(())
 }
 
@@ -394,6 +409,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-env-changed=HOME");
     println!("cargo:rerun-if-env-changed=USERPROFILE");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_LIBCOEXIST");
 
     let out_dir =
         non_empty_env_path("OUT_DIR").ok_or("OUT_DIR environment variable must be set by Cargo")?;

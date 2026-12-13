@@ -8,6 +8,9 @@ use core::pin::Pin;
 use crate::ap_fsm::ApConfig;
 use crate::ap_fsm::ApMacCore;
 use crate::ap_fsm::ApStats;
+use crate::coex::CoexArbiter;
+use crate::coex::CoexPreference;
+use crate::coex::CoexState;
 use crate::dma_ring::RxPop;
 use crate::dma_ring::WifiRxCtrl;
 use crate::dma_ring::WifiRxRing;
@@ -255,6 +258,7 @@ pub struct WifiController<B: WifiMmioBus = HardwareWifiMmioBus> {
     ap_spill_staging: [u8; TX_ETH_STAGING_MAX],
     tx: TxCell<B>,
     diag: RxDiagCounters,
+    coex: CoexArbiter,
     _pin: PhantomPinned,
 }
 
@@ -272,6 +276,7 @@ impl<B: WifiMmioBus> WifiController<B> {
                 ap_spill_staging: _,
                 tx: _,
                 diag: _,
+                coex: _,
                 _pin: _,
             } = s;
         };
@@ -295,6 +300,7 @@ impl<B: WifiMmioBus> WifiController<B> {
             let tx_slot = &mut *core::ptr::addr_of_mut!((*ptr).tx).cast::<MaybeUninit<TxCell<B>>>();
             TxCell::init_in_place(tx_slot, bus);
             core::ptr::addr_of_mut!((*ptr).diag).write(RxDiagCounters::new());
+            core::ptr::addr_of_mut!((*ptr).coex).write(CoexArbiter::new(CoexPreference::Balance));
             core::ptr::addr_of_mut!((*ptr)._pin).write(PhantomPinned);
             slot.assume_init_mut()
         }
@@ -310,8 +316,20 @@ impl<B: WifiMmioBus> WifiController<B> {
             ap_spill_staging: [0u8; TX_ETH_STAGING_MAX],
             tx: TxCell::new(bus),
             diag: RxDiagCounters::new(),
+            coex: CoexArbiter::new(CoexPreference::Balance),
             _pin: PhantomPinned,
         }
+    }
+
+    /// Returns the active coexistence PTA arbiter state.
+    #[must_use]
+    pub const fn coex(&self) -> &CoexArbiter {
+        &self.coex
+    }
+
+    /// Updates the coexistence PTA state and programs hardware PTA MMIO registers.
+    pub fn set_coex_state(&mut self, state: CoexState) {
+        self.coex.set_state(self.tx.get_mut().lmac.bus_mut(), state);
     }
 
     /// Splits this controller into independent STA (VIF 0) and SoftAP (VIF 1)
@@ -391,7 +409,9 @@ impl<B: WifiMmioBus> WifiController<B> {
         crate::phy_bridge::phy_arm_bb_wdt(true);
         crate::phy_bridge::phy_set_max_tx_power_qdbm(78);
         crate::phy_bridge::phy_run_tx_pwctrl_bg();
-        tx.initialized = true;
+        self.coex
+            .set_state(self.tx.get_mut().lmac.bus_mut(), CoexState::Idle);
+        self.tx.get_mut().initialized = true;
         Ok(mac)
     }
 
@@ -434,6 +454,8 @@ impl<B: WifiMmioBus> WifiController<B> {
             tx_pending_active,
         };
         sta.start_connect(config, now_ms, &mut sink)?;
+        self.coex
+            .set_state(self.tx.get_mut().lmac.bus_mut(), CoexState::Connect);
         Ok(())
     }
 
@@ -456,6 +478,8 @@ impl<B: WifiMmioBus> WifiController<B> {
         if was_connected && !tx.sta.is_connected() {
             crate::irq::WIFI_IRQ_NOTIFY.wake_vif_link(VifId::Sta);
         }
+        self.coex
+            .set_state(self.tx.get_mut().lmac.bus_mut(), CoexState::Idle);
         Ok(())
     }
 
@@ -944,6 +968,7 @@ impl<B: WifiMmioBus> WifiController<B> {
             if let Some(new_ch) = switched_ap_ch {
                 crate::phy_bridge::phy_switch_channel_20mhz(new_ch)?;
                 tx.sta.set_channel_for_csa(new_ch);
+                self.coex.set_state(tx.lmac.bus_mut(), CoexState::Connect);
             }
         }
         if tx.sta_active {
@@ -966,6 +991,12 @@ impl<B: WifiMmioBus> WifiController<B> {
             }
             if tx.sta.is_connected() != prev_sta_connected {
                 crate::irq::WIFI_IRQ_NOTIFY.wake_vif_link(VifId::Sta);
+                let next_coex = if tx.sta.is_connected() {
+                    CoexState::ConnectedIdle
+                } else {
+                    CoexState::Idle
+                };
+                self.coex.set_state(tx.lmac.bus_mut(), next_coex);
             }
             if let Err(err) = tick_res {
                 tx.last_sta_error = Some(err);
@@ -1121,6 +1152,7 @@ impl<B: WifiMmioBus> WifiController<B> {
             tx.sta.channel()
         };
         tx.lmac.set_scan_rx_policy();
+        self.coex.set_state(tx.lmac.bus_mut(), CoexState::Scan);
         let mut count = 0usize;
         let sta_mac = tx.sta.sta_mac();
 
@@ -1248,6 +1280,12 @@ impl<B: WifiMmioBus> WifiController<B> {
         })();
 
         let _ = crate::phy_bridge::phy_switch_channel_20mhz(saved_ch);
+        let post_scan_coex = if tx.sta.is_connected() {
+            CoexState::ConnectedIdle
+        } else {
+            CoexState::Idle
+        };
+        self.coex.set_state(tx.lmac.bus_mut(), post_scan_coex);
         scan_res?;
         out[..count].sort_unstable_by_key(|a| core::cmp::Reverse(a.rssi));
         Ok(count)
@@ -1359,6 +1397,7 @@ impl<B: WifiMmioBus> WifiController<B> {
             tx.sta.channel()
         };
         tx.lmac.set_scan_rx_policy();
+        self.coex.set_state(tx.lmac.bus_mut(), CoexState::Scan);
         let mut count = 0usize;
         let sta_mac = tx.sta.sta_mac();
 
@@ -1473,6 +1512,12 @@ impl<B: WifiMmioBus> WifiController<B> {
         if saved_ch != 0 {
             let _ = crate::phy_bridge::phy_switch_channel_20mhz(saved_ch);
         }
+        let post_scan_coex = if tx.sta.is_connected() {
+            CoexState::ConnectedIdle
+        } else {
+            CoexState::Idle
+        };
+        self.coex.set_state(tx.lmac.bus_mut(), post_scan_coex);
         scan_res?;
         Ok(count)
     }
@@ -2010,5 +2055,68 @@ mod tests {
         hal.bus_mut()
             .set_reg(regs::TSF_HI_REG, (target_tbtt >> 32) as u32);
         assert!(hal.is_tbtt_due());
+    }
+
+    #[test]
+    fn wifi_controller_updates_pta_state_on_scan_connect_and_channel_change() {
+        let _phy_guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+        bus.set_reg(regs::COEX_PTA_PRIO_REG, 0);
+        bus.set_reg(regs::COEX_PTA_SLOT_REG, 0);
+        bus.set_reg(regs::COEX_BT_PTA_REG, 0);
+
+        let mut slot = Box::new(MaybeUninit::<WifiController<MockWifiMmioBus>>::uninit());
+        let ctrl = WifiController::init_in_place(&mut slot, bus);
+        // SAFETY: `slot` is heap-allocated and stays pinned for this test.
+        unsafe {
+            ctrl.init(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
+                .expect("init");
+        }
+        assert_eq!(ctrl.coex().state(), CoexState::Idle);
+
+        let mut discovered = [DiscoveredNetwork::empty(); MAX_DISCOVERED_NETWORKS];
+        let mut t = 100u64;
+        let _ = ctrl
+            .scan_nearby_networks(
+                0,
+                || {
+                    t += 50;
+                    t
+                },
+                || {},
+                &[],
+                &mut discovered,
+            )
+            .expect("scan");
+        assert_eq!(ctrl.coex().state(), CoexState::Idle);
+
+        let connect_cfg =
+            StaConnectConfig::from_slices(b"TEST_AP", b"password123", None, -100).expect("cfg");
+        ctrl.connect(connect_cfg, 200).expect("connect");
+        assert_eq!(ctrl.coex().state(), CoexState::Connect);
+        assert_eq!(
+            ctrl.tx
+                .get_ref()
+                .lmac
+                .bus()
+                .read_reg(regs::COEX_PTA_PRIO_REG)
+                & regs::COEX_PTA_PRIO_MASK,
+            regs::COEX_PTA_PRIO_MASK
+        );
+
+        ctrl.set_coex_state(CoexState::Dhcp);
+        assert_eq!(ctrl.coex().state(), CoexState::Dhcp);
+        ctrl.set_coex_state(CoexState::Data);
+        assert_eq!(ctrl.coex().state(), CoexState::Data);
+        ctrl.disconnect(1, 300).expect("disconnect");
+        assert_eq!(ctrl.coex().state(), CoexState::Idle);
+
+        ctrl.shutdown();
+        crate::phy_bridge::host_mock_reset();
     }
 }

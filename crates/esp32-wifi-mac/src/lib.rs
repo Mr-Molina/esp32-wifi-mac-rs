@@ -64,6 +64,7 @@ pub use crate::chip_hal::Esp32S3Profile;
 pub use crate::coex::CoexArbiter;
 pub use crate::coex::CoexOwner;
 pub use crate::coex::CoexPreference;
+pub use crate::coex::CoexState;
 
 pub use crate::dma_ring::DmaRingError;
 pub use crate::dma_ring::WifiRxCtrl;
