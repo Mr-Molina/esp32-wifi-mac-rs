@@ -25,6 +25,8 @@ pub mod power_save;
 pub mod rate_ctrl;
 pub mod regs;
 pub mod roam_11kvr;
+#[cfg(feature = "smartconfig")]
+pub mod smartconfig;
 pub mod smoltcp_phy;
 pub mod sniffer;
 pub mod sta_fsm;
@@ -122,6 +124,12 @@ pub use crate::roam_11kvr::CountryPolicy;
 pub use crate::roam_11kvr::RoamConfig;
 pub use crate::roam_11kvr::ScanConfig;
 pub use crate::roam_11kvr::ScanType;
+
+#[cfg(feature = "smartconfig")]
+pub use crate::smartconfig::{
+    crc8_maxim, SmartConfigAckPacket, SmartConfigDecoder, SmartConfigError, SmartConfigProtocol,
+    SmartConfigResult, SmartConfigRxFrame,
+};
 
 pub use crate::regs::WifiPhyRate;
 

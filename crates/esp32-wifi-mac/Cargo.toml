@@ -18,6 +18,7 @@ embassy-net = ["dep:embassy-net-driver"]
 enterprise-eap = ["dep:esp32-eap"]
 esp-now = []
 legacy-crypto = ["esp32-wpa2/legacy-crypto"]
+smartconfig = []
 wapi = ["esp32-wpa2/wapi"]
 wps-dpp = ["esp32-wpa2/wps-dpp"]
 
