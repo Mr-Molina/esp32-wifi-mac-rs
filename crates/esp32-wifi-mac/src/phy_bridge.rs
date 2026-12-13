@@ -475,6 +475,10 @@ static MOCK_LOW_RATE_ENABLED: AtomicBool = AtomicBool::new(false);
 static MOCK_PWCTRL_BG_CALLS: AtomicU32 = AtomicU32::new(0);
 #[cfg(not(target_arch = "xtensa"))]
 static MOCK_BANDWIDTH: AtomicU8 = AtomicU8::new(WifiBandwidth::Ht20 as u8);
+#[cfg(not(target_arch = "xtensa"))]
+static MOCK_LAST_CAL_MODE: AtomicU8 = AtomicU8::new(u8::MAX);
+#[cfg(not(target_arch = "xtensa"))]
+static MOCK_CAL_CHECK_FAIL: AtomicBool = AtomicBool::new(false);
 
 #[cfg(not(target_arch = "xtensa"))]
 /// Snapshot of the host-side PHY mock state for test inspection.
@@ -498,12 +502,20 @@ pub struct HostPhyMockState {
     pub pwctrl_bg_calls: u32,
     /// Configured 802.11n channel bandwidth (`Ht20` / `Ht40`).
     pub bandwidth: WifiBandwidth,
+    /// Most recent `PhyCalMode` passed to `register_chipv7_phy` / session init.
+    pub last_cal_mode: Option<PhyCalMode>,
 }
 
 #[cfg(not(target_arch = "xtensa"))]
 /// Captures a snapshot of the host mock PHY state.
 #[must_use]
 pub fn host_mock_snapshot() -> HostPhyMockState {
+    let last_cal_mode = match MOCK_LAST_CAL_MODE.load(Ordering::SeqCst) {
+        0 => Some(PhyCalMode::Partial),
+        1 => Some(PhyCalMode::None),
+        2 => Some(PhyCalMode::Full),
+        _ => None,
+    };
     HostPhyMockState {
         channel: MOCK_CHANNEL.load(Ordering::SeqCst),
         agc_enabled: MOCK_AGC_ENABLED.load(Ordering::SeqCst),
@@ -514,6 +526,7 @@ pub fn host_mock_snapshot() -> HostPhyMockState {
         low_rate_disabled: MOCK_LOW_RATE_DISABLED.load(Ordering::SeqCst),
         pwctrl_bg_calls: MOCK_PWCTRL_BG_CALLS.load(Ordering::SeqCst),
         bandwidth: WifiBandwidth::from_u8(MOCK_BANDWIDTH.load(Ordering::SeqCst)),
+        last_cal_mode,
     }
 }
 
@@ -531,7 +544,16 @@ pub fn host_mock_reset() {
     MOCK_LOW_RATE_ENABLED.store(false, Ordering::SeqCst);
     MOCK_PWCTRL_BG_CALLS.store(0, Ordering::SeqCst);
     MOCK_BANDWIDTH.store(WifiBandwidth::Ht20 as u8, Ordering::SeqCst);
+    MOCK_LAST_CAL_MODE.store(u8::MAX, Ordering::SeqCst);
+    MOCK_CAL_CHECK_FAIL.store(false, Ordering::SeqCst);
     ACTIVE_REG_DOMAIN.store(RegulatoryDomain::Etsi as u8, Ordering::SeqCst);
+}
+
+#[cfg(not(target_arch = "xtensa"))]
+/// Configures whether the next host `PhyCalMode::Partial` check simulates
+/// `ESP_CAL_DATA_CHECK_FAIL` and falls back to `PhyCalMode::Full`.
+pub fn host_mock_set_cal_check_fail(fail: bool) {
+    MOCK_CAL_CHECK_FAIL.store(fail, Ordering::SeqCst);
 }
 
 #[cfg(not(target_arch = "xtensa"))]
@@ -578,6 +600,22 @@ extern "C" {
     fn coex_bt_high_prio();
 }
 
+/// Total buffer length reserved for persisted PHY calibration payloads
+/// (`24`-byte header + `1904`-byte `esp_phy_calibration_data_t`).
+pub const PHY_CAL_DATA_LEN: usize = 1928;
+
+/// Calibration mode passed to `libphy`'s `register_chipv7_phy`.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhyCalMode {
+    /// Partial RF calibration using previously stored calibration data.
+    Partial = 0,
+    /// Skip RF calibration (e.g. deep-sleep wakeup).
+    None = 1,
+    /// Full RF calibration, regenerating all calibration tables.
+    Full = 2,
+}
+
 /// Optional persistent storage hook for ESP32 RF calibration data
 /// (`GAP-18`), allowing cold boots to skip full RF calibration when cached
 /// calibration bytes are available.
@@ -591,31 +629,193 @@ pub trait PhyCalibrationStore {
 }
 
 #[cfg(target_arch = "xtensa")]
+const PHY_INIT_DATA_DEFAULT: esp_wifi_sys_esp32::include::esp_phy_init_data_t =
+    esp_wifi_sys_esp32::include::esp_phy_init_data_t {
+        params: [
+            3, 3, 0x05, 0x09, 0x06, 0x05, 0x03, 0x06, 0x05, 0x04, 0x06, 0x04, 0x05, 0x00, 0x00,
+            0x00, 0x00, 0x05, 0x09, 0x06, 0x05, 0x03, 0x06, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0xfc, 0xfc, 0xfe, 0xf0, 0xf0, 0xf0, 0xe0, 0xe0, 0xe0, 0x18, 0x18,
+            0x18, 80, 72, 66, 60, 56, 52, 0, 1, 1, 2, 2, 3, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0,
+        ],
+    };
+
+#[cfg(target_arch = "xtensa")]
+const CAL_STRUCT_LEN: usize =
+    core::mem::size_of::<esp_wifi_sys_esp32::include::esp_phy_calibration_data_t>();
+
+#[cfg(target_arch = "xtensa")]
+fn cal_data_from_bytes(buf: &[u8]) -> esp_wifi_sys_esp32::include::esp_phy_calibration_data_t {
+    let mut out = esp_wifi_sys_esp32::include::esp_phy_calibration_data_t {
+        version: [0; 4],
+        mac: [0; 6],
+        opaque: [0; 1894],
+    };
+    if buf.len() >= CAL_STRUCT_LEN {
+        out.version.copy_from_slice(&buf[0..4]);
+        out.mac.copy_from_slice(&buf[4..10]);
+        out.opaque.copy_from_slice(&buf[10..1904]);
+    }
+    out
+}
+
+#[cfg(target_arch = "xtensa")]
+fn cal_data_to_bytes(
+    cal: &esp_wifi_sys_esp32::include::esp_phy_calibration_data_t,
+    out: &mut [u8; PHY_CAL_DATA_LEN],
+) {
+    out[0..4].copy_from_slice(&cal.version);
+    out[4..10].copy_from_slice(&cal.mac);
+    out[10..1904].copy_from_slice(&cal.opaque);
+}
+
 /// RAII session guard for active Xtensa PHY and PHY clock initialization.
 ///
 /// Dropping this session automatically disables PHY and PHY clocks in reverse
 /// initialization order via `esp_phy` RAII guards; out-of-band shutdown is
 /// intentionally disallowed.
 pub struct XtensaPhySession {
+    #[cfg(target_arch = "xtensa")]
     _init_guard: esp_phy::PhyInitGuard<'static>,
+    #[cfg(target_arch = "xtensa")]
     _clock_guard: esp_phy::PhyClockGuard<'static>,
+    #[cfg(not(target_arch = "xtensa"))]
+    _host_marker: (),
 }
 
-#[cfg(target_arch = "xtensa")]
 impl XtensaPhySession {
     /// Initializes PHY and PHY clocks using an optional
     /// [`PhyCalibrationStore`] hook, returning an RAII session token.
+    ///
+    /// When `force_full` is `false` and `store.load` yields valid calibration
+    /// data, `PhyCalMode::Partial` is attempted first; if the store is empty
+    /// or `register_chipv7_phy` reports `ESP_CAL_DATA_CHECK_FAIL`, calibration
+    /// falls back to `PhyCalMode::Full` and persists the new bytes via
+    /// `store.save`.
     #[inline]
-    pub fn new_with_cal_store<S: PhyCalibrationStore>(_store: &mut S) -> Self {
-        Self::new()
+    pub fn new_with_cal_store<S: PhyCalibrationStore>(store: &mut S, force_full: bool) -> Self {
+        #[cfg(not(target_arch = "xtensa"))]
+        {
+            let mut cal_buf = [0u8; PHY_CAL_DATA_LEN];
+            let loaded = if force_full {
+                None
+            } else {
+                store.load(&mut cal_buf).filter(|&len| len > 0)
+            };
+
+            let check_failed = MOCK_CAL_CHECK_FAIL.swap(false, Ordering::SeqCst);
+            if loaded.is_some() && !check_failed {
+                MOCK_LAST_CAL_MODE.store(PhyCalMode::Partial as u8, Ordering::SeqCst);
+            } else {
+                MOCK_LAST_CAL_MODE.store(PhyCalMode::Full as u8, Ordering::SeqCst);
+                cal_buf[0..4].copy_from_slice(&[0xC4, 0x1B, 0xA7, 0x01]);
+                store.save(&cal_buf);
+            }
+
+            MOCK_PHY_ENABLED.store(true, Ordering::SeqCst);
+            PHY_SESSION_ACTIVE.store(true, Ordering::Release);
+            Self { _host_marker: () }
+        }
+
+        #[cfg(target_arch = "xtensa")]
+        {
+            let _ = core::hint::black_box(esp_wifi_sys_esp32::force_rf_clock_link());
+            Self::enable_dport_wifi_clocks();
+            let clock_guard = esp_phy::enable_phy_clock();
+
+            let mut cal_buf = [0u8; PHY_CAL_DATA_LEN];
+            let loaded_len = if force_full {
+                None
+            } else {
+                store
+                    .load(&mut cal_buf)
+                    .filter(|&len| len >= CAL_STRUCT_LEN)
+            };
+
+            let init_guard = if loaded_len.is_some() {
+                let mut raw_1904 = [0u8; CAL_STRUCT_LEN];
+                raw_1904.copy_from_slice(&cal_buf[..CAL_STRUCT_LEN]);
+                let set_ok = esp_phy::set_phy_calibration_data(&raw_1904).is_ok();
+                let guard = esp_phy::enable_phy();
+
+                let mut cal_struct = cal_data_from_bytes(&cal_buf);
+                let check_failed = if set_ok {
+                    matches!(
+                        esp_phy::last_calibration_result(),
+                        Some(esp_phy::CalibrationResult::DataCheckFailed)
+                    )
+                } else {
+                    let res = with_mmio_rmw_lock(|| {
+                        // JUSTIFICATION: Calls `libphy.a` `register_chipv7_phy`
+                        // with validated `esp_phy_calibration_data_t` and `PhyCalMode`.
+                        // SAFETY: `PHY_INIT_DATA_DEFAULT` and `cal_struct` are valid,
+                        // aligned structs; call is serialized under `with_mmio_rmw_lock`.
+                        unsafe {
+                            esp_wifi_sys_esp32::include::register_chipv7_phy(
+                                &PHY_INIT_DATA_DEFAULT,
+                                &mut cal_struct,
+                                PhyCalMode::Partial
+                                    as esp_wifi_sys_esp32::include::esp_phy_calibration_mode_t,
+                            )
+                        }
+                    });
+                    res == esp_wifi_sys_esp32::include::ESP_CAL_DATA_CHECK_FAIL as i32
+                };
+
+                if check_failed {
+                    let mut fresh = cal_data_from_bytes(&[]);
+                    with_mmio_rmw_lock(|| {
+                        // JUSTIFICATION: Fallback to `PhyCalMode::Full` when cached
+                        // calibration data fails checksum/version validation.
+                        // SAFETY: `PHY_INIT_DATA_DEFAULT` and `fresh` are valid structs;
+                        // call is serialized under `with_mmio_rmw_lock`.
+                        unsafe {
+                            esp_wifi_sys_esp32::include::register_chipv7_phy(
+                                &PHY_INIT_DATA_DEFAULT,
+                                &mut fresh,
+                                PhyCalMode::Full
+                                    as esp_wifi_sys_esp32::include::esp_phy_calibration_mode_t,
+                            );
+                        }
+                    });
+                    cal_data_to_bytes(&fresh, &mut cal_buf);
+                    store.save(&cal_buf);
+                }
+                guard
+            } else {
+                let guard = esp_phy::enable_phy();
+                let mut fresh = cal_data_from_bytes(&[]);
+                with_mmio_rmw_lock(|| {
+                    // JUSTIFICATION: Performs full RF calibration via `libphy.a`
+                    // `register_chipv7_phy` on cold boot or forced recalibration.
+                    // SAFETY: `PHY_INIT_DATA_DEFAULT` and `fresh` are valid structs;
+                    // call is serialized under `with_mmio_rmw_lock`.
+                    unsafe {
+                        esp_wifi_sys_esp32::include::register_chipv7_phy(
+                            &PHY_INIT_DATA_DEFAULT,
+                            &mut fresh,
+                            PhyCalMode::Full
+                                as esp_wifi_sys_esp32::include::esp_phy_calibration_mode_t,
+                        );
+                    }
+                });
+                cal_data_to_bytes(&fresh, &mut cal_buf);
+                store.save(&cal_buf);
+                guard
+            };
+
+            PHY_SESSION_ACTIVE.store(true, Ordering::Release);
+            Self {
+                _init_guard: init_guard,
+                _clock_guard: clock_guard,
+            }
+        }
     }
 
-    /// Initializes PHY and PHY clocks, returning an RAII session token.
-    #[inline]
-    #[must_use]
-    pub fn new() -> Self {
-        let _ = core::hint::black_box(esp_wifi_sys_esp32::force_rf_clock_link());
-
+    #[cfg(target_arch = "xtensa")]
+    fn enable_dport_wifi_clocks() {
         with_mmio_rmw_lock(|| {
             // JUSTIFICATION: DPORT Wi-Fi and Bluetooth common clock gating
             // requires volatile MMIO read-modify-write under ECO 3.10 lock.
@@ -632,14 +832,31 @@ impl XtensaPhySession {
                 core::arch::asm!("memw", options(nostack, preserves_flags));
             }
         });
+    }
 
-        let clock_guard = esp_phy::enable_phy_clock();
-        let init_guard = esp_phy::enable_phy();
-        PHY_SESSION_ACTIVE.store(true, Ordering::Release);
+    /// Initializes PHY and PHY clocks, returning an RAII session token.
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        #[cfg(not(target_arch = "xtensa"))]
+        {
+            MOCK_PHY_ENABLED.store(true, Ordering::SeqCst);
+            PHY_SESSION_ACTIVE.store(true, Ordering::Release);
+            Self { _host_marker: () }
+        }
+        #[cfg(target_arch = "xtensa")]
+        {
+            let _ = core::hint::black_box(esp_wifi_sys_esp32::force_rf_clock_link());
+            Self::enable_dport_wifi_clocks();
 
-        Self {
-            _init_guard: init_guard,
-            _clock_guard: clock_guard,
+            let clock_guard = esp_phy::enable_phy_clock();
+            let init_guard = esp_phy::enable_phy();
+            PHY_SESSION_ACTIVE.store(true, Ordering::Release);
+
+            Self {
+                _init_guard: init_guard,
+                _clock_guard: clock_guard,
+            }
         }
     }
 
@@ -651,14 +868,16 @@ impl XtensaPhySession {
     }
 }
 
-#[cfg(target_arch = "xtensa")]
 impl Drop for XtensaPhySession {
     fn drop(&mut self) {
+        #[cfg(not(target_arch = "xtensa"))]
+        {
+            MOCK_PHY_ENABLED.store(false, Ordering::SeqCst);
+        }
         PHY_SESSION_ACTIVE.store(false, Ordering::Release);
     }
 }
 
-#[cfg(target_arch = "xtensa")]
 impl Default for XtensaPhySession {
     fn default() -> Self {
         Self::new()
@@ -1255,6 +1474,110 @@ mod tests {
         set_bandwidth(WifiBandwidth::Ht20);
         assert_eq!(host_mock_snapshot().bandwidth, WifiBandwidth::Ht20);
 
+        host_mock_reset();
+    }
+
+    struct MockCalStore {
+        stored: Option<[u8; PHY_CAL_DATA_LEN]>,
+        load_calls: usize,
+        save_calls: usize,
+    }
+
+    impl MockCalStore {
+        fn empty() -> Self {
+            Self {
+                stored: None,
+                load_calls: 0,
+                save_calls: 0,
+            }
+        }
+
+        fn with_data(data: [u8; PHY_CAL_DATA_LEN]) -> Self {
+            Self {
+                stored: Some(data),
+                load_calls: 0,
+                save_calls: 0,
+            }
+        }
+    }
+
+    impl PhyCalibrationStore for MockCalStore {
+        fn load(&mut self, buf: &mut [u8]) -> Option<usize> {
+            self.load_calls += 1;
+            let data = self.stored?;
+            let n = buf.len().min(data.len());
+            buf[..n].copy_from_slice(&data[..n]);
+            Some(n)
+        }
+
+        fn save(&mut self, data: &[u8]) {
+            self.save_calls += 1;
+            let mut buf = [0u8; PHY_CAL_DATA_LEN];
+            let n = buf.len().min(data.len());
+            buf[..n].copy_from_slice(&data[..n]);
+            self.stored = Some(buf);
+        }
+    }
+
+    #[test]
+    fn phy_cal_store_cold_boot_runs_full_and_saves_once() {
+        let _guard = lock_host_phy();
+        host_mock_reset();
+
+        let mut store = MockCalStore::empty();
+        let session = XtensaPhySession::new_with_cal_store(&mut store, false);
+
+        assert_eq!(store.load_calls, 1);
+        assert_eq!(store.save_calls, 1);
+        assert!(store.stored.is_some());
+        assert_eq!(host_mock_snapshot().last_cal_mode, Some(PhyCalMode::Full));
+        assert!(is_phy_session_active());
+
+        drop(session);
+        assert!(!is_phy_session_active());
+        host_mock_reset();
+    }
+
+    #[test]
+    fn phy_cal_store_warm_boot_loads_and_runs_partial() {
+        let _guard = lock_host_phy();
+        host_mock_reset();
+
+        let mut seed = [0xA5u8; PHY_CAL_DATA_LEN];
+        seed[0..4].copy_from_slice(&[1, 2, 3, 4]);
+        let mut store = MockCalStore::with_data(seed);
+
+        let session = XtensaPhySession::new_with_cal_store(&mut store, false);
+
+        assert_eq!(store.load_calls, 1);
+        assert_eq!(store.save_calls, 0);
+        assert_eq!(
+            host_mock_snapshot().last_cal_mode,
+            Some(PhyCalMode::Partial)
+        );
+        assert!(is_phy_session_active());
+
+        drop(session);
+        host_mock_reset();
+    }
+
+    #[test]
+    fn phy_cal_store_corrupted_crc_falls_back_to_full_and_overwrites() {
+        let _guard = lock_host_phy();
+        host_mock_reset();
+
+        let seed = [0x5Au8; PHY_CAL_DATA_LEN];
+        let mut store = MockCalStore::with_data(seed);
+        host_mock_set_cal_check_fail(true);
+
+        let session = XtensaPhySession::new_with_cal_store(&mut store, false);
+
+        assert_eq!(store.load_calls, 1);
+        assert_eq!(store.save_calls, 1);
+        assert_eq!(host_mock_snapshot().last_cal_mode, Some(PhyCalMode::Full));
+        assert_ne!(store.stored, Some(seed));
+
+        drop(session);
         host_mock_reset();
     }
 }

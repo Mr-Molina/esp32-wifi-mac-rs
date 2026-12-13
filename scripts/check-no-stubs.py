@@ -28,7 +28,6 @@ class Finding:
 BASELINE_IDS: frozenset[str] = frozenset(
     {
         "STUB-01",  # phy_bridge.rs:696 set_bandwidth xtensa let _ = bw;
-        "STUB-02",  # phy_bridge.rs:441 new_with_cal_store(_store)
         "STUB-03",  # lmac_mmio.rs:380 non-xtensa read_reg -> let _ = addr; 0
         "STUB-04",  # lmac_mmio.rs:399 non-xtensa write_reg -> let _ = (addr, val);
         "STUB-05",  # coex.rs unwired from esp32-wifi-mac
@@ -112,7 +111,7 @@ def scan_ignored_stub_params(root: Path) -> list[Finding]:
     if phy_bridge.exists():
         lines = strip_test_tail(phy_bridge.read_text(encoding="utf-8").splitlines())
         for idx, line in enumerate(lines, start=1):
-            if "fn new_with_cal_store" in line and "_store" in line:
+            if "fn new_with_cal_store" in line and re.search(r"\b_store\b", line):
                 findings.append(
                     Finding(
                         id="STUB-02",
