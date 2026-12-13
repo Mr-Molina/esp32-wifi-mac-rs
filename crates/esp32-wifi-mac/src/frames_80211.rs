@@ -607,6 +607,43 @@ pub fn parse_addba_req(mpdu: &[u8]) -> Result<(u8, u16, u16, u16), FrameError> {
     Ok((dialog_token, ba_param_set, ba_timeout, start_seq))
 }
 
+/// Parses an 802.11 BlockAckReq (`BAR`, Control subtype 8) frame.
+///
+/// Returns `(tid, start_seq)`.
+pub fn parse_bar(mpdu: &[u8]) -> Result<(u8, u16), FrameError> {
+    if mpdu.len() < 20 {
+        return Err(FrameError::MalformedHeader);
+    }
+    let fc0 = mpdu[0];
+    let frame_type = (fc0 >> 2) & 0x03;
+    let subtype = (fc0 >> 4) & 0x0F;
+    if frame_type != 1 || subtype != 8 {
+        return Err(FrameError::UnsupportedSubtype);
+    }
+    let bar_ctrl = u16::from_le_bytes([mpdu[16], mpdu[17]]);
+    let tid = ((bar_ctrl >> 12) & 0x0F) as u8;
+    let start_seq = u16::from_le_bytes([mpdu[18], mpdu[19]]) >> 4;
+    Ok((tid, start_seq))
+}
+
+/// Parses a DELBA Action frame (Category 3, Action 2).
+///
+/// Returns `(tid, initiator, reason_code)`.
+pub fn parse_delba(mpdu: &[u8]) -> Result<(u8, bool, u16), FrameError> {
+    let (subtype, body_off) = validate_mgmt_header(mpdu, 6)?;
+    if subtype != 0x0D {
+        return Err(FrameError::UnsupportedSubtype);
+    }
+    if mpdu[body_off] != 3 || mpdu[body_off + 1] != 2 {
+        return Err(FrameError::UnsupportedSubtype);
+    }
+    let delba_param = u16::from_le_bytes([mpdu[body_off + 2], mpdu[body_off + 3]]);
+    let initiator = (delba_param & (1 << 11)) != 0;
+    let tid = ((delba_param >> 12) & 0x0F) as u8;
+    let reason = u16::from_le_bytes([mpdu[body_off + 4], mpdu[body_off + 5]]);
+    Ok((tid, initiator, reason))
+}
+
 /// Extended Supported Rates IE (Tag 50): 24, 36, 48, 54 Mbps.
 pub const EXT_SUPPORTED_RATES_IE: [u8; 6] = [0x32, 0x04, 0x30, 0x48, 0x60, 0x6C];
 
@@ -908,6 +945,39 @@ pub fn build_addba_resp(
     let ba_param_set = (tid_param_set & 0x003C) | 0x0002 | ((buf_size & 0x03FF) << 6);
     out[29..31].copy_from_slice(&ba_param_set.to_le_bytes());
     out[31..33].copy_from_slice(&[0x00, 0x00]); // BA Timeout = 0
+    Ok(TOTAL_LEN)
+}
+
+/// Builds a DELBA Action frame (Block Ack teardown).
+#[allow(clippy::too_many_arguments)]
+pub fn build_delba(
+    out: &mut [u8],
+    da: [u8; 6],
+    sa: [u8; 6],
+    bssid: [u8; 6],
+    tid: u8,
+    initiator: bool,
+    reason: u16,
+    seq: u16,
+) -> Result<usize, FrameError> {
+    const TOTAL_LEN: usize = 24 + 6;
+    if out.len() < TOTAL_LEN {
+        return Err(FrameError::BufferTooSmall);
+    }
+    out[0] = 0xD0;
+    out[1] = 0x00;
+    out[2] = 0x00;
+    out[3] = 0x00;
+    out[4..10].copy_from_slice(&da);
+    out[10..16].copy_from_slice(&sa);
+    out[16..22].copy_from_slice(&bssid);
+    out[22..24].copy_from_slice(&((seq & 0x0FFF) << 4).to_le_bytes());
+
+    out[24] = 3; // Block ACK Category
+    out[25] = 2; // DELBA Action
+    let delba_param = (u16::from(tid & 0x0F) << 12) | if initiator { 1 << 11 } else { 0 };
+    out[26..28].copy_from_slice(&delba_param.to_le_bytes());
+    out[28..30].copy_from_slice(&reason.to_le_bytes());
     Ok(TOTAL_LEN)
 }
 

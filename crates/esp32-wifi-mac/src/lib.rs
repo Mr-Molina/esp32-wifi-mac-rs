@@ -4,6 +4,7 @@
 #![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
 
 pub mod ap_fsm;
+pub mod ba_reorder;
 pub mod chip_hal;
 pub mod coex;
 pub mod controller;
@@ -25,6 +26,11 @@ pub use crate::ap_fsm::ApMacCore;
 pub use crate::ap_fsm::ApStats;
 pub use crate::ap_fsm::ApTxSink;
 pub use crate::ap_fsm::MAX_AP_CLIENTS;
+
+pub use crate::ba_reorder::BaInsertResult;
+pub use crate::ba_reorder::CcmpReplayWindow64;
+pub use crate::ba_reorder::RxBaSession;
+pub use crate::ba_reorder::BA_STALL_TIMEOUT_MS;
 
 pub use crate::chip_hal::ChipFamily;
 pub use crate::chip_hal::ChipLmacProfile;

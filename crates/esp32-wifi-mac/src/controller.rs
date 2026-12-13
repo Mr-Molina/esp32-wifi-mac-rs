@@ -614,6 +614,20 @@ impl<B: WifiMmioBus> WifiController<B> {
                         crate::irq::WIFI_IRQ_NOTIFY.wake_vif_rx(VifId::Ap);
                         accepted = true;
                     }
+                    {
+                        let (_lmac, _tx_slot, ap) = tx.ap_sink_and_core();
+                        if let Some(ap) = ap {
+                            while !ap_rx_queue.is_full() {
+                                let Some(len) = ap.pop_ba_reordered_eth(ap_rx_queue.tail_buf_mut())
+                                else {
+                                    break;
+                                };
+                                ap_rx_queue.commit_tail(len);
+                                crate::irq::WIFI_IRQ_NOTIFY.wake_vif_rx(VifId::Ap);
+                                accepted = true;
+                            }
+                        }
+                    }
                 } else if let Some(spill_q) = spill.as_deref_mut() {
                     let eth_len = {
                         let (lmac, tx_slot, ap) = tx.ap_sink_and_core();
@@ -711,6 +725,33 @@ impl<B: WifiMmioBus> WifiController<B> {
                             } else {
                                 diag.rx_dropped_overflow =
                                     diag.rx_dropped_overflow.saturating_add(1);
+                            }
+                        }
+                        loop {
+                            let next_buf = if !sta_rx_queue.is_full() {
+                                sta_rx_queue.tail_buf_mut()
+                            } else if spill.is_some() {
+                                &mut spill_buf[..]
+                            } else {
+                                break;
+                            };
+                            let Some(rlen) = sta.pop_ba_reordered_eth(next_buf) else {
+                                break;
+                            };
+                            if !sta_rx_queue.is_full() {
+                                sta_rx_queue.commit_tail(rlen);
+                                crate::irq::WIFI_IRQ_NOTIFY.wake_vif_rx(VifId::Sta);
+                                diag.rx_eth_delivered = diag.rx_eth_delivered.saturating_add(1);
+                                accepted = true;
+                            } else if let Some(spill_q) = spill.as_deref_mut() {
+                                if spill_q.push(&spill_buf[..rlen]) {
+                                    diag.rx_eth_delivered = diag.rx_eth_delivered.saturating_add(1);
+                                    accepted = true;
+                                } else {
+                                    diag.rx_dropped_overflow =
+                                        diag.rx_dropped_overflow.saturating_add(1);
+                                    break;
+                                }
                             }
                         }
                     }
@@ -894,6 +935,13 @@ impl<B: WifiMmioBus> WifiController<B> {
                 tx_pending_active,
             };
             let tick_res = sta.poll_tick(now_ms, &mut sink);
+            while !self.sta_rx_queue.is_full() {
+                let Some(len) = sta.pop_ba_reordered_eth(self.sta_rx_queue.tail_buf_mut()) else {
+                    break;
+                };
+                self.sta_rx_queue.commit_tail(len);
+                crate::irq::WIFI_IRQ_NOTIFY.wake_vif_rx(VifId::Sta);
+            }
             if !tx.sta.is_connected() && !tx.tx_pending_idle() {
                 tx.cancel_pending_tx();
             }

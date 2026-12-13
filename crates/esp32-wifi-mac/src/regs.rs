@@ -310,6 +310,25 @@ pub const MAC_RX_REG_3284: u32 = 0x3FF7_3284;
 /// MAC RX configuration register 0x3288.
 pub const MAC_RX_REG_3288: u32 = 0x3FF7_3288;
 
+// --- Hardware RX BlockAck Scoreboard Registers (from libpp.a `hal_ampdu.o`) ---
+
+/// Maximum hardware RX BlockAck scoreboard slots (`0..8`).
+pub const MAC_RX_BA_MAX_SLOTS: u8 = 8;
+/// Byte stride between consecutive RX BA scoreboard slots (subtracted from base).
+pub const MAC_RX_BA_SLOT_STRIDE: u32 = 0x20;
+/// RX BA control register base (`0x3FF7_3250 - slot * 0x20`).
+pub const MAC_RX_BA_CTRL_BASE_REG: u32 = 0x3FF7_3250;
+/// RX BA TA upper 16 bits + VIF register base (`0x3FF7_3254 - slot * 0x20`).
+pub const MAC_RX_BA_TA_HI_VIF_BASE_REG: u32 = 0x3FF7_3254;
+/// RX BA TA lower 32 bits register base (`0x3FF7_3258 - slot * 0x20`).
+pub const MAC_RX_BA_TA_LO_BASE_REG: u32 = 0x3FF7_3258;
+/// RX BA window size `[19:13]` and SSN `[11:0]` register base (`0x3FF7_325C - slot * 0x20`).
+pub const MAC_RX_BA_WIN_SSN_BASE_REG: u32 = 0x3FF7_325C;
+/// RX BA scoreboard bitmap low word register base (`0x3FF7_3260 - slot * 0x20`).
+pub const MAC_RX_BA_BITMAP_LO_BASE_REG: u32 = 0x3FF7_3260;
+/// RX BA scoreboard bitmap high word register base (`0x3FF7_3264 - slot * 0x20`).
+pub const MAC_RX_BA_BITMAP_HI_BASE_REG: u32 = 0x3FF7_3264;
+
 // --- Interrupts, Clock, and Reset Registers ---
 
 /// Wi-Fi MAC primary interrupt enable register.

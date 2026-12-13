@@ -1473,6 +1473,55 @@ impl<B: WifiMmioBus> LmacHal<B> {
         }
     }
 
+    /// Programs or tears down a hardware RX BlockAck scoreboard slot (`0..8`)
+    /// matching `libpp.a` (`hal_agreement_add_rx_ba` / `hal_agreement_del_rx_ba`).
+    pub fn configure_hw_rx_ba_session(
+        &mut self,
+        slot: u8,
+        ta: [u8; 6],
+        tid: u8,
+        ssn: u16,
+        win_size: u8,
+        enable: bool,
+    ) -> Result<(), LmacError> {
+        if slot >= regs::MAC_RX_BA_MAX_SLOTS {
+            return Err(LmacError::InvalidParam);
+        }
+        let off = u32::from(slot) * regs::MAC_RX_BA_SLOT_STRIDE;
+        let ctrl_reg = regs::MAC_RX_BA_CTRL_BASE_REG - off;
+        let bm_lo_reg = regs::MAC_RX_BA_BITMAP_LO_BASE_REG - off;
+        let bm_hi_reg = regs::MAC_RX_BA_BITMAP_HI_BASE_REG - off;
+
+        if enable {
+            let ta_lo = u32::from_le_bytes([ta[0], ta[1], ta[2], ta[3]]);
+            let ta_hi = u32::from(ta[4]) | (u32::from(ta[5]) << 8);
+            let win_ssn = (u32::from(win_size & 0x7F) << 13) | u32::from(ssn & 0x0FFF);
+
+            self.bus
+                .write_reg(regs::MAC_RX_BA_TA_LO_BASE_REG - off, ta_lo);
+            self.bus
+                .write_reg(regs::MAC_RX_BA_TA_HI_VIF_BASE_REG - off, ta_hi);
+            self.bus
+                .write_reg(regs::MAC_RX_BA_WIN_SSN_BASE_REG - off, win_ssn);
+
+            let cur = self.bus.read_reg(ctrl_reg);
+            self.bus.write_reg(ctrl_reg, cur & 0x7FFF_FFFF);
+            self.bus.write_reg(bm_lo_reg, 0);
+            self.bus.write_reg(bm_hi_reg, 0);
+            let ctrl_val = (u32::from(tid & 0x0F) << 12) | 0xC000_0005;
+            self.bus.write_reg(ctrl_reg, ctrl_val);
+        } else {
+            let cur = self.bus.read_reg(ctrl_reg);
+            self.bus.write_reg(ctrl_reg, cur & 0x7FFF_FFFF);
+            self.bus.write_reg(bm_lo_reg, 0);
+            self.bus.write_reg(bm_hi_reg, 0);
+            let cur2 = self.bus.read_reg(ctrl_reg);
+            self.bus.write_reg(ctrl_reg, cur2 | 0x8000_0000);
+            self.bus.write_reg(ctrl_reg, 0);
+        }
+        Ok(())
+    }
+
     /// Sets the hardware BSSID filter address in slot 0 and enforces
     /// BSSID checking through the BSSID mask enable bit (bit 16 of
     /// `0x3FF7_3024`) and by clearing the promiscuous bypass (`0x110`).

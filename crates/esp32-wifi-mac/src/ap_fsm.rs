@@ -25,8 +25,13 @@ fn zeroize_bytes(buf: &mut [u8]) {
 use esp32_wpa2::ie::{gen_wpa_ie, WPA_CIPHER_CCMP, WPA_KEY_MGMT_PSK, WPA_PROTO_RSN};
 use esp32_wpa2::kdf::{pbkdf2_hmac_sha1, wpa_pmk_to_ptk, Ptk};
 
+use crate::ba_reorder::BaInsertResult;
+use crate::ba_reorder::CcmpReplayWindow64;
+use crate::ba_reorder::RxBaSession;
+use crate::ba_reorder::BA_STALL_TIMEOUT_MS;
 use crate::frames_80211::ap_eth_to_80211_data;
 use crate::frames_80211::ap_rx_80211_data_to_eth;
+use crate::frames_80211::build_addba_resp;
 use crate::frames_80211::build_ap_deauth;
 use crate::frames_80211::build_assoc_resp;
 use crate::frames_80211::build_beacon;
@@ -34,8 +39,11 @@ use crate::frames_80211::build_open_auth_resp;
 use crate::frames_80211::build_probe_resp;
 use crate::frames_80211::build_reassoc_resp;
 use crate::frames_80211::parse_80211_header;
+use crate::frames_80211::parse_addba_req;
 use crate::frames_80211::parse_assoc_req;
+use crate::frames_80211::parse_bar;
 use crate::frames_80211::parse_deauth_or_disassoc;
+use crate::frames_80211::parse_delba;
 use crate::frames_80211::parse_open_auth_req;
 use crate::frames_80211::parse_probe_req;
 use crate::frames_80211::FrameError;
@@ -282,6 +290,7 @@ struct ApClient {
     ptk: Ptk,
     tx_pn: u64,
     rx_pn: u64,
+    rx_replay_qos: [CcmpReplayWindow64; 16],
 }
 
 impl ApClient {
@@ -297,6 +306,7 @@ impl ApClient {
             ptk: Ptk::zeroed(),
             tx_pn: 1,
             rx_pn: 0,
+            rx_replay_qos: [CcmpReplayWindow64::new(); 16],
         }
     }
 }
@@ -317,6 +327,8 @@ pub struct ApMacCore {
     gtk_key_id: u8,
     group_tx_pn: u64,
     nonce_counter: u64,
+    rx_ba: RxBaSession<8>,
+    rx_ba_peer: Option<[u8; 6]>,
 }
 
 impl Drop for ApMacCore {
@@ -389,6 +401,8 @@ impl ApMacCore {
                 gtk_key_id: _,
                 group_tx_pn: _,
                 nonce_counter: _,
+                rx_ba: _,
+                rx_ba_peer: _,
             } = s;
         };
         // JUSTIFICATION: Initializing `ApMacCore` directly inside a
@@ -411,6 +425,8 @@ impl ApMacCore {
             core::ptr::addr_of_mut!((*ptr).gtk_key_id).write(1);
             core::ptr::addr_of_mut!((*ptr).group_tx_pn).write(1);
             core::ptr::addr_of_mut!((*ptr).nonce_counter).write(1);
+            core::ptr::addr_of_mut!((*ptr).rx_ba).write(RxBaSession::new());
+            core::ptr::addr_of_mut!((*ptr).rx_ba_peer).write(None);
             Ok(slot.assume_init_mut())
         }
     }
@@ -435,6 +451,8 @@ impl ApMacCore {
             gtk_key_id: 1,
             group_tx_pn: 1,
             nonce_counter: 1,
+            rx_ba: RxBaSession::new(),
+            rx_ba_peer: None,
         })
     }
 
@@ -476,6 +494,7 @@ impl ApMacCore {
     /// periodic Beacons every 100 ms (`Rate1mL`, `wait_ack = false`).
     pub fn poll_tick(&mut self, now_ms: u64, sink: &mut impl ApTxSink) {
         self.expire_idle_clients(now_ms);
+        self.rx_ba.flush_aged(now_ms, BA_STALL_TIMEOUT_MS);
 
         let should_beacon = match self.last_beacon_ms {
             None => true,
@@ -548,8 +567,22 @@ impl ApMacCore {
                 None
             }
             FrameType::Data => self.handle_data_frame(raw_mpdu, &parsed, now_ms, sink, eth_out),
+            FrameType::Control if parsed.subtype == 0x08 => {
+                if let Ok((tid, ssn)) = parse_bar(raw_mpdu) {
+                    if self.rx_ba_peer == Some(parsed.addr2) {
+                        self.rx_ba.on_bar(tid, ssn);
+                        return self.rx_ba.pop_ready(eth_out);
+                    }
+                }
+                None
+            }
             FrameType::Control | FrameType::Extension => None,
         }
+    }
+
+    /// Pops the next in-order Ethernet frame released from the SoftAP RX BlockAck reorder buffer.
+    pub fn pop_ba_reordered_eth(&mut self, eth_out: &mut [u8]) -> Option<usize> {
+        self.rx_ba.pop_ready(eth_out)
     }
 
     /// Validates and encapsulates `eth_frame` directly into `out_mpdu`,
@@ -725,6 +758,7 @@ impl ApMacCore {
             0x00 => self.handle_assoc_req(parsed, now_ms, sink, false),
             0x02 => self.handle_assoc_req(parsed, now_ms, sink, true),
             0x0A | 0x0C => self.handle_deauth_or_disassoc(raw_mpdu, parsed),
+            0x0D => self.handle_action_frame(raw_mpdu, parsed, now_ms, sink),
             _ => {}
         }
     }
@@ -1026,13 +1060,28 @@ impl ApMacCore {
             zeroize_bytes(&mut pt_buf[..pt_len]);
             return None;
         }
+        let qos_tid = if (parsed.subtype & 0x08) != 0 && raw_mpdu.len() >= 26 {
+            Some(raw_mpdu[24] & 0x0F)
+        } else {
+            None
+        };
         {
             let client = self.clients[slot_idx].as_mut()?;
-            if pn <= client.rx_pn {
-                zeroize_bytes(&mut pt_buf[..pt_len]);
-                return None;
+            match qos_tid {
+                Some(tid) => {
+                    if !client.rx_replay_qos[usize::from(tid & 0x0F)].check_and_accept(pn) {
+                        zeroize_bytes(&mut pt_buf[..pt_len]);
+                        return None;
+                    }
+                }
+                None => {
+                    if pn <= client.rx_pn {
+                        zeroize_bytes(&mut pt_buf[..pt_len]);
+                        return None;
+                    }
+                    client.rx_pn = pn;
+                }
             }
-            client.rx_pn = pn;
         }
 
         if pt_len < 8 || pt_buf[0..6] != LLC_SNAP_HDR {
@@ -1056,7 +1105,68 @@ impl ApMacCore {
             entry.last_seen_ms = now_ms;
         }
         self.last_activity_ms = now_ms;
+        if let Some(tid) = qos_tid {
+            if self.rx_ba.is_active()
+                && self.rx_ba_peer == Some(parsed.addr2)
+                && tid == self.rx_ba.tid()
+            {
+                return match self.rx_ba.insert_or_deliver(
+                    tid,
+                    parsed.seq_ctrl >> 4,
+                    &eth_out[..eth_len],
+                    now_ms,
+                ) {
+                    BaInsertResult::DeliverNow => Some(eth_len),
+                    BaInsertResult::Buffered | BaInsertResult::DropDuplicate => None,
+                };
+            }
+        }
         Some(eth_len)
+    }
+
+    fn handle_action_frame(
+        &mut self,
+        raw_mpdu: &[u8],
+        parsed: &crate::frames_80211::ParsedFrame<'_>,
+        _now_ms: u64,
+        sink: &mut impl ApTxSink,
+    ) {
+        if parsed.addr1 != self.config.ap_mac {
+            return;
+        }
+        if let Ok((dialog_token, tid_param_set, _, start_seq)) = parse_addba_req(raw_mpdu) {
+            let authorized = self
+                .clients
+                .iter()
+                .flatten()
+                .any(|c| c.mac == parsed.addr2 && c.state.is_associated());
+            if !authorized {
+                return;
+            }
+            let tid = ((tid_param_set >> 2) & 0x0F) as u8;
+            let req_win = ((tid_param_set >> 6) & 0x03FF).clamp(1, 8) as u8;
+            self.rx_ba.start(tid, start_seq, req_win);
+            self.rx_ba_peer = Some(parsed.addr2);
+            let seq = self.next_seq();
+            let mut buf = [0u8; 64];
+            if let Ok(len) = build_addba_resp(
+                &mut buf,
+                parsed.addr2,
+                self.config.ap_mac,
+                dialog_token,
+                tid_param_set,
+                0,
+                u16::from(req_win),
+                seq,
+            ) {
+                let _ = sink.send_mpdu(&buf[..len], WifiPhyRate::Rate6m, true);
+            }
+        } else if let Ok((tid, _initiator, _reason)) = parse_delba(raw_mpdu) {
+            if self.rx_ba_peer == Some(parsed.addr2) && tid == self.rx_ba.tid() {
+                self.rx_ba.stop();
+                self.rx_ba_peer = None;
+            }
+        }
     }
 
     fn append_rsn_ie_if_wpa2(
@@ -1288,6 +1398,7 @@ impl ApMacCore {
                     client.state = ApClientState::Authorized;
                     client.tx_pn = 1;
                     client.rx_pn = 0;
+                    client.rx_replay_qos.fill(CcmpReplayWindow64::new());
                     client.last_seen_ms = now_ms;
                 }
                 self.last_activity_ms = now_ms;
