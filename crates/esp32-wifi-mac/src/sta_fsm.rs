@@ -66,6 +66,8 @@ use crate::rate_ctrl::next_sta_data_fallback_rate_clamped;
 use crate::rate_ctrl::RateController;
 use crate::regs::WifiPhyRate;
 use core::fmt;
+#[cfg(feature = "enterprise-eap")]
+use esp32_eap::{EapClient, EapClientConfig};
 use esp32_wpa2::crypto::hash::ct_eq;
 use esp32_wpa2::crypto::hash::sha256_vector;
 use esp32_wpa2::handshake::HandshakeError;
@@ -80,6 +82,8 @@ use esp32_wpa2::ie::WPA_CIPHER_AES_128_CMAC;
 use esp32_wpa2::ie::WPA_CIPHER_CCMP;
 use esp32_wpa2::ie::WPA_KEY_MGMT_FT_SAE;
 use esp32_wpa2::ie::WPA_KEY_MGMT_IEEE8021X;
+use esp32_wpa2::ie::WPA_KEY_MGMT_IEEE8021X_SHA256;
+use esp32_wpa2::ie::WPA_KEY_MGMT_IEEE8021X_SUITE_B_192;
 use esp32_wpa2::ie::WPA_KEY_MGMT_NONE;
 use esp32_wpa2::ie::WPA_KEY_MGMT_OWE;
 use esp32_wpa2::ie::WPA_KEY_MGMT_PSK;
@@ -96,6 +100,13 @@ use esp32_wpa2::sae::SaeConfirm;
 use esp32_wpa2::sae::SaeState;
 use esp32_wpa2::sae::SAE_GROUP_P256;
 use esp32_wpa2::sae::SAE_STATUS_ANTI_CLOGGING_TOKEN_REQUIRED;
+#[cfg(feature = "wapi")]
+use esp32_wpa2::wapi::{WaiAction, WapiKeyPair, WapiStaStateMachine, WAI_ETHERTYPE};
+#[cfg(feature = "wps-dpp")]
+use esp32_wpa2::wps_dpp::{
+    build_dpp_action_frame, build_wps_ie, parse_dpp_action_frame, DppConfigObject, DppEnrollee,
+    DppFrameType, WpsCredential, WpsEnrollee, WpsMode, WpsStep,
+};
 
 /// STA state machine errors.
 #[non_exhaustive]
@@ -224,7 +235,11 @@ impl StaAuthThreshold {
         let has_sae =
             (akm_mask & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE | WPA_KEY_MGMT_SAE_PK)) != 0;
         let has_owe = (akm_mask & WPA_KEY_MGMT_OWE) != 0;
-        let has_eap = (akm_mask & WPA_KEY_MGMT_IEEE8021X) != 0;
+        let has_eap = (akm_mask
+            & (WPA_KEY_MGMT_IEEE8021X
+                | WPA_KEY_MGMT_IEEE8021X_SHA256
+                | WPA_KEY_MGMT_IEEE8021X_SUITE_B_192))
+            != 0;
         match self {
             Self::Open => has_ccmp && (has_psk || has_sae || has_owe),
             Self::Wep | Self::WpaTkip => has_ccmp && (has_psk || has_sae),
@@ -574,6 +589,24 @@ pub struct StaMacCore {
     crypto_seed_ctr: u32,
     igtk: Option<IgtkState>,
     mgmt_rx_pn: u64,
+    #[cfg(feature = "enterprise-eap")]
+    eap_client: Option<EapClient>,
+    #[cfg(feature = "enterprise-eap")]
+    eap_authenticated: bool,
+    #[cfg(feature = "wps-dpp")]
+    wps_enrollee: Option<WpsEnrollee>,
+    #[cfg(feature = "wps-dpp")]
+    wps_credential: Option<WpsCredential>,
+    #[cfg(feature = "wps-dpp")]
+    dpp_enrollee: Option<DppEnrollee>,
+    #[cfg(feature = "wps-dpp")]
+    dpp_config: Option<DppConfigObject>,
+    #[cfg(feature = "wapi")]
+    wapi_sm: Option<WapiStaStateMachine>,
+    #[cfg(feature = "wapi")]
+    wapi_usk: Option<WapiKeyPair>,
+    #[cfg(feature = "wapi")]
+    wapi_msk: Option<WapiKeyPair>,
 }
 
 impl Drop for StaMacCore {
@@ -659,6 +692,24 @@ impl StaMacCore {
                 crypto_seed_ctr: _,
                 igtk: _,
                 mgmt_rx_pn: _,
+                #[cfg(feature = "enterprise-eap")]
+                    eap_client: _,
+                #[cfg(feature = "enterprise-eap")]
+                    eap_authenticated: _,
+                #[cfg(feature = "wps-dpp")]
+                    wps_enrollee: _,
+                #[cfg(feature = "wps-dpp")]
+                    wps_credential: _,
+                #[cfg(feature = "wps-dpp")]
+                    dpp_enrollee: _,
+                #[cfg(feature = "wps-dpp")]
+                    dpp_config: _,
+                #[cfg(feature = "wapi")]
+                    wapi_sm: _,
+                #[cfg(feature = "wapi")]
+                    wapi_usk: _,
+                #[cfg(feature = "wapi")]
+                    wapi_msk: _,
             } = s;
         };
 
@@ -748,6 +799,24 @@ impl StaMacCore {
             core::ptr::addr_of_mut!((*ptr).crypto_seed_ctr).write(1);
             core::ptr::addr_of_mut!((*ptr).igtk).write(None);
             core::ptr::addr_of_mut!((*ptr).mgmt_rx_pn).write(0);
+            #[cfg(feature = "enterprise-eap")]
+            {
+                core::ptr::addr_of_mut!((*ptr).eap_client).write(None);
+                core::ptr::addr_of_mut!((*ptr).eap_authenticated).write(false);
+            }
+            #[cfg(feature = "wps-dpp")]
+            {
+                core::ptr::addr_of_mut!((*ptr).wps_enrollee).write(None);
+                core::ptr::addr_of_mut!((*ptr).wps_credential).write(None);
+                core::ptr::addr_of_mut!((*ptr).dpp_enrollee).write(None);
+                core::ptr::addr_of_mut!((*ptr).dpp_config).write(None);
+            }
+            #[cfg(feature = "wapi")]
+            {
+                core::ptr::addr_of_mut!((*ptr).wapi_sm).write(None);
+                core::ptr::addr_of_mut!((*ptr).wapi_usk).write(None);
+                core::ptr::addr_of_mut!((*ptr).wapi_msk).write(None);
+            }
             slot.assume_init_mut()
         }
     }
@@ -824,6 +893,24 @@ impl StaMacCore {
             crypto_seed_ctr: 1,
             igtk: None,
             mgmt_rx_pn: 0,
+            #[cfg(feature = "enterprise-eap")]
+            eap_client: None,
+            #[cfg(feature = "enterprise-eap")]
+            eap_authenticated: false,
+            #[cfg(feature = "wps-dpp")]
+            wps_enrollee: None,
+            #[cfg(feature = "wps-dpp")]
+            wps_credential: None,
+            #[cfg(feature = "wps-dpp")]
+            dpp_enrollee: None,
+            #[cfg(feature = "wps-dpp")]
+            dpp_config: None,
+            #[cfg(feature = "wapi")]
+            wapi_sm: None,
+            #[cfg(feature = "wapi")]
+            wapi_usk: None,
+            #[cfg(feature = "wapi")]
+            wapi_msk: None,
         }
     }
 
@@ -1081,6 +1168,82 @@ impl StaMacCore {
     pub fn precompute_pmk(&mut self, config: &StaConnectConfig) -> Result<(), StaError> {
         self.apply_connect_config(*config)?;
         self.ensure_cached_pmk()
+    }
+
+    /// Configures 802.1X EAP-TLS/PEAP/TTLS credentials for Enterprise AKMs.
+    #[cfg(feature = "enterprise-eap")]
+    pub fn set_eap_config(&mut self, cfg: &EapClientConfig<'_>) {
+        self.eap_client = Some(EapClient::new(cfg));
+        self.eap_authenticated = false;
+    }
+
+    /// Arms a WPS Enrollee session (PBC or 8-digit PIN) for credential provisioning.
+    #[cfg(feature = "wps-dpp")]
+    pub fn start_wps(&mut self, mode: WpsMode, entropy: &[u8; 32]) -> Result<(), StaError> {
+        let uuid = [
+            entropy[0],
+            entropy[1],
+            entropy[2],
+            entropy[3],
+            entropy[4],
+            entropy[5],
+            entropy[6],
+            entropy[7],
+            entropy[8],
+            entropy[9],
+            entropy[10],
+            entropy[11],
+            entropy[12],
+            entropy[13],
+            entropy[14],
+            entropy[15],
+        ];
+        self.wps_enrollee = Some(
+            WpsEnrollee::new(mode, self.sta_mac, uuid, entropy)
+                .map_err(|_| StaError::InvalidConfig)?,
+        );
+        self.wps_credential = None;
+        Ok(())
+    }
+
+    /// Returns a `StaConnectConfig` built from the provisioned WPS credential, if any.
+    #[cfg(feature = "wps-dpp")]
+    pub fn wps_connect_config(&self) -> Option<StaConnectConfig> {
+        let cred = self.wps_credential?;
+        StaConnectConfig::from_slices(cred.ssid_bytes(), cred.key_bytes(), None, -90).ok()
+    }
+
+    /// Encodes a WPS Vendor-Specific IE for Probe Request / Association Request frames.
+    #[cfg(feature = "wps-dpp")]
+    pub fn build_wps_probe_ie(&self, is_assoc: bool, out: &mut [u8]) -> Result<usize, StaError> {
+        build_wps_ie(is_assoc, out).map_err(|_| StaError::BufferTooSmall)
+    }
+
+    /// Installs a DPP Enrollee state machine for Wi-Fi Easy Connect bootstrapping.
+    #[cfg(feature = "wps-dpp")]
+    pub fn set_dpp_enrollee(&mut self, enrollee: DppEnrollee) {
+        self.dpp_enrollee = Some(enrollee);
+        self.dpp_config = None;
+    }
+
+    /// Returns the received DPP Configuration Object, if provisioning completed.
+    #[cfg(feature = "wps-dpp")]
+    pub const fn dpp_config(&self) -> Option<DppConfigObject> {
+        self.dpp_config
+    }
+
+    /// Configures WAPI-PSK authentication (`EtherType 0x88B4`) for the target AP.
+    #[cfg(feature = "wapi")]
+    pub fn set_wapi_psk(&mut self, psk: &[u8], ap_mac: [u8; 6]) {
+        self.wapi_sm = Some(WapiStaStateMachine::from_psk(psk, self.sta_mac, ap_mac));
+        self.wapi_usk = None;
+        self.wapi_msk = None;
+    }
+
+    /// Returns the installed WAPI unicast key pair, if negotiated.
+    #[cfg(feature = "wapi")]
+    pub const fn wapi_unicast_key(&self) -> Option<WapiKeyPair> {
+        self.wapi_usk
     }
 
     /// Initiates connection sequence to a Wi-Fi network.
@@ -1793,7 +1956,30 @@ impl StaMacCore {
 
         let rsn_data = parse_rsn_ie(&candidate.ap_ie[..candidate.ap_ie_len]).ok();
         let ap_akms = rsn_data.map_or(WPA_KEY_MGMT_PSK, |d| d.key_mgmt);
-        let selected_akm = if self.config.passphrase_len == 0 && (ap_akms & WPA_KEY_MGMT_OWE) != 0 {
+        let eap_enabled = {
+            #[cfg(feature = "enterprise-eap")]
+            {
+                self.eap_client.is_some()
+            }
+            #[cfg(not(feature = "enterprise-eap"))]
+            {
+                false
+            }
+        };
+        let selected_akm = if (self.config.auth_threshold == StaAuthThreshold::Enterprise
+            || eap_enabled)
+            && (ap_akms & WPA_KEY_MGMT_IEEE8021X_SUITE_B_192) != 0
+        {
+            WPA_KEY_MGMT_IEEE8021X_SUITE_B_192
+        } else if (self.config.auth_threshold == StaAuthThreshold::Enterprise || eap_enabled)
+            && (ap_akms & WPA_KEY_MGMT_IEEE8021X_SHA256) != 0
+        {
+            WPA_KEY_MGMT_IEEE8021X_SHA256
+        } else if (self.config.auth_threshold == StaAuthThreshold::Enterprise || eap_enabled)
+            && (ap_akms & WPA_KEY_MGMT_IEEE8021X) != 0
+        {
+            WPA_KEY_MGMT_IEEE8021X
+        } else if self.config.passphrase_len == 0 && (ap_akms & WPA_KEY_MGMT_OWE) != 0 {
             WPA_KEY_MGMT_OWE
         } else if self.config.passphrase_len > 0 && (ap_akms & WPA_KEY_MGMT_SAE) != 0 {
             WPA_KEY_MGMT_SAE
@@ -2251,6 +2437,40 @@ impl StaMacCore {
                                     self.backoff_ms = 0;
                                 } else {
                                     self.state = StaState::FourWayWait;
+                                    #[cfg(feature = "enterprise-eap")]
+                                    if matches!(
+                                        self.active_key_mgmt,
+                                        WPA_KEY_MGMT_IEEE8021X
+                                            | WPA_KEY_MGMT_IEEE8021X_SHA256
+                                            | WPA_KEY_MGMT_IEEE8021X_SUITE_B_192
+                                    ) {
+                                        if let Some(ref eap) = self.eap_client {
+                                            let start = eap.start_eapol();
+                                            let seq = self.next_seq();
+                                            if let Ok(mpdu_len) =
+                                                eth_parts_to_80211_data_tid_with_key(
+                                                    &mut self.tx_buf,
+                                                    EthTxHeader {
+                                                        da: cand.bssid,
+                                                        sa: self.sta_mac,
+                                                        ethertype: [0x88, 0x8E],
+                                                    },
+                                                    &start,
+                                                    cand.bssid,
+                                                    seq,
+                                                    0,
+                                                    None,
+                                                )
+                                            {
+                                                let _ = sink.send_mpdu(
+                                                    &self.tx_buf[..mpdu_len],
+                                                    self.rate_ctrl.mgmt_rate(),
+                                                    true,
+                                                    now_ms,
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
                                 self.state_entered_ms = now_ms;
                                 self.last_tx_or_rx_ms = now_ms;
@@ -2313,6 +2533,88 @@ impl StaMacCore {
                                 self.handle_disconnection(now_ms, sink)?;
                             }
                         }
+                    }
+                }
+            }
+            // DPP Public Action frames (Category 4, Action 9, OUI 50:6F:9A, Type 0x1A)
+            #[cfg(feature = "wps-dpp")]
+            13 if parsed.addr1 == self.sta_mac
+                && parse_dpp_action_frame(parsed.payload).is_ok() =>
+            {
+                if let (Ok((ftype, payload)), Some(ref mut dpp)) = (
+                    parse_dpp_action_frame(parsed.payload),
+                    self.dpp_enrollee.as_mut(),
+                ) {
+                    let mut resp_payload = [0u8; 256];
+                    match ftype {
+                        DppFrameType::AuthRequest => {
+                            if let Ok(rlen) = dpp.handle_auth_req(payload, &mut resp_payload) {
+                                let mut action_body = [0u8; 264];
+                                if let Ok(blen) = build_dpp_action_frame(
+                                    DppFrameType::AuthResponse,
+                                    &resp_payload[..rlen],
+                                    &mut action_body,
+                                ) {
+                                    let seq = self.next_seq();
+                                    let total = 24 + blen;
+                                    if total <= self.tx_buf.len() {
+                                        self.tx_buf[0..2].copy_from_slice(&[0xD0, 0x00]);
+                                        self.tx_buf[2..4].copy_from_slice(&[0x00, 0x00]);
+                                        self.tx_buf[4..10].copy_from_slice(&parsed.addr2);
+                                        self.tx_buf[10..16].copy_from_slice(&self.sta_mac);
+                                        self.tx_buf[16..22].copy_from_slice(&parsed.addr2);
+                                        self.tx_buf[22..24]
+                                            .copy_from_slice(&(seq << 4).to_le_bytes());
+                                        self.tx_buf[24..total]
+                                            .copy_from_slice(&action_body[..blen]);
+                                        let _ = sink.send_mpdu(
+                                            &self.tx_buf[..total],
+                                            self.rate_ctrl.mgmt_rate(),
+                                            true,
+                                            now_ms,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        DppFrameType::AuthConfirm => {
+                            if dpp.handle_auth_confirm(payload).is_ok() {
+                                if let Ok(rlen) = dpp.build_config_req(&mut resp_payload) {
+                                    let mut action_body = [0u8; 264];
+                                    if let Ok(blen) = build_dpp_action_frame(
+                                        DppFrameType::ConfigRequest,
+                                        &resp_payload[..rlen],
+                                        &mut action_body,
+                                    ) {
+                                        let seq = self.next_seq();
+                                        let total = 24 + blen;
+                                        if total <= self.tx_buf.len() {
+                                            self.tx_buf[0..2].copy_from_slice(&[0xD0, 0x00]);
+                                            self.tx_buf[2..4].copy_from_slice(&[0x00, 0x00]);
+                                            self.tx_buf[4..10].copy_from_slice(&parsed.addr2);
+                                            self.tx_buf[10..16].copy_from_slice(&self.sta_mac);
+                                            self.tx_buf[16..22].copy_from_slice(&parsed.addr2);
+                                            self.tx_buf[22..24]
+                                                .copy_from_slice(&(seq << 4).to_le_bytes());
+                                            self.tx_buf[24..total]
+                                                .copy_from_slice(&action_body[..blen]);
+                                            let _ = sink.send_mpdu(
+                                                &self.tx_buf[..total],
+                                                self.rate_ctrl.mgmt_rate(),
+                                                true,
+                                                now_ms,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        DppFrameType::ConfigResponse => {
+                            if let Ok(cfg) = dpp.handle_config_resp(payload) {
+                                self.dpp_config = Some(cfg);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -2688,6 +2990,51 @@ impl StaMacCore {
                 body,
                 ccmp,
             } => {
+                #[cfg(feature = "wapi")]
+                if ethertype == WAI_ETHERTYPE {
+                    if let Some(ref mut wapi) = self.wapi_sm {
+                        let mut sta_nonce = [0u8; 32];
+                        for chunk in sta_nonce.as_chunks_mut::<4>().0 {
+                            let r = sink.hw_random_u32().unwrap_or(0xA5A5_5A5A);
+                            chunk.copy_from_slice(&r.to_le_bytes());
+                        }
+                        let mut wai_out = [0u8; 256];
+                        if let Ok(act) = wapi.on_rx_wai(body, &sta_nonce, &mut wai_out) {
+                            match act {
+                                WaiAction::Ignore => {}
+                                WaiAction::SendWai(n) => {
+                                    let seq = self.next_seq();
+                                    let mpdu_len = eth_parts_to_80211_data_tid_with_key(
+                                        &mut self.tx_buf,
+                                        EthTxHeader {
+                                            da: bssid,
+                                            sa: self.sta_mac,
+                                            ethertype: WAI_ETHERTYPE,
+                                        },
+                                        &wai_out[..n],
+                                        bssid,
+                                        seq,
+                                        0,
+                                        None,
+                                    )?;
+                                    sink.send_mpdu(
+                                        &self.tx_buf[..mpdu_len],
+                                        self.rate_ctrl.mgmt_rate(),
+                                        true,
+                                        now_ms,
+                                    )?;
+                                }
+                                WaiAction::KeysInstalled { usk, msk } => {
+                                    self.wapi_usk = Some(usk);
+                                    self.wapi_msk = msk;
+                                    self.state = StaState::Connected;
+                                    self.backoff_ms = 0;
+                                }
+                            }
+                        }
+                    }
+                    return Ok(None);
+                }
                 // IEEE 802.1X controlled-port invariant: drop Ethernet data
                 // unless Connected with active PTK and verified CCMP.
                 if self.state != StaState::Connected
@@ -2760,6 +3107,134 @@ impl StaMacCore {
                 volatile_zeroize(&mut self.tx_buf[..eapol_start + eapol_len]);
             }
             return Err(StaError::Frame(FrameError::UnencryptedPayloadRejected));
+        }
+
+        #[cfg(feature = "enterprise-eap")]
+        if matches!(
+            self.active_key_mgmt,
+            WPA_KEY_MGMT_IEEE8021X
+                | WPA_KEY_MGMT_IEEE8021X_SHA256
+                | WPA_KEY_MGMT_IEEE8021X_SUITE_B_192
+        ) && !self.eap_authenticated
+        {
+            if let Some(ref mut eap) = self.eap_client {
+                let eapol_payload = if from_scratch {
+                    &self.tx_buf[eapol_start..eapol_start + eapol_len]
+                } else {
+                    &raw_mpdu[eapol_start..eapol_start + eapol_len]
+                };
+                // EAPOL-Key (type 3) only starts once MSK is derived; route type 0 (EAP-Packet) to EapClient.
+                if eapol_payload.get(1).copied() == Some(0) {
+                    let resp_opt = eap
+                        .handle_eapol(eapol_payload)
+                        .map_err(|_| StaError::InvalidConfig)?;
+                    if let Some(msk) = eap.msk() {
+                        let mut pmk = [0u8; 32];
+                        pmk.copy_from_slice(&msk[..32]);
+                        self.wpa.set_pmk(&pmk);
+                        volatile_zeroize(&mut pmk);
+                        self.eap_authenticated = true;
+                    }
+                    if from_scratch {
+                        volatile_zeroize(&mut self.tx_buf[..eapol_start + eapol_len]);
+                    }
+                    if let Some(resp) = resp_opt {
+                        let seq = self.next_seq();
+                        let mpdu_len = eth_parts_to_80211_data_tid_with_key(
+                            &mut self.tx_buf,
+                            EthTxHeader {
+                                da: bssid,
+                                sa: self.sta_mac,
+                                ethertype: [0x88, 0x8E],
+                            },
+                            &resp,
+                            bssid,
+                            seq,
+                            0,
+                            None,
+                        )?;
+                        sink.send_mpdu(
+                            &self.tx_buf[..mpdu_len],
+                            self.rate_ctrl.mgmt_rate(),
+                            true,
+                            now_ms,
+                        )?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
+        #[cfg(feature = "wps-dpp")]
+        if let Some(ref mut wps) = self.wps_enrollee {
+            let eapol_payload = if from_scratch {
+                &self.tx_buf[eapol_start..eapol_start + eapol_len]
+            } else {
+                &raw_mpdu[eapol_start..eapol_start + eapol_len]
+            };
+            // EAP-Packet (type 0) -> EAP-Request (code 1) carrying WSC TLV payload after 4B EAP + 1B type (+ 9B expanded header if type==254).
+            if eapol_payload.len() >= 9 && eapol_payload[1] == 0 && eapol_payload[4] == 1 {
+                let eap_id = eapol_payload[5];
+                let wsc_offset = if eapol_payload[8] == 254 && eapol_payload.len() >= 18 {
+                    18
+                } else {
+                    9
+                };
+                let mut wsc_out = [0u8; 512];
+                let step = if eapol_payload[8] == 1 {
+                    // EAP-Request/Identity -> send WSC M1
+                    wps.build_m1(&mut wsc_out)
+                        .map(WpsStep::SendMessage)
+                        .map_err(|_| StaError::InvalidConfig)?
+                } else {
+                    wps.handle_message(&eapol_payload[wsc_offset..], &mut wsc_out)
+                        .map_err(|_| StaError::InvalidConfig)?
+                };
+                let tx_len = match step {
+                    WpsStep::SendMessage(n) => n,
+                    WpsStep::Done { tx_len, credential } => {
+                        self.wps_credential = Some(credential);
+                        tx_len
+                    }
+                };
+                if from_scratch {
+                    volatile_zeroize(&mut self.tx_buf[..eapol_start + eapol_len]);
+                }
+                let eap_total = 14 + tx_len;
+                let mut eapol_frame = [0u8; 530];
+                eapol_frame[0] = 1; // EAPOL v1
+                eapol_frame[1] = 0; // EAP-Packet
+                eapol_frame[2..4].copy_from_slice(&(eap_total as u16).to_be_bytes());
+                eapol_frame[4] = 2; // EAP-Response
+                eapol_frame[5] = eap_id;
+                eapol_frame[6..8].copy_from_slice(&(eap_total as u16).to_be_bytes());
+                eapol_frame[8] = 254; // Expanded
+                eapol_frame[9..12].copy_from_slice(&[0x00, 0x37, 0x2A]);
+                eapol_frame[12..16].copy_from_slice(&1u32.to_be_bytes());
+                eapol_frame[16..18].copy_from_slice(&[0x04, 0x00]); // WSC_MSG
+                eapol_frame[18..18 + tx_len].copy_from_slice(&wsc_out[..tx_len]);
+                let seq = self.next_seq();
+                let mpdu_len = eth_parts_to_80211_data_tid_with_key(
+                    &mut self.tx_buf,
+                    EthTxHeader {
+                        da: bssid,
+                        sa: self.sta_mac,
+                        ethertype: [0x88, 0x8E],
+                    },
+                    &eapol_frame[..4 + eap_total],
+                    bssid,
+                    seq,
+                    0,
+                    None,
+                )?;
+                sink.send_mpdu(
+                    &self.tx_buf[..mpdu_len],
+                    self.rate_ctrl.mgmt_rate(),
+                    true,
+                    now_ms,
+                )?;
+                return Ok(());
+            }
         }
 
         let mut snonce = [0u8; 32];
@@ -4876,5 +5351,41 @@ mod tests {
         assert_eq!(seq_be_0, 0); // Independent per-TID 12-bit seq_num[8]
 
         crate::phy_bridge::host_mock_reset();
+    }
+
+    #[test]
+    fn test_enterprise_akm_threshold_allows_1_5_12() {
+        assert!(StaAuthThreshold::Enterprise.allows_rsn(WPA_KEY_MGMT_IEEE8021X, WPA_CIPHER_CCMP));
+        assert!(
+            StaAuthThreshold::Enterprise.allows_rsn(WPA_KEY_MGMT_IEEE8021X_SHA256, WPA_CIPHER_CCMP)
+        );
+        assert!(StaAuthThreshold::Enterprise
+            .allows_rsn(WPA_KEY_MGMT_IEEE8021X_SUITE_B_192, WPA_CIPHER_CCMP));
+        assert!(!StaAuthThreshold::Enterprise.allows_rsn(WPA_KEY_MGMT_PSK, WPA_CIPHER_CCMP));
+    }
+
+    #[cfg(all(feature = "enterprise-eap", feature = "wps-dpp", feature = "wapi"))]
+    #[test]
+    fn test_sta_fsm_enterprise_wps_dpp_wapi_hooks() {
+        let sta_mac = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+        let bssid = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02];
+        let mut fsm = StaMacCore::new(sta_mac);
+
+        let eap_cfg = EapClientConfig::default();
+        fsm.set_eap_config(&eap_cfg);
+        assert!(fsm.eap_client.is_some());
+
+        fsm.start_wps(WpsMode::Pbc, &[0x42; 32]).expect("start wps");
+        let mut ie_buf = [0u8; 32];
+        let ie_len = fsm.build_wps_probe_ie(false, &mut ie_buf).expect("wps ie");
+        assert!(ie_len >= 6);
+        assert_eq!(ie_buf[0], 0xDD);
+
+        let dpp = DppEnrollee::new(&[0x11; 32], &[0x22; 32]).expect("dpp");
+        fsm.set_dpp_enrollee(dpp);
+        assert!(fsm.dpp_config().is_none());
+
+        fsm.set_wapi_psk(b"wapi-test-psk", bssid);
+        assert!(fsm.wapi_unicast_key().is_none());
     }
 }

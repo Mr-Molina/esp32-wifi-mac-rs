@@ -1,0 +1,720 @@
+//! Pure-Rust `#![no_std]` WAPI (GB 15629.11): SMS4 block cipher, WPI-SMS4, and WAI (`0x88B4`).
+
+use crate::crypto::hash::{ct_eq, hmac_sha256_vector, sha256_vector, zeroize_bytes};
+
+/// WAI EtherType (`0x88B4`).
+pub const WAI_ETHERTYPE: [u8; 2] = [0x88, 0xB4];
+
+/// WAPI WIE (WAPI Information Element) ID.
+pub const IE_WAPI: u8 = 68;
+
+/// Errors returned by WAPI / SMS4 / WAI operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WapiError {
+    BufferTooSmall,
+    InvalidFrame,
+    InvalidLength,
+    MicMismatch,
+    InvalidState,
+    UnsupportedSubtype,
+}
+
+/// SMS4 S-box (GB/T 32907-2016).
+#[rustfmt::skip]
+const SMS4_SBOX: [u8; 256] = [
+    214, 144, 233, 254, 204, 225,  61, 183,  22, 182,  20, 194,  40, 251,  44,   5,
+     43, 103, 154, 118,  42, 190,   4, 195, 170,  68,  19,  38,  73, 134,   6, 153,
+    156,  66,  80, 244, 145, 239, 152, 122,  51,  84,  11,  67, 237, 207, 172,  98,
+    228, 179,  28, 169, 201,   8, 232, 149, 128, 223, 148, 250, 117, 143,  63, 166,
+     71,   7, 167, 252, 243, 115,  23, 186, 131,  89,  60,  25, 230, 133,  79, 168,
+    104, 107, 129, 178, 113, 100, 218, 139, 248, 235,  15,  75, 112,  86, 157,  53,
+     30,  36,  14,  94,  99,  88, 209, 162,  37,  34, 124,  59,   1,  33, 120, 135,
+    212,   0,  70,  87, 159, 211,  39,  82,  76,  54,   2, 231, 160, 196, 200, 158,
+    234, 191, 138, 210,  64, 199,  56, 181, 163, 247, 242, 206, 249,  97,  21, 161,
+    224, 174,  93, 164, 155,  52,  26,  85, 173, 147,  50,  48, 245, 140, 177, 227,
+     29, 246, 226,  46, 130, 102, 202,  96, 192,  41,  35, 171,  13,  83,  78, 111,
+    213, 219,  55,  69, 222, 253, 142,  47,   3, 255, 106, 114, 109, 108,  91,  81,
+    141,  27, 175, 146, 187, 221, 188, 127,  17, 217,  92,  65,  31,  16,  90, 216,
+     10, 193,  49, 136, 165, 205, 123, 189,  45, 116, 208,  18, 184, 229, 180, 176,
+    137, 105, 151,  74,  12, 150, 119, 126, 101, 185, 241,   9, 197, 110, 198, 132,
+     24, 240, 125, 236,  58, 220,  77,  32, 121, 238,  95,  62, 215, 203,  57,  72,
+];
+
+const SMS4_FK: [u32; 4] = [0xA3B1_BAC6, 0x56AA_3350, 0x677D_9197, 0xB270_22DC];
+
+#[inline]
+fn tau(a: u32) -> u32 {
+    let b = a.to_be_bytes();
+    u32::from_be_bytes([
+        SMS4_SBOX[usize::from(b[0])],
+        SMS4_SBOX[usize::from(b[1])],
+        SMS4_SBOX[usize::from(b[2])],
+        SMS4_SBOX[usize::from(b[3])],
+    ])
+}
+
+#[inline]
+fn l_linear(b: u32) -> u32 {
+    b ^ b.rotate_left(2) ^ b.rotate_left(10) ^ b.rotate_left(18) ^ b.rotate_left(24)
+}
+
+#[inline]
+fn l_key(b: u32) -> u32 {
+    b ^ b.rotate_left(13) ^ b.rotate_left(23)
+}
+
+#[inline]
+fn ck_word(i: usize) -> u32 {
+    let mut b = [0u8; 4];
+    for (j, slot) in b.iter_mut().enumerate() {
+        *slot = (((i * 4 + j) * 7) & 0xFF) as u8;
+    }
+    u32::from_be_bytes(b)
+}
+
+/// Expanded 32-round key schedule for the SMS4 128-bit block cipher.
+#[derive(Clone)]
+pub struct Sms4Key {
+    rk: [u32; 32],
+}
+
+impl Sms4Key {
+    /// Expands a 128-bit key into 32 round keys.
+    pub fn new(key: &[u8; 16]) -> Self {
+        let mut k = [0u32; 4];
+        for i in 0..4 {
+            let off = i * 4;
+            k[i] = u32::from_be_bytes([key[off], key[off + 1], key[off + 2], key[off + 3]])
+                ^ SMS4_FK[i];
+        }
+        let mut rk = [0u32; 32];
+        for (i, rk_slot) in rk.iter_mut().enumerate() {
+            let t = k[1] ^ k[2] ^ k[3] ^ ck_word(i);
+            let next = k[0] ^ l_key(tau(t));
+            *rk_slot = next;
+            k[0] = k[1];
+            k[1] = k[2];
+            k[2] = k[3];
+            k[3] = next;
+        }
+        Self { rk }
+    }
+
+    /// Encrypts a single 16-byte block.
+    pub fn encrypt_block(&self, block: &[u8; 16]) -> [u8; 16] {
+        self.crypt_block(block, false)
+    }
+
+    /// Decrypts a single 16-byte block.
+    pub fn decrypt_block(&self, block: &[u8; 16]) -> [u8; 16] {
+        self.crypt_block(block, true)
+    }
+
+    fn crypt_block(&self, block: &[u8; 16], reverse: bool) -> [u8; 16] {
+        let mut x = [
+            u32::from_be_bytes([block[0], block[1], block[2], block[3]]),
+            u32::from_be_bytes([block[4], block[5], block[6], block[7]]),
+            u32::from_be_bytes([block[8], block[9], block[10], block[11]]),
+            u32::from_be_bytes([block[12], block[13], block[14], block[15]]),
+        ];
+        for i in 0..32 {
+            let rk_i = if reverse { self.rk[31 - i] } else { self.rk[i] };
+            let t = x[1] ^ x[2] ^ x[3] ^ rk_i;
+            let next = x[0] ^ l_linear(tau(t));
+            x[0] = x[1];
+            x[1] = x[2];
+            x[2] = x[3];
+            x[3] = next;
+        }
+        let mut out = [0u8; 16];
+        for i in 0..4 {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&x[3 - i].to_be_bytes());
+        }
+        out
+    }
+}
+
+impl Drop for Sms4Key {
+    fn drop(&mut self) {
+        self.rk.fill(0);
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Computes a 16-byte SMS4 CBC-MAC over `aad` (padded to 16B) followed by `data` (padded to 16B).
+pub fn sms4_cbc_mac(mic_key: &[u8; 16], aad: &[u8], data: &[u8]) -> [u8; 16] {
+    let key = Sms4Key::new(mic_key);
+    let mut mac = [0u8; 16];
+
+    let mut feed_padded = |bytes: &[u8]| {
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let mut blk = [0u8; 16];
+            let take = (bytes.len() - offset).min(16);
+            blk[..take].copy_from_slice(&bytes[offset..offset + take]);
+            for i in 0..16 {
+                mac[i] ^= blk[i];
+            }
+            mac = key.encrypt_block(&mac);
+            offset += take;
+        }
+    };
+
+    feed_padded(aad);
+    feed_padded(data);
+    mac
+}
+
+/// Applies SMS4-OFB keystream starting from `iv` in-place on `buf`.
+pub fn sms4_ofb_crypt(enc_key: &[u8; 16], iv: &[u8; 16], buf: &mut [u8]) {
+    let key = Sms4Key::new(enc_key);
+    let mut state = *iv;
+    let mut offset = 0;
+    while offset < buf.len() {
+        state = key.encrypt_block(&state);
+        let take = (buf.len() - offset).min(16);
+        for i in 0..take {
+            buf[offset + i] ^= state[i];
+        }
+        offset += take;
+    }
+}
+
+/// Encapsulates a plaintext MPDU body using WPI-SMS4 (OFB + CBC-MAC).
+/// Output format: `[key_idx, 0x00, PN(16), encrypted(plaintext || mic(16))]`.
+pub fn wpi_sms4_encrypt(
+    enc_key: &[u8; 16],
+    mic_key: &[u8; 16],
+    key_idx: u8,
+    pn: &[u8; 16],
+    aad: &[u8],
+    plaintext: &[u8],
+    out: &mut [u8],
+) -> Result<usize, WapiError> {
+    let total = 18usize
+        .checked_add(plaintext.len())
+        .and_then(|n| n.checked_add(16))
+        .ok_or(WapiError::BufferTooSmall)?;
+    if out.len() < total {
+        return Err(WapiError::BufferTooSmall);
+    }
+
+    let mic = sms4_cbc_mac(mic_key, aad, plaintext);
+    out[0] = key_idx & 0x01;
+    out[1] = 0x00;
+    out[2..18].copy_from_slice(pn);
+    out[18..18 + plaintext.len()].copy_from_slice(plaintext);
+    out[18 + plaintext.len()..total].copy_from_slice(&mic);
+    sms4_ofb_crypt(enc_key, pn, &mut out[18..total]);
+    Ok(total)
+}
+
+/// Decapsulates a WPI-SMS4 protected MPDU payload.
+/// Returns `(key_idx, pn, plaintext_len)`.
+pub fn wpi_sms4_decrypt(
+    enc_key: &[u8; 16],
+    mic_key: &[u8; 16],
+    frame: &[u8],
+    aad: &[u8],
+    out: &mut [u8],
+) -> Result<(u8, [u8; 16], usize), WapiError> {
+    if frame.len() < 18 + 16 {
+        return Err(WapiError::InvalidLength);
+    }
+    let key_idx = frame[0] & 0x01;
+    let mut pn = [0u8; 16];
+    pn.copy_from_slice(&frame[2..18]);
+
+    let body_len = frame.len() - 18;
+    let plain_len = body_len - 16;
+    if out.len() < body_len {
+        return Err(WapiError::BufferTooSmall);
+    }
+    out[..body_len].copy_from_slice(&frame[18..]);
+    sms4_ofb_crypt(enc_key, &pn, &mut out[..body_len]);
+
+    let expected_mic = sms4_cbc_mac(mic_key, aad, &out[..plain_len]);
+    if !ct_eq(&out[plain_len..body_len], &expected_mic) {
+        zeroize_bytes(&mut out[..body_len]);
+        return Err(WapiError::MicMismatch);
+    }
+    Ok((key_idx, pn, plain_len))
+}
+
+/// WAI packet subtypes (GB 15629.11 §8.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WaiSubtype {
+    PreAuthStart = 1,
+    StaKeyRequest = 2,
+    AuthActive = 3,
+    AccessAuthReq = 4,
+    AccessAuthResp = 5,
+    CertAuthReq = 6,
+    CertAuthResp = 7,
+    UnicastKeyNegReq = 8,
+    UnicastKeyNegResp = 9,
+    UnicastKeyNegConfirm = 10,
+    MulticastKeyNotif = 11,
+    MulticastKeyResp = 12,
+}
+
+impl WaiSubtype {
+    pub fn from_u8(v: u8) -> Result<Self, WapiError> {
+        match v {
+            1 => Ok(Self::PreAuthStart),
+            2 => Ok(Self::StaKeyRequest),
+            3 => Ok(Self::AuthActive),
+            4 => Ok(Self::AccessAuthReq),
+            5 => Ok(Self::AccessAuthResp),
+            6 => Ok(Self::CertAuthReq),
+            7 => Ok(Self::CertAuthResp),
+            8 => Ok(Self::UnicastKeyNegReq),
+            9 => Ok(Self::UnicastKeyNegResp),
+            10 => Ok(Self::UnicastKeyNegConfirm),
+            11 => Ok(Self::MulticastKeyNotif),
+            12 => Ok(Self::MulticastKeyResp),
+            _ => Err(WapiError::UnsupportedSubtype),
+        }
+    }
+}
+
+/// Parsed WAI header (12 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaiHeader {
+    pub version: u16,
+    pub pkt_type: u8,
+    pub subtype: WaiSubtype,
+    pub reserved: u16,
+    pub length: u16,
+    pub pkt_seq: u16,
+    pub frag_seq: u8,
+    pub flags: u8,
+}
+
+/// Parses a WAI packet into its header and body slice.
+pub fn parse_wai_packet(data: &[u8]) -> Result<(WaiHeader, &[u8]), WapiError> {
+    if data.len() < 12 {
+        return Err(WapiError::InvalidLength);
+    }
+    let version = u16::from_be_bytes([data[0], data[1]]);
+    let pkt_type = data[2];
+    if version != 1 || pkt_type != 1 {
+        return Err(WapiError::InvalidFrame);
+    }
+    let subtype = WaiSubtype::from_u8(data[3])?;
+    let reserved = u16::from_be_bytes([data[4], data[5]]);
+    let length = u16::from_be_bytes([data[6], data[7]]);
+    let pkt_seq = u16::from_be_bytes([data[8], data[9]]);
+    let frag_seq = data[10];
+    let flags = data[11];
+    let total = usize::from(length);
+    if total < 12 || data.len() < total {
+        return Err(WapiError::InvalidLength);
+    }
+    Ok((
+        WaiHeader {
+            version,
+            pkt_type,
+            subtype,
+            reserved,
+            length,
+            pkt_seq,
+            frag_seq,
+            flags,
+        },
+        &data[12..total],
+    ))
+}
+
+/// Builds a WAI packet with the 12-byte header and `body`.
+pub fn build_wai_packet(
+    subtype: WaiSubtype,
+    pkt_seq: u16,
+    body: &[u8],
+    out: &mut [u8],
+) -> Result<usize, WapiError> {
+    let total = 12usize
+        .checked_add(body.len())
+        .ok_or(WapiError::BufferTooSmall)?;
+    if total > usize::from(u16::MAX) || out.len() < total {
+        return Err(WapiError::BufferTooSmall);
+    }
+    out[0..2].copy_from_slice(&1u16.to_be_bytes());
+    out[2] = 1;
+    out[3] = subtype as u8;
+    out[4..6].copy_from_slice(&0u16.to_be_bytes());
+    out[6..8].copy_from_slice(&(total as u16).to_be_bytes());
+    out[8..10].copy_from_slice(&pkt_seq.to_be_bytes());
+    out[10] = 0;
+    out[11] = 0;
+    out[12..total].copy_from_slice(body);
+    Ok(total)
+}
+
+/// WAPI authentication mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WapiAuthMode {
+    Psk,
+    Cert,
+}
+
+/// Installed WAPI unicast or multicast key pair (16B encryption + 16B integrity).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WapiKeyPair {
+    pub enc_key: [u8; 16],
+    pub mic_key: [u8; 16],
+    pub key_idx: u8,
+}
+
+/// Action returned by `WapiStaStateMachine::on_rx_wai`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaiAction {
+    Ignore,
+    SendWai(usize),
+    KeysInstalled {
+        usk: WapiKeyPair,
+        msk: Option<WapiKeyPair>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WapiState {
+    Init,
+    WaitUnicastReq,
+    WaitUnicastConfirm,
+    WaitMulticastNotif,
+    Connected,
+}
+
+/// KD-HMAC-SHA256 key derivation per GB 15629.11.
+pub fn wapi_kd_hmac_sha256(key: &[u8], label: &[u8], context: &[u8], out: &mut [u8]) {
+    let mut counter = 1u8;
+    let mut offset = 0;
+    let mut prev = [0u8; 32];
+    while offset < out.len() {
+        let block = if counter == 1 {
+            hmac_sha256_vector(key, &[label, context, &[counter]])
+        } else {
+            hmac_sha256_vector(key, &[&prev, label, context, &[counter]])
+        };
+        prev = block;
+        let take = (out.len() - offset).min(32);
+        out[offset..offset + take].copy_from_slice(&block[..take]);
+        offset += take;
+        counter = counter.wrapping_add(1);
+    }
+    zeroize_bytes(&mut prev);
+}
+
+/// Derives the 16-byte Base Key (BK) from a PSK passphrase using KD-HMAC-SHA256.
+pub fn wapi_derive_bk_psk(psk: &[u8]) -> [u8; 16] {
+    let mut bk = [0u8; 16];
+    wapi_kd_hmac_sha256(
+        psk,
+        b"preshared key expansion for authentication and key negotiation",
+        &[],
+        &mut bk,
+    );
+    bk
+}
+
+/// Pure-Rust WAPI STA supplicant state machine (PSK and Cert WAI key negotiation).
+pub struct WapiStaStateMachine {
+    mode: WapiAuthMode,
+    sta_mac: [u8; 6],
+    ap_mac: [u8; 6],
+    bk: [u8; 16],
+    bkaid: [u8; 16],
+    sta_challenge: [u8; 32],
+    ap_challenge: [u8; 32],
+    usk: Option<WapiKeyPair>,
+    msk: Option<WapiKeyPair>,
+    mck: [u8; 16],
+    pkt_seq: u16,
+    state: WapiState,
+}
+
+impl WapiStaStateMachine {
+    /// Creates a new WAPI STA state machine in PSK mode.
+    pub fn from_psk(psk: &[u8], sta_mac: [u8; 6], ap_mac: [u8; 6]) -> Self {
+        let bk = wapi_derive_bk_psk(psk);
+        let bkid_hash = sha256_vector(&[&bk, &ap_mac, &sta_mac]);
+        let mut bkaid = [0u8; 16];
+        bkaid.copy_from_slice(&bkid_hash[..16]);
+        Self {
+            mode: WapiAuthMode::Psk,
+            sta_mac,
+            ap_mac,
+            bk,
+            bkaid,
+            sta_challenge: [0u8; 32],
+            ap_challenge: [0u8; 32],
+            usk: None,
+            msk: None,
+            mck: [0u8; 16],
+            pkt_seq: 1,
+            state: WapiState::WaitUnicastReq,
+        }
+    }
+
+    /// Creates a new WAPI STA state machine in Certificate mode with a derived BK.
+    pub fn from_cert_bk(bk: [u8; 16], sta_mac: [u8; 6], ap_mac: [u8; 6]) -> Self {
+        let bkid_hash = sha256_vector(&[&bk, &ap_mac, &sta_mac]);
+        let mut bkaid = [0u8; 16];
+        bkaid.copy_from_slice(&bkid_hash[..16]);
+        Self {
+            mode: WapiAuthMode::Cert,
+            sta_mac,
+            ap_mac,
+            bk,
+            bkaid,
+            sta_challenge: [0u8; 32],
+            ap_challenge: [0u8; 32],
+            usk: None,
+            msk: None,
+            mck: [0u8; 16],
+            pkt_seq: 1,
+            state: WapiState::Init,
+        }
+    }
+
+    /// Returns the active authentication mode.
+    pub const fn mode(&self) -> WapiAuthMode {
+        self.mode
+    }
+
+    /// Returns the installed unicast key pair if negotiation succeeded.
+    pub const fn unicast_key(&self) -> Option<WapiKeyPair> {
+        self.usk
+    }
+
+    /// Returns the installed multicast key pair if received.
+    pub const fn multicast_key(&self) -> Option<WapiKeyPair> {
+        self.msk
+    }
+
+    /// Processes an incoming WAI frame (`EtherType 0x88B4` payload).
+    pub fn on_rx_wai(
+        &mut self,
+        wai_bytes: &[u8],
+        sta_nonce: &[u8; 32],
+        out: &mut [u8],
+    ) -> Result<WaiAction, WapiError> {
+        let (hdr, body) = parse_wai_packet(wai_bytes)?;
+        match hdr.subtype {
+            WaiSubtype::AuthActive => {
+                // Cert mode AuthActive -> send AccessAuthReq with STA nonce & BKID.
+                let mut req = [0u8; 54];
+                req[0] = 0x00; // flags
+                req[1..17].copy_from_slice(&self.bkaid);
+                req[17..49].copy_from_slice(sta_nonce);
+                req[49..54].copy_from_slice(&[0x00, 0x14, 0x72, 0x01, 0x00]); // WAI suite
+                self.sta_challenge = *sta_nonce;
+                let n = build_wai_packet(WaiSubtype::AccessAuthReq, self.next_seq(), &req, out)?;
+                self.state = WapiState::WaitUnicastReq;
+                Ok(WaiAction::SendWai(n))
+            }
+            WaiSubtype::AccessAuthResp => {
+                self.state = WapiState::WaitUnicastReq;
+                Ok(WaiAction::Ignore)
+            }
+            WaiSubtype::UnicastKeyNegReq => {
+                // Body: flags(1) + bkid(16) + usk_id(1) + addid(12) + ap_challenge(32)
+                if body.len() < 62 {
+                    return Err(WapiError::InvalidLength);
+                }
+                let mut bkid = [0u8; 16];
+                bkid.copy_from_slice(&body[1..17]);
+                if !ct_eq(&bkid, &self.bkaid) {
+                    return Err(WapiError::InvalidFrame);
+                }
+                let usk_id = body[17];
+                self.ap_challenge.copy_from_slice(&body[30..62]);
+                self.sta_challenge = *sta_nonce;
+
+                let mut ctx = [0u8; 12 + 32 + 32];
+                ctx[0..6].copy_from_slice(&self.ap_mac);
+                ctx[6..12].copy_from_slice(&self.sta_mac);
+                ctx[12..44].copy_from_slice(&self.ap_challenge);
+                ctx[44..76].copy_from_slice(&self.sta_challenge);
+
+                let mut derived = [0u8; 96];
+                wapi_kd_hmac_sha256(
+                    &self.bk,
+                    b"pairwise key expansion for unicast and additional keys and nonce",
+                    &ctx,
+                    &mut derived,
+                );
+                let mut uek = [0u8; 16];
+                let mut uck = [0u8; 16];
+                let mut mak = [0u8; 16];
+                let mut kek = [0u8; 16];
+                uek.copy_from_slice(&derived[0..16]);
+                uck.copy_from_slice(&derived[16..32]);
+                mak.copy_from_slice(&derived[32..48]);
+                kek.copy_from_slice(&derived[48..64]);
+                self.mck = kek;
+                self.usk = Some(WapiKeyPair {
+                    enc_key: uek,
+                    mic_key: uck,
+                    key_idx: usk_id & 0x01,
+                });
+
+                // Build UnicastKeyNegResp: flags(1)+bkid(16)+usk_id(1)+addid(12)+sta_nonce(32)+ap_nonce(32)+wie(0)+mic(20)
+                let mut resp = [0u8; 114];
+                resp[0] = 0x00;
+                resp[1..17].copy_from_slice(&self.bkaid);
+                resp[17] = usk_id;
+                resp[18..24].copy_from_slice(&self.ap_mac);
+                resp[24..30].copy_from_slice(&self.sta_mac);
+                resp[30..62].copy_from_slice(&self.sta_challenge);
+                resp[62..94].copy_from_slice(&self.ap_challenge);
+                let mic_full = hmac_sha256_vector(&mak, &[&resp[..94]]);
+                resp[94..114].copy_from_slice(&mic_full[..20]);
+                zeroize_bytes(&mut derived);
+
+                let n =
+                    build_wai_packet(WaiSubtype::UnicastKeyNegResp, self.next_seq(), &resp, out)?;
+                self.state = WapiState::WaitUnicastConfirm;
+                Ok(WaiAction::SendWai(n))
+            }
+            WaiSubtype::UnicastKeyNegConfirm => {
+                if self.state != WapiState::WaitUnicastConfirm {
+                    return Err(WapiError::InvalidState);
+                }
+                let usk = self.usk.ok_or(WapiError::InvalidState)?;
+                self.state = WapiState::WaitMulticastNotif;
+                Ok(WaiAction::KeysInstalled { usk, msk: self.msk })
+            }
+            WaiSubtype::MulticastKeyNotif => {
+                // Body: flags(1)+msk_id(1)+usk_id(1)+addid(12)+key_ann_id(16)+enc_key_len(1)+enc_key(32)+mic(20)
+                if body.len() < 32 {
+                    return Err(WapiError::InvalidLength);
+                }
+                let msk_id = body[1] & 0x01;
+                if body.len() >= 64 {
+                    let mut nmk = [0u8; 32];
+                    nmk.copy_from_slice(&body[32..64]);
+                    let mut iv = [0u8; 16];
+                    iv.copy_from_slice(&body[15..31]);
+                    sms4_ofb_crypt(&self.mck, &iv, &mut nmk);
+                    let mut mek = [0u8; 16];
+                    let mut mck = [0u8; 16];
+                    mek.copy_from_slice(&nmk[0..16]);
+                    mck.copy_from_slice(&nmk[16..32]);
+                    self.msk = Some(WapiKeyPair {
+                        enc_key: mek,
+                        mic_key: mck,
+                        key_idx: msk_id,
+                    });
+                }
+                let mut resp = [0u8; 31];
+                resp[0] = 0;
+                resp[1] = msk_id;
+                resp[2] = self.usk.map_or(0, |u| u.key_idx);
+                resp[3..9].copy_from_slice(&self.ap_mac);
+                resp[9..15].copy_from_slice(&self.sta_mac);
+                if body.len() >= 31 {
+                    resp[15..31].copy_from_slice(&body[15..31]);
+                }
+                let n =
+                    build_wai_packet(WaiSubtype::MulticastKeyResp, self.next_seq(), &resp, out)?;
+                self.state = WapiState::Connected;
+                Ok(WaiAction::SendWai(n))
+            }
+            _ => Err(WapiError::UnsupportedSubtype),
+        }
+    }
+
+    fn next_seq(&mut self) -> u16 {
+        let s = self.pkt_seq;
+        self.pkt_seq = self.pkt_seq.wrapping_add(1);
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sms4_gbt_32907_vector() {
+        let key: [u8; 16] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ];
+        let pt: [u8; 16] = key;
+        let expected: [u8; 16] = [
+            0x68, 0x1e, 0xdf, 0x34, 0xd2, 0x06, 0x96, 0x5e, 0x86, 0xb3, 0xe9, 0x4f, 0x53, 0x6e,
+            0x42, 0x46,
+        ];
+        let sms4 = Sms4Key::new(&key);
+        let ct = sms4.encrypt_block(&pt);
+        assert_eq!(ct, expected);
+        assert_eq!(sms4.decrypt_block(&ct), pt);
+    }
+
+    #[test]
+    fn test_wpi_sms4_encap_decap_roundtrip() {
+        let enc_key = [0x11u8; 16];
+        let mic_key = [0x22u8; 16];
+        let pn = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+            0x0f, 0x10,
+        ];
+        let aad = [0x08, 0x41, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
+        let msg = b"WAPI WPI-SMS4 protected payload";
+        let mut frame = [0u8; 128];
+        let flen =
+            wpi_sms4_encrypt(&enc_key, &mic_key, 1, &pn, &aad, msg, &mut frame).expect("encrypt");
+        let mut plain = [0u8; 128];
+        let (kidx, out_pn, plen) =
+            wpi_sms4_decrypt(&enc_key, &mic_key, &frame[..flen], &aad, &mut plain)
+                .expect("decrypt");
+        assert_eq!(kidx, 1);
+        assert_eq!(out_pn, pn);
+        assert_eq!(&plain[..plen], msg);
+
+        // Tamper test -> MicMismatch
+        frame[20] ^= 0xFF;
+        assert_eq!(
+            wpi_sms4_decrypt(&enc_key, &mic_key, &frame[..flen], &aad, &mut plain),
+            Err(WapiError::MicMismatch)
+        );
+    }
+
+    #[test]
+    fn test_wai_psk_unicast_negotiation() {
+        let sta_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let ap_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+        let psk = b"wapi-secret-passphrase";
+        let mut sta = WapiStaStateMachine::from_psk(psk, sta_mac, ap_mac);
+
+        let bk = wapi_derive_bk_psk(psk);
+        let bkid_hash = sha256_vector(&[&bk, &ap_mac, &sta_mac]);
+        let mut req_body = [0u8; 62];
+        req_body[1..17].copy_from_slice(&bkid_hash[..16]);
+        req_body[17] = 0; // usk_id
+        req_body[18..24].copy_from_slice(&ap_mac);
+        req_body[24..30].copy_from_slice(&sta_mac);
+        req_body[30..62].copy_from_slice(&[0xAA; 32]);
+        let mut pkt = [0u8; 256];
+        let plen = build_wai_packet(WaiSubtype::UnicastKeyNegReq, 1, &req_body, &mut pkt)
+            .expect("build req");
+
+        let mut out = [0u8; 256];
+        let act = sta
+            .on_rx_wai(&pkt[..plen], &[0xBB; 32], &mut out)
+            .expect("rx req");
+        assert!(matches!(act, WaiAction::SendWai(_)));
+
+        let conf_len = build_wai_packet(WaiSubtype::UnicastKeyNegConfirm, 2, &[0u8; 16], &mut pkt)
+            .expect("build conf");
+        let act2 = sta
+            .on_rx_wai(&pkt[..conf_len], &[0xBB; 32], &mut out)
+            .expect("rx conf");
+        assert!(matches!(act2, WaiAction::KeysInstalled { .. }));
+        assert!(sta.unicast_key().is_some());
+    }
+}

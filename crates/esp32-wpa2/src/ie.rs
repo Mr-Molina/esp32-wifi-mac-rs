@@ -43,6 +43,7 @@ pub const WPA_KEY_MGMT_SAE: u32 = 0x400;
 pub const WPA_KEY_MGMT_FT_SAE: u32 = 0x800;
 pub const WPA_KEY_MGMT_OWE: u32 = 0x1000;
 pub const WPA_KEY_MGMT_SAE_PK: u32 = 0x2000;
+pub const WPA_KEY_MGMT_IEEE8021X_SUITE_B_192: u32 = 0x4000;
 
 /// RSNXE capability bit 5 (octet 0): SAE Hash-to-Element (H2E) supported.
 pub const RSNXE_CAPA_SAE_H2E: u8 = 0x20;
@@ -67,7 +68,7 @@ const RSN_CIPHERS: [(u32, u8); 10] = [
     (WPA_CIPHER_AES_GMAC_256, 12),
 ];
 
-const RSN_AKMS: [(u32, u8); 9] = [
+const RSN_AKMS: [(u32, u8); 10] = [
     (WPA_KEY_MGMT_IEEE8021X, 1),
     (WPA_KEY_MGMT_PSK, 2),
     (WPA_KEY_MGMT_FT_PSK, 4),
@@ -75,6 +76,7 @@ const RSN_AKMS: [(u32, u8); 9] = [
     (WPA_KEY_MGMT_PSK_SHA256, 6),
     (WPA_KEY_MGMT_SAE, 8),
     (WPA_KEY_MGMT_FT_SAE, 9),
+    (WPA_KEY_MGMT_IEEE8021X_SUITE_B_192, 12),
     (WPA_KEY_MGMT_OWE, 18),
     (WPA_KEY_MGMT_SAE_PK, 24),
 ];

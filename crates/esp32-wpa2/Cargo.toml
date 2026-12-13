@@ -12,6 +12,8 @@ description = "Pure-Rust WPA2 supplicant and crypto primitives for ESP32-WROVER"
 default = []
 c-supplicant-ffi = []
 legacy-crypto = []
+wps-dpp = []
+wapi = []
 
 [dev-dependencies]
 

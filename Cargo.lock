@@ -517,6 +517,7 @@ dependencies = [
  "embassy-net-driver",
  "esp-phy",
  "esp-wifi-sys-esp32",
+ "esp32-eap",
  "esp32-wpa2",
  "smoltcp",
 ]

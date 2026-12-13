@@ -31,6 +31,12 @@ pub mod owe;
 pub mod pmf;
 #[deny(unsafe_code)]
 pub mod sae;
+#[cfg(feature = "wapi")]
+#[deny(unsafe_code)]
+pub mod wapi;
+#[cfg(feature = "wps-dpp")]
+#[deny(unsafe_code)]
+pub mod wps_dpp;
 
 #[cfg(feature = "c-supplicant-ffi")]
 pub mod crypto_ffi;
