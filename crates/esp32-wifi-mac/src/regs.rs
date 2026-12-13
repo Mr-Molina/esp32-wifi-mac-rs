@@ -664,6 +664,8 @@ pub const TX_HTSIG2_REG: u32 = 0x3FF7_4264;
 /// Fixed `TX_HTSIG1_REG` bits [26:24]: HT-SIG2 smoothing | not-sounding |
 /// reserved.
 pub const TX_HTSIG1_FIXED: u32 = 0x0700_0000;
+/// `TX_HTSIG1_REG` bit 27 (`1 << 27`): HT-SIG2 A-MPDU Aggregation bit (verified from `libpp.a::mac_tx_set_htsig`).
+pub const TX_HTSIG1_AGGREGATION: u32 = 1 << 27;
 /// `TX_HTSIG1_REG` bit 31: HT-SIG2 short guard interval.
 ///
 /// Provisional: derived from the 802.11n HT-SIG2 field order (short GI is
@@ -982,5 +984,6 @@ mod tests {
         assert_eq!(tx_done_slot_mask(HwTxSlot::AcBe), 0x04);
         assert_eq!(tx_done_slot_mask(HwTxSlot::MgmtBeacon), 0x10);
         assert_eq!(tx_err_slot_mask(HwTxSlot::AcBe), 0x0004_0004);
+        assert_eq!(TX_HTSIG1_AGGREGATION, 0x0800_0000);
     }
 }

@@ -25,12 +25,14 @@ fn zeroize_bytes(buf: &mut [u8]) {
 use esp32_wpa2::ie::{gen_wpa_ie, WPA_CIPHER_CCMP, WPA_KEY_MGMT_PSK, WPA_PROTO_RSN};
 use esp32_wpa2::kdf::{pbkdf2_hmac_sha1, wpa_pmk_to_ptk, Ptk};
 
+use crate::ampdu_tx::TxBaSession;
 use crate::ba_reorder::BaInsertResult;
 use crate::ba_reorder::CcmpReplayWindow64;
 use crate::ba_reorder::RxBaSession;
 use crate::ba_reorder::BA_STALL_TIMEOUT_MS;
 use crate::frames_80211::ap_eth_to_80211_data;
 use crate::frames_80211::ap_rx_80211_data_to_eth;
+use crate::frames_80211::build_addba_req;
 use crate::frames_80211::build_addba_resp;
 use crate::frames_80211::build_ap_deauth;
 use crate::frames_80211::build_assoc_resp;
@@ -40,8 +42,10 @@ use crate::frames_80211::build_probe_resp;
 use crate::frames_80211::build_reassoc_resp;
 use crate::frames_80211::parse_80211_header;
 use crate::frames_80211::parse_addba_req;
+use crate::frames_80211::parse_addba_resp;
 use crate::frames_80211::parse_assoc_req;
 use crate::frames_80211::parse_bar;
+use crate::frames_80211::parse_compressed_block_ack;
 use crate::frames_80211::parse_deauth_or_disassoc;
 use crate::frames_80211::parse_delba;
 use crate::frames_80211::parse_open_auth_req;
@@ -329,6 +333,8 @@ pub struct ApMacCore {
     nonce_counter: u64,
     rx_ba: RxBaSession<8>,
     rx_ba_peer: Option<[u8; 6]>,
+    tx_ba: TxBaSession<8>,
+    tx_ba_peer: Option<[u8; 6]>,
 }
 
 impl Drop for ApMacCore {
@@ -403,6 +409,8 @@ impl ApMacCore {
                 nonce_counter: _,
                 rx_ba: _,
                 rx_ba_peer: _,
+                tx_ba: _,
+                tx_ba_peer: _,
             } = s;
         };
         // JUSTIFICATION: Initializing `ApMacCore` directly inside a
@@ -427,6 +435,8 @@ impl ApMacCore {
             core::ptr::addr_of_mut!((*ptr).nonce_counter).write(1);
             core::ptr::addr_of_mut!((*ptr).rx_ba).write(RxBaSession::new());
             core::ptr::addr_of_mut!((*ptr).rx_ba_peer).write(None);
+            TxBaSession::init_in_place(core::ptr::addr_of_mut!((*ptr).tx_ba));
+            core::ptr::addr_of_mut!((*ptr).tx_ba_peer).write(None);
             Ok(slot.assume_init_mut())
         }
     }
@@ -453,6 +463,8 @@ impl ApMacCore {
             nonce_counter: 1,
             rx_ba: RxBaSession::new(),
             rx_ba_peer: None,
+            tx_ba: TxBaSession::new(),
+            tx_ba_peer: None,
         })
     }
 
@@ -576,6 +588,22 @@ impl ApMacCore {
                 }
                 None
             }
+            FrameType::Control if parsed.subtype == 0x09 => {
+                if let Ok((tid, start_seq, bitmap)) = parse_compressed_block_ack(raw_mpdu) {
+                    if self.tx_ba_peer == Some(parsed.addr2) && tid == self.tx_ba.tid() {
+                        self.tx_ba.process_block_ack(start_seq, bitmap);
+                        let mut retry_buf = [0u8; 1600];
+                        let mut retry_idx = 0usize;
+                        while let Some((_seq, len)) =
+                            self.tx_ba.next_retry_frame(retry_idx, &mut retry_buf)
+                        {
+                            let _ = sink.send_mpdu(&retry_buf[..len], WifiPhyRate::Mcs0Lgi, true);
+                            retry_idx += 1;
+                        }
+                    }
+                }
+                None
+            }
             FrameType::Control | FrameType::Extension => None,
         }
     }
@@ -583,6 +611,53 @@ impl ApMacCore {
     /// Pops the next in-order Ethernet frame released from the SoftAP RX BlockAck reorder buffer.
     pub fn pop_ba_reordered_eth(&mut self, eth_out: &mut [u8]) -> Option<usize> {
         self.rx_ba.pop_ready(eth_out)
+    }
+
+    /// Initiates an 802.11n TX BlockAck (`ADDBA Request`) session with an associated client.
+    pub fn initiate_tx_ba(
+        &mut self,
+        peer_mac: [u8; 6],
+        tid: u8,
+        sink: &mut impl ApTxSink,
+    ) -> Result<(), ApError> {
+        let authorized = self
+            .clients
+            .iter()
+            .flatten()
+            .any(|c| c.mac == peer_mac && c.state.is_associated());
+        if !authorized {
+            return Err(ApError::ClientNotAssociated);
+        }
+        let seq = self.next_seq();
+        let dialog_token = (seq as u8) | 1;
+        let start_seq = self.tx_seq;
+        self.tx_ba.start_negotiation(tid, dialog_token, start_seq);
+        self.tx_ba_peer = Some(peer_mac);
+        let mut buf = [0u8; 64];
+        let len = build_addba_req(
+            &mut buf,
+            peer_mac,
+            self.config.ap_mac,
+            self.config.ap_mac,
+            dialog_token,
+            tid,
+            8,
+            start_seq,
+            seq,
+        )
+        .map_err(|_| ApError::BufferTooSmall)?;
+        sink.send_mpdu(&buf[..len], WifiPhyRate::Rate6m, true)
+    }
+
+    /// Returns a shared reference to the SoftAP TX BlockAck session.
+    #[must_use]
+    pub const fn tx_ba(&self) -> &TxBaSession<8> {
+        &self.tx_ba
+    }
+
+    /// Returns a mutable reference to the SoftAP TX BlockAck session.
+    pub fn tx_ba_mut(&mut self) -> &mut TxBaSession<8> {
+        &mut self.tx_ba
     }
 
     /// Validates and encapsulates `eth_frame` directly into `out_mpdu`,
@@ -1161,10 +1236,20 @@ impl ApMacCore {
             ) {
                 let _ = sink.send_mpdu(&buf[..len], WifiPhyRate::Rate6m, true);
             }
-        } else if let Ok((tid, _initiator, _reason)) = parse_delba(raw_mpdu) {
-            if self.rx_ba_peer == Some(parsed.addr2) && tid == self.rx_ba.tid() {
+        } else if let Ok((dialog_token, status, ba_param_set, _timeout)) =
+            parse_addba_resp(raw_mpdu)
+        {
+            if self.tx_ba_peer == Some(parsed.addr2) {
+                self.tx_ba.on_addba_resp(dialog_token, status, ba_param_set);
+            }
+        } else if let Ok((tid, initiator, _reason)) = parse_delba(raw_mpdu) {
+            if initiator && self.rx_ba_peer == Some(parsed.addr2) && tid == self.rx_ba.tid() {
                 self.rx_ba.stop();
                 self.rx_ba_peer = None;
+            } else if !initiator && self.tx_ba_peer == Some(parsed.addr2) && tid == self.tx_ba.tid()
+            {
+                self.tx_ba.stop();
+                self.tx_ba_peer = None;
             }
         }
     }

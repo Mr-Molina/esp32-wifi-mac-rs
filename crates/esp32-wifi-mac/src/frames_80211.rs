@@ -607,6 +607,50 @@ pub fn parse_addba_req(mpdu: &[u8]) -> Result<(u8, u16, u16, u16), FrameError> {
     Ok((dialog_token, ba_param_set, ba_timeout, start_seq))
 }
 
+/// Parses an ADDBA Response action frame (Category 3, Action 1).
+///
+/// Returns `(dialog_token, status, ba_param_set, ba_timeout)`.
+pub fn parse_addba_resp(mpdu: &[u8]) -> Result<(u8, u16, u16, u16), FrameError> {
+    let (subtype, body_off) = validate_mgmt_header(mpdu, 9)?;
+    if subtype != 0x0D {
+        return Err(FrameError::UnsupportedSubtype);
+    }
+    if mpdu[body_off] != 3 || mpdu[body_off + 1] != 1 {
+        return Err(FrameError::UnsupportedSubtype);
+    }
+    let dialog_token = mpdu[body_off + 2];
+    let status = u16::from_le_bytes([mpdu[body_off + 3], mpdu[body_off + 4]]);
+    let ba_param_set = u16::from_le_bytes([mpdu[body_off + 5], mpdu[body_off + 6]]);
+    let ba_timeout = u16::from_le_bytes([mpdu[body_off + 7], mpdu[body_off + 8]]);
+    Ok((dialog_token, status, ba_param_set, ba_timeout))
+}
+
+/// Parses an IEEE 802.11 Compressed `BlockAck` (Control subtype 9) frame.
+///
+/// Returns `(tid, start_seq, bitmap)`.
+pub fn parse_compressed_block_ack(mpdu: &[u8]) -> Result<(u8, u16, u64), FrameError> {
+    if mpdu.len() < 28 {
+        return Err(FrameError::MalformedHeader);
+    }
+    let fc0 = mpdu[0];
+    let frame_type = (fc0 >> 2) & 0x03;
+    let subtype = (fc0 >> 4) & 0x0F;
+    if frame_type != 1 || subtype != 9 {
+        return Err(FrameError::UnsupportedSubtype);
+    }
+    let ba_ctrl = u16::from_le_bytes([mpdu[16], mpdu[17]]);
+    // Compressed Bitmap = bit 2, Multi-TID = bit 1.
+    if (ba_ctrl & 0x0006) != 0x0004 {
+        return Err(FrameError::UnsupportedSubtype);
+    }
+    let tid = ((ba_ctrl >> 12) & 0x0F) as u8;
+    let start_seq = u16::from_le_bytes([mpdu[18], mpdu[19]]) >> 4;
+    let mut bitmap_bytes = [0u8; 8];
+    bitmap_bytes.copy_from_slice(&mpdu[20..28]);
+    let bitmap = u64::from_le_bytes(bitmap_bytes);
+    Ok((tid, start_seq, bitmap))
+}
+
 /// Parses an 802.11 BlockAckReq (`BAR`, Control subtype 8) frame.
 ///
 /// Returns `(tid, start_seq)`.
@@ -874,6 +918,43 @@ pub fn build_deauth(
     buf[16..22].copy_from_slice(&bssid); // BSSID
     buf[22..24].copy_from_slice(&((seq & 0x0FFF) << 4).to_le_bytes());
     buf[24..26].copy_from_slice(&reason.to_le_bytes());
+    Ok(TOTAL_LEN)
+}
+
+/// Builds an ADDBA Request Action frame (Block Ack initiator negotiation).
+#[allow(clippy::too_many_arguments)]
+pub fn build_addba_req(
+    out: &mut [u8],
+    da: [u8; 6],
+    sa: [u8; 6],
+    bssid: [u8; 6],
+    dialog_token: u8,
+    tid: u8,
+    buf_size: u16,
+    start_seq: u16,
+    seq: u16,
+) -> Result<usize, FrameError> {
+    const TOTAL_LEN: usize = 24 + 9;
+    if out.len() < TOTAL_LEN {
+        return Err(FrameError::BufferTooSmall);
+    }
+    out[0] = 0xD0;
+    out[1] = 0x00;
+    out[2] = 0x00;
+    out[3] = 0x00;
+    out[4..10].copy_from_slice(&da);
+    out[10..16].copy_from_slice(&sa);
+    out[16..22].copy_from_slice(&bssid);
+    out[22..24].copy_from_slice(&((seq & 0x0FFF) << 4).to_le_bytes());
+
+    out[24] = 3; // Block ACK Category
+    out[25] = 0; // ADDBA Request Action
+    out[26] = dialog_token;
+    // Immediate BA policy (bit 1) + TID ([5:2]) + Buffer Size ([15:6]).
+    let ba_param_set = 0x0002 | (u16::from(tid & 0x0F) << 2) | ((buf_size & 0x03FF) << 6);
+    out[27..29].copy_from_slice(&ba_param_set.to_le_bytes());
+    out[29..31].copy_from_slice(&[0x00, 0x00]); // BA Timeout = 0
+    out[31..33].copy_from_slice(&((start_seq & 0x0FFF) << 4).to_le_bytes());
     Ok(TOTAL_LEN)
 }
 
@@ -2111,6 +2192,38 @@ mod tests {
         assert_eq!(buf[26], 0x09);
         assert_eq!(buf[27..29], 0u16.to_le_bytes());
         assert_eq!(buf[29..31], 0x020Eu16.to_le_bytes());
+        let (tok, status, param, timeout) =
+            parse_addba_resp(&buf[..len]).expect("parse addba resp");
+        assert_eq!(tok, 0x09);
+        assert_eq!(status, 0);
+        assert_eq!(param, 0x020E);
+        assert_eq!(timeout, 0);
+    }
+
+    #[test]
+    fn test_build_addba_req_and_parse_compressed_block_ack() {
+        let mut buf = [0u8; 64];
+        let bssid = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let sta = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        let len = build_addba_req(&mut buf, bssid, sta, bssid, 0x11, 0, 8, 20, 7)
+            .expect("valid addba req");
+        assert_eq!(len, 33);
+        let (tok, param, timeout, ssn) = parse_addba_req(&buf[..len]).expect("parse addba req");
+        assert_eq!(tok, 0x11);
+        assert_eq!((param >> 2) & 0x0F, 0);
+        assert_eq!((param >> 6) & 0x03FF, 8);
+        assert_eq!(timeout, 0);
+        assert_eq!(ssn, 20);
+
+        let mut ba = [0u8; 28];
+        ba[0] = 0x94; // Control (1) | Subtype 9 (BlockAck) -> 0x94
+        ba[16..18].copy_from_slice(&0x0004u16.to_le_bytes()); // TID 0, Compressed Bitmap
+        ba[18..20].copy_from_slice(&(20u16 << 4).to_le_bytes());
+        ba[20..28].copy_from_slice(&0b1011u64.to_le_bytes());
+        let (tid, start_seq, bitmap) = parse_compressed_block_ack(&ba).expect("parse ba");
+        assert_eq!(tid, 0);
+        assert_eq!(start_seq, 20);
+        assert_eq!(bitmap, 0b1011);
     }
 
     #[test]

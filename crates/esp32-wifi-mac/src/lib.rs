@@ -3,6 +3,7 @@
 #![no_std]
 #![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
 
+pub mod ampdu_tx;
 pub mod ap_fsm;
 pub mod ba_reorder;
 pub mod chip_hal;
@@ -19,6 +20,11 @@ pub mod rate_ctrl;
 pub mod regs;
 pub mod smoltcp_phy;
 pub mod sta_fsm;
+
+pub use crate::ampdu_tx::ampdu_delimiter_crc8;
+pub use crate::ampdu_tx::build_ampdu_delimiter;
+pub use crate::ampdu_tx::AmpduTxError;
+pub use crate::ampdu_tx::TxBaSession;
 
 pub use crate::ap_fsm::ApConfig;
 pub use crate::ap_fsm::ApError;

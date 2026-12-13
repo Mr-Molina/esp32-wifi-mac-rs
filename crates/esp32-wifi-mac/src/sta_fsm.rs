@@ -4,11 +4,13 @@
 //! WPA2 4-Way / Group Handshake integration, CCMP encryption/decryption,
 //! replay protection, and keepalives in safe, `#![no_std]` Rust.
 
+use crate::ampdu_tx::TxBaSession;
 use crate::ba_reorder::BaInsertResult;
 use crate::ba_reorder::CcmpReplayWindow64;
 use crate::ba_reorder::RxBaSession;
 use crate::ba_reorder::BA_STALL_TIMEOUT_MS;
 use crate::frames_80211::build_addba_decline;
+use crate::frames_80211::build_addba_req;
 use crate::frames_80211::build_addba_resp;
 use crate::frames_80211::build_assoc_req_ht;
 use crate::frames_80211::build_deauth;
@@ -21,10 +23,12 @@ use crate::frames_80211::eth_to_80211_data;
 use crate::frames_80211::eth_to_80211_data_hw_ccmp;
 use crate::frames_80211::parse_80211_header;
 use crate::frames_80211::parse_addba_req;
+use crate::frames_80211::parse_addba_resp;
 use crate::frames_80211::parse_assoc_resp;
 use crate::frames_80211::parse_auth_resp;
 use crate::frames_80211::parse_bar;
 use crate::frames_80211::parse_beacon_or_probe_resp;
+use crate::frames_80211::parse_compressed_block_ack;
 use crate::frames_80211::parse_deauth_or_disassoc;
 use crate::frames_80211::parse_delba;
 use crate::frames_80211::parse_tim_ie;
@@ -423,6 +427,7 @@ pub struct StaMacCore {
     unicast_rx_replay_qos: [CcmpReplayWindow64; 16],
     unicast_rx_pn_non_qos: u64,
     rx_ba: RxBaSession<8>,
+    tx_ba: TxBaSession<8>,
     gtk: [Option<[u8; 16]>; 4],
     gtk_rx_pn: [u64; 4],
     active_gtk_id: Option<u8>,
@@ -495,6 +500,7 @@ impl StaMacCore {
                 unicast_rx_replay_qos: _,
                 unicast_rx_pn_non_qos: _,
                 rx_ba: _,
+                tx_ba: _,
                 gtk: _,
                 gtk_rx_pn: _,
                 active_gtk_id: _,
@@ -568,6 +574,7 @@ impl StaMacCore {
                 .write([CcmpReplayWindow64::new(); 16]);
             core::ptr::addr_of_mut!((*ptr).unicast_rx_pn_non_qos).write(0);
             core::ptr::addr_of_mut!((*ptr).rx_ba).write(RxBaSession::new());
+            TxBaSession::init_in_place(core::ptr::addr_of_mut!((*ptr).tx_ba));
             core::ptr::addr_of_mut!((*ptr).gtk).write([None; 4]);
             core::ptr::addr_of_mut!((*ptr).gtk_rx_pn).write([0u64; 4]);
             core::ptr::addr_of_mut!((*ptr).active_gtk_id).write(None);
@@ -634,6 +641,7 @@ impl StaMacCore {
             unicast_rx_replay_qos: [CcmpReplayWindow64::new(); 16],
             unicast_rx_pn_non_qos: 0,
             rx_ba: RxBaSession::new(),
+            tx_ba: TxBaSession::new(),
             gtk: [None; 4],
             gtk_rx_pn: [0u64; 4],
             active_gtk_id: None,
@@ -1136,6 +1144,50 @@ impl StaMacCore {
         self.rx_ba.pop_ready(eth_out)
     }
 
+    /// Initiates an 802.11n TX BlockAck (`ADDBA Request`) session with the associated AP.
+    pub fn initiate_tx_ba(
+        &mut self,
+        tid: u8,
+        sink: &mut impl StaTxSink,
+        now_ms: u64,
+    ) -> Result<(), StaError> {
+        if self.state != StaState::Connected {
+            return Err(StaError::NotConnected);
+        }
+        let cand = self.selected_candidate.ok_or(StaError::NotConnected)?;
+        if !cand.ht_capable {
+            return Err(StaError::Frame(FrameError::UnsupportedSubtype));
+        }
+        let seq = self.next_seq();
+        let dialog_token = (seq as u8) | 1;
+        let start_seq = self.seq_num;
+        self.tx_ba.start_negotiation(tid, dialog_token, start_seq);
+        let len = build_addba_req(
+            &mut self.tx_buf,
+            cand.bssid,
+            self.sta_mac,
+            cand.bssid,
+            dialog_token,
+            tid,
+            8,
+            start_seq,
+            seq,
+        )?;
+        let rate = self.rate_ctrl.mgmt_rate();
+        sink.send_mpdu(&self.tx_buf[..len], rate, true, now_ms)
+    }
+
+    /// Returns a shared reference to the STA TX BlockAck session.
+    #[must_use]
+    pub const fn tx_ba(&self) -> &TxBaSession<8> {
+        &self.tx_ba
+    }
+
+    /// Returns a mutable reference to the STA TX BlockAck session.
+    pub fn tx_ba_mut(&mut self) -> &mut TxBaSession<8> {
+        &mut self.tx_ba
+    }
+
     /// Processes an incoming raw MPDU from the hardware RX ring, decapsulating
     /// any accepted Ethernet-II data frame directly into `eth_out` and returning
     /// `Ok(Some(eth_len))` without intermediate Ethernet staging buffers.
@@ -1184,6 +1236,22 @@ impl StaMacCore {
                     if self.bssid() == Some(parsed.addr2) {
                         self.rx_ba.on_bar(tid, ssn);
                         return Ok(self.rx_ba.pop_ready(eth_out));
+                    }
+                }
+                Ok(None)
+            }
+            FrameType::Control if parsed.subtype == 0x09 && self.state == StaState::Connected => {
+                if let Ok((tid, start_seq, bitmap)) = parse_compressed_block_ack(raw_mpdu) {
+                    if self.bssid() == Some(parsed.addr2) && tid == self.tx_ba.tid() {
+                        self.tx_ba.process_block_ack(start_seq, bitmap);
+                        let mut retry_idx = 0usize;
+                        let rate = self.rate_ctrl.current_data_rate();
+                        while let Some((_seq, len)) =
+                            self.tx_ba.next_retry_frame(retry_idx, &mut self.tx_buf)
+                        {
+                            let _ = sink.send_mpdu(&self.tx_buf[..len], rate, true, now_ms);
+                            retry_idx += 1;
+                        }
                     }
                 }
                 Ok(None)
@@ -1658,10 +1726,22 @@ impl StaMacCore {
                             );
                         }
                     }
-                } else if let Ok((tid, _initiator, _reason)) = parse_delba(raw_mpdu) {
+                } else if let Ok((dialog_token, status, ba_param_set, _timeout)) =
+                    parse_addba_resp(raw_mpdu)
+                {
                     if let Some(cand) = self.selected_candidate {
-                        if parsed.addr2 == cand.bssid && tid == self.rx_ba.tid() {
-                            self.rx_ba.stop();
+                        if parsed.addr2 == cand.bssid {
+                            self.tx_ba.on_addba_resp(dialog_token, status, ba_param_set);
+                        }
+                    }
+                } else if let Ok((tid, initiator, _reason)) = parse_delba(raw_mpdu) {
+                    if let Some(cand) = self.selected_candidate {
+                        if parsed.addr2 == cand.bssid {
+                            if initiator && tid == self.rx_ba.tid() {
+                                self.rx_ba.stop();
+                            } else if !initiator && tid == self.tx_ba.tid() {
+                                self.tx_ba.stop();
+                            }
                         }
                     }
                 }
@@ -2101,6 +2181,7 @@ impl StaMacCore {
                         self.unicast_rx_replay_qos.fill(CcmpReplayWindow64::new());
                         self.unicast_rx_pn_non_qos = 0;
                         self.rx_ba.reset();
+                        self.tx_ba.stop();
                     }
                     if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
                         sink.on_install_ccmp_key(STA_PTK_KEY_SLOT, 0, bssid, &tk)?;
@@ -2256,6 +2337,7 @@ impl StaMacCore {
         self.unicast_rx_replay_qos.fill(CcmpReplayWindow64::new());
         self.unicast_rx_pn_non_qos = 0;
         self.rx_ba.reset();
+        self.tx_ba.stop();
         for slot in &mut self.gtk {
             if let Some(ref mut k) = slot {
                 volatile_zeroize(k);

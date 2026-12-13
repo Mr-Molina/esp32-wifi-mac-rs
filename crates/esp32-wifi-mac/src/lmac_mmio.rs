@@ -2160,7 +2160,48 @@ impl<B: WifiMmioBus> LmacHal<B> {
         tx_crypto: TxCrypto,
         vif: VifId,
     ) -> Result<(), LmacError> {
-        if mpdu_len == 0 || mpdu_len > 1600 {
+        self.submit_tx_slot_inner(
+            slot, desc_addr, mpdu_len, rate, dur_us, wait_ack, tx_crypto, vif, false,
+        )
+    }
+
+    /// Programs TX DMA/PLCP registers for an 802.11n A-MPDU burst on `slot`,
+    /// setting `TX_HTSIG1_AGGREGATION` (`1 << 27` in `TX_HTSIG1_REG`) and
+    /// triggering hardware transmission.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_ampdu_slot(
+        &mut self,
+        slot: regs::HwTxSlot,
+        desc_addr: u32,
+        ampdu_len: usize,
+        rate: WifiPhyRate,
+        dur_us: u16,
+        tx_crypto: TxCrypto,
+        vif: VifId,
+    ) -> Result<(), LmacError> {
+        if !rate.is_ht() {
+            return Err(LmacError::InvalidParam);
+        }
+        self.submit_tx_slot_inner(
+            slot, desc_addr, ampdu_len, rate, dur_us, true, tx_crypto, vif, true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_tx_slot_inner(
+        &mut self,
+        slot: regs::HwTxSlot,
+        desc_addr: u32,
+        mpdu_len: usize,
+        rate: WifiPhyRate,
+        dur_us: u16,
+        wait_ack: bool,
+        tx_crypto: TxCrypto,
+        vif: VifId,
+        is_ampdu: bool,
+    ) -> Result<(), LmacError> {
+        let max_len = if is_ampdu { 4091 } else { 1600 };
+        if mpdu_len == 0 || mpdu_len > max_len {
             return Err(LmacError::InvalidPayloadLength);
         }
         // M-073: Validate alignment and ESP32 internal DRAM bounds on Xtensa.
@@ -2192,7 +2233,13 @@ impl<B: WifiMmioBus> LmacHal<B> {
             } else {
                 0
             };
+            let agg_htsig = if is_ampdu {
+                regs::TX_HTSIG1_AGGREGATION
+            } else {
+                0
+            };
             let htsig1 = regs::TX_HTSIG1_FIXED
+                | agg_htsig
                 | sgi_htsig
                 | ((psdu_len & 0xFFFF) << 8)
                 | u32::from(rate.hw_code() & 0x07);
