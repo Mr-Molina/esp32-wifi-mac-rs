@@ -270,11 +270,23 @@ impl WmmTxQueue {
         self.occupied.iter().filter(|&&o| o).count()
     }
 
+    fn push_slice_with_vif(&mut self, idx: usize, vif: crate::lmac_mmio::VifId, frame: &[u8]) {
+        let len = frame.len().min(self.frames[idx].len());
+        self.frames[idx][..len].copy_from_slice(&frame[..len]);
+        self.acs[idx] = classify_eth_wmm_ac(&self.frames[idx][..len]);
+        self.vifs[idx] = vif;
+        self.lens[idx] = len as u16;
+        self.occupied[idx] = true;
+        self.seq[idx] = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+    }
+
     #[cfg(test)]
     fn push_with<R, F: FnOnce(&mut [u8]) -> R>(&mut self, idx: usize, len: usize, f: F) -> R {
         self.push_with_vif(idx, crate::lmac_mmio::VifId::Sta, len, f)
     }
 
+    #[cfg(test)]
     fn push_with_vif<R, F: FnOnce(&mut [u8]) -> R>(
         &mut self,
         idx: usize,
@@ -437,7 +449,7 @@ pub(crate) unsafe fn send_mpdu_on_slot_with_crypto<C: crate::hal::ChipLmacHal, B
 ///
 /// Caller guarantees `tx_slot` remains pinned at a fixed address while TX DMA
 /// is in flight.
-unsafe fn send_mpdu_on_slot_for_vif<C: crate::hal::ChipLmacHal, B: WifiMmioBus>(
+pub(crate) unsafe fn send_mpdu_on_slot_for_vif<C: crate::hal::ChipLmacHal, B: WifiMmioBus>(
     lmac: &mut LmacHal<C, B>,
     tx_slot: &mut WifiTxSlot<1600>,
     mpdu: &[u8],
@@ -559,7 +571,7 @@ pub(crate) fn is_valid_rx_mpdu(ctrl: &WifiRxCtrl, mpdu: &[u8], payload_no_fcs_le
 pub struct StaTxToken<
     'a,
     C: crate::hal::ChipLmacHal = crate::hal::Esp32Chip,
-    B: WifiMmioBus = crate::lmac_mmio::HardwareWifiMmioBus,
+    B: WifiMmioBus = crate::lmac_mmio::HardwareWifiMmioBus<C>,
 > {
     pub(crate) tx: &'a TxCell<C, B>,
 }
@@ -568,7 +580,7 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> smoltcp::phy::TxToken
     for StaTxToken<'a, C, B>
 {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        self.tx.with_mut(|tx| tx.consume_tx_token(len, f))
+        self.tx.consume_tx_token(len, f)
     }
 }
 
@@ -801,7 +813,11 @@ impl RxEthQueue {
 
     #[inline]
     pub(crate) fn commit_tail(&mut self, len: usize) {
-        self.lens[self.tail] = len as u16;
+        if self.is_full() {
+            return;
+        }
+        let bounded = len.min(self.frames[self.tail].len());
+        self.lens[self.tail] = u16::try_from(bounded).unwrap_or(u16::MAX);
         self.tail = (self.tail + 1) % RX_ETH_QUEUE_CAP;
         self.count += 1;
     }
@@ -1002,40 +1018,31 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> DriverTxState<C, B> {
         }
     }
 
-    pub(crate) fn consume_tx_token<R, F: FnOnce(&mut [u8]) -> R>(&mut self, len: usize, f: F) -> R {
-        let vif = if self.ap_active {
-            crate::lmac_mmio::VifId::Ap
-        } else {
-            crate::lmac_mmio::VifId::Sta
-        };
-        self.consume_tx_token_for_vif(vif, len, f)
-    }
-
-    pub(crate) fn consume_tx_token_for_vif<R, F: FnOnce(&mut [u8]) -> R>(
+    pub(crate) fn submit_staged_eth_for_vif(
         &mut self,
         vif: crate::lmac_mmio::VifId,
-        len: usize,
-        f: F,
-    ) -> R {
+        frame: &[u8],
+    ) {
         if self.tx_pending_idle() {
             reclaim_tx_slot_if_drained(&mut self.lmac, &mut self.tx_slot);
         }
-        if !self.initialized || len == 0 || len > TX_ETH_STAGING_MAX {
+        if !self.initialized || frame.is_empty() || frame.len() > TX_ETH_STAGING_MAX {
             self.pending_eth_tx_failures = self.pending_eth_tx_failures.saturating_add(1);
-            return drop_tx_token_with_scratch(len, f);
+            return;
         }
         if self.tx_pending_idle() && !self.tx_slot.is_in_flight() && self.wmm_tx_queue.is_empty() {
-            let result = f(&mut self.sta.tx_buf_mut()[..len]);
-            self.transmit_smol_tx_buf_for_vif(vif, len);
-            return result;
+            if let Some(dst) = self.sta.tx_buf_mut().get_mut(..frame.len()) {
+                dst.copy_from_slice(frame);
+                self.transmit_smol_tx_buf_for_vif(vif, frame.len());
+                return;
+            }
         }
         if let Some(idx) = self.wmm_tx_queue.next_free_slot() {
-            let result = self.wmm_tx_queue.push_with_vif(idx, vif, len, f);
+            self.wmm_tx_queue.push_slice_with_vif(idx, vif, frame);
             self.drain_wmm_tx_queue();
-            return result;
+            return;
         }
         self.pending_eth_tx_failures = self.pending_eth_tx_failures.saturating_add(1);
-        drop_tx_token_with_scratch(len, f)
     }
 
     pub(crate) fn drain_wmm_tx_queue(&mut self) {
@@ -1116,6 +1123,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> DriverTxState<C, B> {
                 | SlotTxError::Lmac(LmacError::TxDrainFailed),
             ) => true,
             Err(_) => {
+                set_tx_retry_bit(&mut self.tx_slot);
                 // JUSTIFICATION: `self.tx_slot` remains pinned until `shutdown()`.
                 // SAFETY: `self.tx_slot` is never relocated while TX DMA is in flight.
                 unsafe {
@@ -1423,7 +1431,9 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> DriverTxState<C, B> {
 /// and [`ApNetDevice`] to share TX/LMAC state when split from [`WifiController`].
 #[repr(C, align(4))]
 pub(crate) struct TxCell<C: crate::hal::ChipLmacHal, B: WifiMmioBus> {
-    borrowed: core::cell::Cell<bool>,
+    /// Runtime borrow state checked in both debug and release builds:
+    /// `0` = unborrowed, `> 0` = active shared borrows, `-1` = active mutable borrow.
+    borrow_state: core::cell::Cell<isize>,
     inner: core::cell::UnsafeCell<DriverTxState<C, B>>,
 }
 
@@ -1435,7 +1445,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> TxCell<C, B> {
         // SAFETY: `ptr` is non-null, properly aligned, and both fields are initialized
         // before `slot.assume_init_mut()`.
         unsafe {
-            core::ptr::addr_of_mut!((*ptr).borrowed).write(core::cell::Cell::new(false));
+            core::ptr::addr_of_mut!((*ptr).borrow_state).write(core::cell::Cell::new(0));
             let inner_slot = &mut *core::ptr::addr_of_mut!((*ptr).inner)
                 .cast::<MaybeUninit<DriverTxState<C, B>>>();
             DriverTxState::init_in_place(inner_slot, bus);
@@ -1445,41 +1455,120 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> TxCell<C, B> {
 
     pub(crate) const fn new(bus: B) -> Self {
         Self {
-            borrowed: core::cell::Cell::new(false),
+            borrow_state: core::cell::Cell::new(0),
             inner: core::cell::UnsafeCell::new(DriverTxState::new(bus)),
         }
     }
 
     #[inline]
     pub(crate) fn get_ref(&self) -> &DriverTxState<C, B> {
-        debug_assert!(!self.borrowed.get());
+        assert!(
+            self.borrow_state.get() >= 0,
+            "TxCell::get_ref while mutably borrowed"
+        );
         // JUSTIFICATION: Only called when `&WifiController` is held, which
-        // statically excludes any active `StaNetDevice` / `ApNetDevice` borrow.
+        // statically excludes any active `StaNetDevice` / `ApNetDevice` borrow,
+        // and runtime-checked against `borrow_state >= 0`.
         // SAFETY: No mutable borrow of `self.inner` is active.
         unsafe { &*self.inner.get() }
     }
 
     #[inline]
     pub(crate) fn get_mut(&mut self) -> &mut DriverTxState<C, B> {
-        debug_assert!(!self.borrowed.get());
+        assert!(
+            self.borrow_state.get() == 0,
+            "TxCell::get_mut while borrowed"
+        );
         self.inner.get_mut()
     }
 
     #[inline]
-    pub(crate) fn with_mut<R>(&self, f: impl FnOnce(&mut DriverTxState<C, B>) -> R) -> R {
-        struct Reset<'a>(&'a core::cell::Cell<bool>);
-        impl Drop for Reset<'_> {
+    #[cfg(any(test, feature = "embassy-net"))]
+    pub(crate) fn try_with_ref<R>(&self, f: impl FnOnce(&DriverTxState<C, B>) -> R) -> Option<R> {
+        struct ReleaseShared<'a>(&'a core::cell::Cell<isize>);
+        impl Drop for ReleaseShared<'_> {
             fn drop(&mut self) {
-                self.0.set(false);
+                self.0.set(self.0.get() - 1);
             }
         }
-        debug_assert!(!self.borrowed.get());
-        self.borrowed.set(true);
-        let _reset = Reset(&self.borrowed);
-        // JUSTIFICATION: Guarded by `self.borrowed` flag on single-threaded
-        // netstack polling.
-        // SAFETY: `self.borrowed` guarantees exclusive mutable access for `f`.
-        f(unsafe { &mut *self.inner.get() })
+        let state = self.borrow_state.get();
+        if state < 0 || state == isize::MAX {
+            return None;
+        }
+        self.borrow_state.set(state + 1);
+        let _guard = ReleaseShared(&self.borrow_state);
+        // JUSTIFICATION: `borrow_state > 0` excludes mutable borrows for the
+        // duration of `f` in both debug and release builds.
+        // SAFETY: No mutable borrow of `self.inner` can coexist while `borrow_state > 0`.
+        Some(f(unsafe { &*self.inner.get() }))
+    }
+
+    #[inline]
+    pub(crate) fn try_with_mut<R>(
+        &self,
+        f: impl FnOnce(&mut DriverTxState<C, B>) -> R,
+    ) -> Option<R> {
+        struct ReleaseMut<'a>(&'a core::cell::Cell<isize>);
+        impl Drop for ReleaseMut<'_> {
+            fn drop(&mut self) {
+                self.0.set(0);
+            }
+        }
+        if self.borrow_state.get() != 0 {
+            return None;
+        }
+        self.borrow_state.set(-1);
+        let _guard = ReleaseMut(&self.borrow_state);
+        // JUSTIFICATION: `borrow_state == -1` enforces exclusive mutable access
+        // for the duration of `f` in both debug and release builds.
+        // SAFETY: No other shared or mutable borrow of `self.inner` is active.
+        Some(f(unsafe { &mut *self.inner.get() }))
+    }
+
+    /// Runs caller closure `f` against an unborrowed local staging buffer before
+    /// acquiring `&mut DriverTxState`, preventing re-entrant aliasing UB when `f`
+    /// accesses a sibling split device.
+    pub(crate) fn consume_tx_token<R, F: FnOnce(&mut [u8]) -> R>(&self, len: usize, f: F) -> R {
+        if len == 0 || len > TX_ETH_STAGING_MAX {
+            let _ = self.try_with_mut(|tx| {
+                tx.pending_eth_tx_failures = tx.pending_eth_tx_failures.saturating_add(1);
+            });
+            return drop_tx_token_with_scratch(len, f);
+        }
+        let mut staging = [0u8; TX_ETH_STAGING_MAX];
+        let result = f(&mut staging[..len]);
+        let _ = self.try_with_mut(|tx| {
+            let vif = if tx.ap_active {
+                crate::lmac_mmio::VifId::Ap
+            } else {
+                crate::lmac_mmio::VifId::Sta
+            };
+            tx.submit_staged_eth_for_vif(vif, &staging[..len]);
+        });
+        result
+    }
+
+    /// Runs caller closure `f` against an unborrowed local staging buffer before
+    /// acquiring `&mut DriverTxState`, preventing re-entrant aliasing UB when `f`
+    /// accesses a sibling split device.
+    pub(crate) fn consume_tx_token_for_vif<R, F: FnOnce(&mut [u8]) -> R>(
+        &self,
+        vif: crate::lmac_mmio::VifId,
+        len: usize,
+        f: F,
+    ) -> R {
+        if len == 0 || len > TX_ETH_STAGING_MAX {
+            let _ = self.try_with_mut(|tx| {
+                tx.pending_eth_tx_failures = tx.pending_eth_tx_failures.saturating_add(1);
+            });
+            return drop_tx_token_with_scratch(len, f);
+        }
+        let mut staging = [0u8; TX_ETH_STAGING_MAX];
+        let result = f(&mut staging[..len]);
+        let _ = self.try_with_mut(|tx| {
+            tx.submit_staged_eth_for_vif(vif, &staging[..len]);
+        });
+        result
     }
 }
 
@@ -1533,7 +1622,7 @@ pub type RxDiagSnapshot = (u32, u32, u32, u32, u8, Option<(u8, u8, u8, u16)>, u3
 #[repr(C, align(4))]
 pub struct Esp32StaWifiDriver<
     C: crate::hal::ChipLmacHal = crate::hal::Esp32Chip,
-    B: WifiMmioBus = crate::lmac_mmio::HardwareWifiMmioBus,
+    B: WifiMmioBus = crate::lmac_mmio::HardwareWifiMmioBus<C>,
 > {
     pub(crate) controller: crate::controller::WifiController<C, B>,
 }
@@ -2800,7 +2889,7 @@ mod tests {
         let pass: &[u8] = b"password123";
         let cfg = StaConnectConfig::from_slices(b"MissingAp", pass, None, -90).expect("cfg");
         let mut now_ms = 1_000u64;
-        drv.connect(cfg, now_ms).expect("connect");
+        drv.connect(cfg.clone(), now_ms).expect("connect");
 
         for _ in 1..13 {
             now_ms += 115;
@@ -2814,7 +2903,7 @@ mod tests {
 
         // Re-trigger via scan sweep and verify `connect()` clears `last_sta_error`.
         now_ms += 2_000;
-        drv.connect(cfg, now_ms).expect("reconnect");
+        drv.connect(cfg.clone(), now_ms).expect("reconnect");
         for _ in 1..13 {
             now_ms += 115;
             drv.poll(now_ms).expect("scan dwell poll 2");
@@ -4763,14 +4852,14 @@ mod tests {
             tx_crypto: TxCrypto::None,
         });
         for _ in 0..WMM_TX_QUEUE_CAP {
-            let queued_len = drv.controller.tx_mut().consume_tx_token(128, |b| {
+            let queued_len = drv.controller.tx_cell().consume_tx_token(128, |b| {
                 b.fill(0x11);
                 b.len()
             });
             assert_eq!(queued_len, 128);
         }
         assert_eq!(drv.pending_eth_tx_failures(), 1);
-        let busy_len = drv.controller.tx_mut().consume_tx_token(128, |b| {
+        let busy_len = drv.controller.tx_cell().consume_tx_token(128, |b| {
             b.fill(0x11);
             b.len()
         });
@@ -5061,5 +5150,29 @@ mod tests {
             .expect("multicast filter");
         drv.send_espnow_frame([0xFF; 6], b"ping")
             .expect("send_espnow_frame");
+    }
+
+    #[test]
+    fn test_tx_cell_runtime_borrow_exclusivity() {
+        let cell: TxCell<crate::hal::Esp32Chip, MockWifiMmioBus> =
+            TxCell::new(MockWifiMmioBus::new());
+        // Shared borrows can nest, but exclude mutable borrows.
+        let shared_ok = cell.try_with_ref(|_| {
+            assert!(cell.try_with_ref(|_| true).is_some());
+            assert!(cell.try_with_mut(|_| ()).is_none());
+            true
+        });
+        assert_eq!(shared_ok, Some(true));
+
+        // Mutable borrow excludes both nested mutable and shared borrows.
+        let mut_ok = cell.try_with_mut(|_| {
+            assert!(cell.try_with_mut(|_| ()).is_none());
+            assert!(cell.try_with_ref(|_| ()).is_none());
+            true
+        });
+        assert_eq!(mut_ok, Some(true));
+
+        // Borrows release cleanly after closure returns.
+        assert_eq!(cell.try_with_mut(|_| 42u32), Some(42));
     }
 }

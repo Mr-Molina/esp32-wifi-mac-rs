@@ -268,7 +268,7 @@ impl StaAuthThreshold {
 }
 
 /// Configuration for connecting to a target Wi-Fi network.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct StaConnectConfig {
     /// Target SSID bytes.
     pub ssid: [u8; 32],
@@ -332,13 +332,34 @@ impl StaConnectConfig {
     /// Returns the target SSID slice.
     #[must_use]
     pub fn ssid_bytes(&self) -> &[u8] {
-        &self.ssid[..self.ssid_len]
+        &self.ssid[..self.ssid_len.min(self.ssid.len())]
     }
 
     /// Returns the passphrase slice.
     #[must_use]
     pub fn passphrase_bytes(&self) -> &[u8] {
-        &self.passphrase[..self.passphrase_len]
+        &self.passphrase[..self.passphrase_len.min(self.passphrase.len())]
+    }
+}
+
+impl Drop for StaConnectConfig {
+    fn drop(&mut self) {
+        volatile_zeroize(&mut self.passphrase);
+    }
+}
+
+impl fmt::Debug for StaConnectConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StaConnectConfig")
+            .field("ssid", &self.ssid_bytes())
+            .field("ssid_len", &self.ssid_len)
+            .field("passphrase", &"[REDACTED]")
+            .field("passphrase_len", &self.passphrase_len)
+            .field("target_bssid", &self.target_bssid)
+            .field("min_rssi", &self.min_rssi)
+            .field("pmf", &self.pmf)
+            .field("auth_threshold", &self.auth_threshold)
+            .finish()
     }
 }
 
@@ -1049,6 +1070,16 @@ impl StaMacCore {
         self.beacon_miss_timeout_ms = DEFAULT_BEACON_MISS_TIMEOUT_MS;
         self.consecutive_keepalive_failures = 0;
         self.country = CountryCode::World;
+        self.country_policy = CountryPolicy::Manual(CountryCode::World);
+        self.csa_state = CsaState::empty();
+        self.pending_ap_csa = None;
+        self.ft_ctx = FtKeyContext::empty();
+        volatile_zeroize(&mut self.ft_snonce);
+        self.ft_target_bssid = None;
+        self.ft_target_channel = 0;
+        self.ft_mdid = None;
+        self.neighbors = [NeighborReportEntry::empty(); 8];
+        self.neighbor_count = 0;
         self.scan_order = [0u8; 14];
         self.scan_order_len = 0;
         self.scan_order_idx = 0;
@@ -1409,7 +1440,7 @@ impl StaMacCore {
     /// [`Self::start_connect`] so `start_connect` sees unchanged credentials
     /// and a populated PMK cache.
     pub fn precompute_pmk(&mut self, config: &StaConnectConfig) -> Result<(), StaError> {
-        self.apply_connect_config(*config)?;
+        self.apply_connect_config(config.clone())?;
         self.ensure_cached_pmk()
     }
 
@@ -1924,13 +1955,9 @@ impl StaMacCore {
         }
         if send_pm0 {
             let seq = self.next_seq();
-            let len = build_null_data_keepalive(&mut self.tx_buf, bssid, self.sta_mac, seq, false)?;
-            let _ = sink.send_mpdu(
-                &self.tx_buf[..len],
-                self.rate_ctrl.mgmt_rate(),
-                true,
-                now_ms,
-            );
+            let mut null_buf = [0u8; 32];
+            let len = build_null_data_keepalive(&mut null_buf, bssid, self.sta_mac, seq, false)?;
+            let _ = sink.send_mpdu(&null_buf[..len], self.rate_ctrl.mgmt_rate(), true, now_ms);
         }
         if self.active_key_mgmt == WPA_KEY_MGMT_NONE {
             let seq = self.next_tid_seq(tid);
@@ -2348,26 +2375,54 @@ impl StaMacCore {
             let owe = OweState::generate(&seed).map_err(|_| StaError::InvalidConfig)?;
             let mut tmp_pmk = [0u8; 32];
             tmp_pmk[0] = 1;
-            let (mut ie, mut ie_len) = self
-                .wpa
-                .start_connect_with_pmk(
-                    self.sta_mac,
-                    candidate.bssid,
-                    Some(&tmp_pmk),
-                    &candidate.ap_ie[..candidate.ap_ie_len],
-                    candidate.proto,
-                    WPA_CIPHER_CCMP,
-                    candidate.group_cipher,
-                    WPA_KEY_MGMT_OWE,
-                    mgmt_group_supp,
-                    rsn_caps,
-                )
-                .map_err(StaError::Handshake)?;
+            let connect_res = self.wpa.start_connect_with_pmk(
+                self.sta_mac,
+                candidate.bssid,
+                Some(&tmp_pmk),
+                &candidate.ap_ie[..candidate.ap_ie_len],
+                candidate.proto,
+                WPA_CIPHER_CCMP,
+                candidate.group_cipher,
+                WPA_KEY_MGMT_OWE,
+                mgmt_group_supp,
+                rsn_caps,
+            );
+            volatile_zeroize(&mut tmp_pmk);
+            let (mut ie, mut ie_len) = connect_res.map_err(StaError::Handshake)?;
             let dh_len = build_owe_dh_ie(SAE_GROUP_P256, owe.public_key_x(), &mut ie[ie_len..])
                 .map_err(|_| StaError::InvalidConfig)?;
             ie_len += dh_len;
             self.owe = Some(owe);
             (ie, ie_len)
+        } else if matches!(
+            selected_akm,
+            WPA_KEY_MGMT_IEEE8021X
+                | WPA_KEY_MGMT_IEEE8021X_SHA256
+                | WPA_KEY_MGMT_IEEE8021X_SUITE_B_192
+        ) {
+            let mut tmp_pmk = [0u8; 32];
+            tmp_pmk[0] = 1;
+            let connect_res = self.wpa.start_connect_with_pmk(
+                self.sta_mac,
+                candidate.bssid,
+                Some(&tmp_pmk),
+                &candidate.ap_ie[..candidate.ap_ie_len],
+                candidate.proto,
+                WPA_CIPHER_CCMP,
+                candidate.group_cipher,
+                selected_akm,
+                mgmt_group_supp,
+                rsn_caps,
+            );
+            volatile_zeroize(&mut tmp_pmk);
+            match connect_res {
+                Ok(res) => res,
+                Err(e) => {
+                    self.record_bssid_failure(candidate.bssid);
+                    let _ = self.handle_disconnection(now_ms, sink);
+                    return Err(StaError::Handshake(e));
+                }
+            }
         } else {
             // Perform fallible PMK derivation, WPA handshake setup, and Auth frame
             // construction BEFORE mutating FSM candidate state or hardware filters.
@@ -2385,7 +2440,7 @@ impl StaMacCore {
                 candidate.proto,
                 WPA_CIPHER_CCMP,
                 candidate.group_cipher,
-                WPA_KEY_MGMT_PSK,
+                selected_akm,
                 mgmt_group_supp,
                 rsn_caps,
             ) {
@@ -2514,10 +2569,18 @@ impl StaMacCore {
                                             &resp.anonce,
                                             target,
                                         ) {
-                                            let tk = ptk_ft.tk;
+                                            let mut tk = ptk_ft.tk;
                                             self.ptk = Some(InstalledCipherKey::new(&tk));
                                             self.ptk_tx_pn = 1;
-                                            sink.on_install_ccmp_key(4, 0, target, &tk)?;
+                                            self.unicast_rx_pn_qos.fill(0);
+                                            self.unicast_rx_replay_qos
+                                                .fill(CcmpReplayWindow64::new());
+                                            self.unicast_rx_pn_non_qos = 0;
+                                            self.mgmt_rx_pn = 0;
+                                            let install_res =
+                                                sink.on_install_ccmp_key(4, 0, target, &tk);
+                                            volatile_zeroize(&mut tk);
+                                            install_res?;
                                             let current_ap =
                                                 self.selected_candidate.map_or(target, |c| c.bssid);
                                             let mut rsn_buf = [0u8; 32];
@@ -2700,27 +2763,27 @@ impl StaMacCore {
                                     .sae
                                     .as_mut()
                                     .and_then(|s| s.process_confirm(&peer_confirm).ok());
-                                let Some(pmk) = pmk_opt else {
+                                let Some(mut pmk) = pmk_opt else {
                                     self.handle_disconnection(now_ms, sink)?;
                                     return Ok(());
                                 };
                                 let (mgmt_group_supp, rsn_caps) =
                                     self.pmf_params_for_akm(self.active_key_mgmt);
-                                let (assoc_ie, assoc_ie_len) = self
-                                    .wpa
-                                    .start_connect_with_pmk(
-                                        self.sta_mac,
-                                        cand.bssid,
-                                        Some(&pmk),
-                                        &cand.ap_ie[..cand.ap_ie_len],
-                                        cand.proto,
-                                        WPA_CIPHER_CCMP,
-                                        cand.group_cipher,
-                                        self.active_key_mgmt,
-                                        mgmt_group_supp,
-                                        rsn_caps,
-                                    )
-                                    .map_err(StaError::Handshake)?;
+                                let connect_res = self.wpa.start_connect_with_pmk(
+                                    self.sta_mac,
+                                    cand.bssid,
+                                    Some(&pmk),
+                                    &cand.ap_ie[..cand.ap_ie_len],
+                                    cand.proto,
+                                    WPA_CIPHER_CCMP,
+                                    cand.group_cipher,
+                                    self.active_key_mgmt,
+                                    mgmt_group_supp,
+                                    rsn_caps,
+                                );
+                                volatile_zeroize(&mut pmk);
+                                let (assoc_ie, assoc_ie_len) =
+                                    connect_res.map_err(StaError::Handshake)?;
                                 self.assoc_ie = assoc_ie;
                                 self.assoc_ie_len = assoc_ie_len;
                                 let seq = self.next_seq();
@@ -2799,11 +2862,12 @@ impl StaMacCore {
                                         .owe
                                         .as_mut()
                                         .and_then(|o| o.derive_pmk(peer_pub, true).ok());
-                                    let Some((pmk, _)) = pmk_res else {
+                                    let Some((mut pmk, _)) = pmk_res else {
                                         self.handle_disconnection(now_ms, sink)?;
                                         return Ok(());
                                     };
                                     self.wpa.set_pmk(&pmk);
+                                    volatile_zeroize(&mut pmk);
                                 }
                                 self.aid = aid;
                                 self.rate_ctrl
@@ -3084,8 +3148,10 @@ impl StaMacCore {
                             }
                         }
                     }
-                } else if let Some((_, count)) =
-                    parse_neighbor_report_resp(parsed.payload, &mut self.neighbors)
+                } else if let Some((_, count)) = self
+                    .selected_candidate
+                    .filter(|cand| parsed.addr2 == cand.bssid)
+                    .and_then(|_| parse_neighbor_report_resp(parsed.payload, &mut self.neighbors))
                 {
                     self.neighbor_count = count;
                 } else if let Some(btm) = parse_btm_req(parsed.payload) {
@@ -3489,11 +3555,19 @@ impl StaMacCore {
                     if let Some(ref mut wapi) = self.wapi_sm {
                         let mut sta_nonce = [0u8; 32];
                         for chunk in sta_nonce.as_chunks_mut::<4>().0 {
-                            let r = sink.hw_random_u32().unwrap_or(0xA5A5_5A5A);
+                            let r = match sink.hw_random_u32() {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    volatile_zeroize(&mut sta_nonce);
+                                    return Err(e);
+                                }
+                            };
                             chunk.copy_from_slice(&r.to_le_bytes());
                         }
                         let mut wai_out = [0u8; 256];
-                        if let Ok(act) = wapi.on_rx_wai(body, &sta_nonce, &mut wai_out) {
+                        let wai_res = wapi.on_rx_wai(body, &sta_nonce, &mut wai_out);
+                        volatile_zeroize(&mut sta_nonce);
+                        if let Ok(act) = wai_res {
                             match act {
                                 WaiAction::Ignore => {}
                                 WaiAction::SendWai(n) => {
@@ -3675,6 +3749,10 @@ impl StaMacCore {
                     return Ok(());
                 }
             }
+            if from_scratch {
+                volatile_zeroize(&mut self.tx_buf[..eapol_start + eapol_len]);
+            }
+            return Ok(());
         }
 
         #[cfg(feature = "wps-dpp")]
@@ -3687,7 +3765,13 @@ impl StaMacCore {
             // EAP-Packet (type 0) -> EAP-Request (code 1) carrying WSC TLV payload after 4B EAP + 1B type (+ 9B expanded header if type==254).
             if eapol_payload.len() >= 9 && eapol_payload[1] == 0 && eapol_payload[4] == 1 {
                 let eap_id = eapol_payload[5];
-                let wsc_offset = if eapol_payload[8] == 254 && eapol_payload.len() >= 18 {
+                let wsc_offset = if eapol_payload[8] == 254 {
+                    if eapol_payload.len() < 18 {
+                        if from_scratch {
+                            volatile_zeroize(&mut self.tx_buf[..eapol_start + eapol_len]);
+                        }
+                        return Err(StaError::Frame(FrameError::MalformedHeader));
+                    }
                     18
                 } else {
                     9
@@ -3711,6 +3795,9 @@ impl StaMacCore {
                 };
                 if from_scratch {
                     volatile_zeroize(&mut self.tx_buf[..eapol_start + eapol_len]);
+                }
+                if tx_len > wsc_out.len() {
+                    return Err(StaError::BufferTooSmall);
                 }
                 let eap_total = 14 + tx_len;
                 let mut eapol_frame = [0u8; 530];
@@ -3881,10 +3968,14 @@ impl StaMacCore {
                         self.tx_ba.stop();
                         self.frag_reasm.on_rekey();
                     }
-                    if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
-                        sink.on_install_ccmp_key(STA_PTK_KEY_SLOT, 0, bssid, &tk)?;
-                    }
+                    let install_res =
+                        if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
+                            sink.on_install_ccmp_key(STA_PTK_KEY_SLOT, 0, bssid, &tk)
+                        } else {
+                            Ok(())
+                        };
                     volatile_zeroize(&mut tk);
+                    install_res?;
                 }
 
                 if install.gtk_len >= 16 {
@@ -3909,26 +4000,41 @@ impl StaMacCore {
                         2 | 0 => 1,
                         _ => 2,
                     };
-                    if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
-                        sink.on_install_ccmp_key(gtk_slot, gtk_kid, bssid, &gtk_key)?;
-                    }
+                    let install_res =
+                        if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
+                            sink.on_install_ccmp_key(gtk_slot, gtk_kid, bssid, &gtk_key)
+                        } else {
+                            Ok(())
+                        };
                     volatile_zeroize(&mut gtk_key);
+                    install_res?;
                 }
 
                 if install.has_igtk {
-                    let ipn = (install.igtk_pn[0] as u64)
-                        | ((install.igtk_pn[1] as u64) << 8)
-                        | ((install.igtk_pn[2] as u64) << 16)
-                        | ((install.igtk_pn[3] as u64) << 24)
-                        | ((install.igtk_pn[4] as u64) << 32)
-                        | ((install.igtk_pn[5] as u64) << 40);
-                    if let Ok(igtk_state) = IgtkState::new(
-                        install.igtk_idx,
-                        &install.igtk[..16],
-                        BipCipher::Cmac128,
-                        ipn,
-                    ) {
-                        self.igtk = Some(igtk_state);
+                    let same_igtk = self.igtk.as_ref().is_some_and(|existing| {
+                        existing.key_id == install.igtk_idx
+                            && usize::from(existing.key_len) == 16
+                            && ct_eq(&existing.key[..16], &install.igtk[..16])
+                    });
+                    if !same_igtk {
+                        let ipn = (install.igtk_pn[0] as u64)
+                            | ((install.igtk_pn[1] as u64) << 8)
+                            | ((install.igtk_pn[2] as u64) << 16)
+                            | ((install.igtk_pn[3] as u64) << 24)
+                            | ((install.igtk_pn[4] as u64) << 32)
+                            | ((install.igtk_pn[5] as u64) << 40);
+                        match IgtkState::new(
+                            install.igtk_idx,
+                            &install.igtk[..16],
+                            BipCipher::Cmac128,
+                            ipn,
+                        ) {
+                            Ok(igtk_state) => self.igtk = Some(igtk_state),
+                            Err(_) => {
+                                let _ = self.handle_disconnection(now_ms, sink);
+                                return Err(StaError::Handshake(HandshakeError::BadParam));
+                            }
+                        }
                     }
                 }
 
@@ -4098,19 +4204,28 @@ impl StaMacCore {
         let Some(ref ptk) = self.ptk else {
             return Ok(());
         };
-        let ptk_bytes = *ptk.as_bytes();
         let pn = self.ptk_tx_pn.saturating_add(1);
         if pn > MAX_CCMP_PN {
             return Err(StaError::InvalidConfig);
         }
+        let mut ptk_bytes = *ptk.as_bytes();
         self.ptk_tx_pn = pn;
         let seq = self.next_seq();
         let mut plain = [0u8; 32];
-        let plen = build_sa_query_resp(&mut plain, bssid, self.sta_mac, bssid, tx_id, seq)?;
-        let mut hdr = [0u8; 24];
-        hdr.copy_from_slice(&plain[..24]);
-        let enc_len =
-            encrypt_protected_mgmt_ccmp(&ptk_bytes, pn, &hdr, &plain[24..plen], &mut self.tx_buf)?;
+        let enc_res = build_sa_query_resp(&mut plain, bssid, self.sta_mac, bssid, tx_id, seq)
+            .and_then(|plen| {
+                let mut hdr = [0u8; 24];
+                hdr.copy_from_slice(&plain[..24]);
+                encrypt_protected_mgmt_ccmp(
+                    &ptk_bytes,
+                    pn,
+                    &hdr,
+                    &plain[24..plen],
+                    &mut self.tx_buf,
+                )
+            });
+        volatile_zeroize(&mut ptk_bytes);
+        let enc_len = enc_res?;
         sink.send_mpdu(
             &self.tx_buf[..enc_len],
             self.rate_ctrl.mgmt_rate(),

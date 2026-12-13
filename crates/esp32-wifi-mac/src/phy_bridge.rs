@@ -7,9 +7,9 @@
 use core::fmt;
 use core::sync::atomic::Ordering;
 #[cfg(target_has_atomic = "32")]
-use core::sync::atomic::{AtomicBool, AtomicU8};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
 #[cfg(not(target_has_atomic = "32"))]
-use portable_atomic::{AtomicBool, AtomicU8};
+use portable_atomic::{AtomicBool, AtomicU8, AtomicUsize};
 
 #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
 use crate::regs::DPORT_CORE_RST_EN_REG;
@@ -24,10 +24,10 @@ use crate::regs::DPORT_WIFI_CLK_WIFI_EN_M;
 #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
 use crate::regs::RX_CTRL_REG;
 
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(target_os = "none"))]
 #[cfg(target_has_atomic = "32")]
 use core::sync::atomic::{AtomicI8, AtomicU32};
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(target_os = "none"))]
 #[cfg(not(target_has_atomic = "32"))]
 use portable_atomic::{AtomicI8, AtomicU32};
 
@@ -94,7 +94,7 @@ pub enum WifiBandwidth {
 
 impl WifiBandwidth {
     #[inline]
-    #[cfg(not(target_arch = "xtensa"))]
+    #[cfg(not(target_os = "none"))]
     const fn from_u8(val: u8) -> Self {
         match val {
             1 => Self::Ht40,
@@ -124,9 +124,11 @@ pub fn phy_regulatory_domain() -> RegulatoryDomain {
 pub enum PhyBridgeError {
     /// Specified channel is outside the active regulatory 2.4 GHz range.
     InvalidChannel(u8),
-    /// Requested a PHY/MAC reset while no [`XtensaPhySession`] (or host mock
+    /// Requested a PHY/MAC operation while no [`XtensaPhySession`] (or host mock
     /// PHY session) is active.
     PhySessionInactive,
+    /// PHY control operation is not implemented for the compiled bare-metal silicon target.
+    UnsupportedTarget,
 }
 
 impl fmt::Display for PhyBridgeError {
@@ -138,6 +140,9 @@ impl fmt::Display for PhyBridgeError {
             ),
             Self::PhySessionInactive => {
                 f.write_str("PHY session is not active (initialize XtensaPhySession first)")
+            }
+            Self::UnsupportedTarget => {
+                f.write_str("PHY bridge operation is unsupported on this bare-metal target")
             }
         }
     }
@@ -151,14 +156,14 @@ impl fmt::Display for PhyBridgeError {
 /// non-reentrant `libphy.a` / `libcoexist.a` RMW sequences.
 static MMIO_RMW_LOCK: AtomicBool = AtomicBool::new(false);
 
-/// Tracks whether an [`XtensaPhySession`] (or mock PHY session) is active.
-static PHY_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Reference count of active [`XtensaPhySession`] (or mock PHY session) handles.
+static PHY_SESSION_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Returns `true` if a hardware (or mock) PHY session is currently active.
 #[inline]
 #[must_use]
 pub fn is_phy_session_active() -> bool {
-    PHY_SESSION_ACTIVE.load(Ordering::Acquire)
+    PHY_SESSION_COUNT.load(Ordering::Acquire) > 0
 }
 
 /// RAII guard for [`MMIO_RMW_LOCK`] that masks local interrupts on Xtensa
@@ -192,7 +197,17 @@ impl MmioRmwGuard {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            core::hint::spin_loop();
+            // Avoid AB-BA deadlock with `DualCoreDportGuard`: if the lock holder
+            // requested an ECO 3.10 peer park while our local interrupts are masked
+            // (`rsil 15`), park cooperatively in IRAM until released.
+            let core = current_core_id();
+            if CORE_STALL_ISR_REGISTERED[core].load(Ordering::Acquire)
+                && DPORT_STALL_REQUESTED.load(Ordering::Acquire)
+            {
+                park_current_core_in_iram();
+            } else {
+                core::hint::spin_loop();
+            }
         }
 
         #[cfg(target_arch = "xtensa")]
@@ -256,11 +271,11 @@ pub(crate) fn with_mmio_rmw_lock<R, F: FnOnce() -> R>(f: F) -> R {
 
 /// ESP32 DPORT software interrupt 2 register (`DPORT_CPU_INTR_FROM_CPU_2_REG`),
 /// used to trigger the cross-core ECO 3.10 IRAM park ISR on the peer core.
-#[cfg(target_arch = "xtensa")]
+#[cfg(all(target_arch = "xtensa", feature = "esp32"))]
 const DPORT_CPU_INTR_FROM_CPU_2_REG: u32 = 0x3FF0_00E4;
 
 /// Bit 0 of [`DPORT_CPU_INTR_FROM_CPU_2_REG`]: assert/clear CPU interrupt 2.
-#[cfg(target_arch = "xtensa")]
+#[cfg(all(target_arch = "xtensa", feature = "esp32"))]
 const DPORT_CPU_INTR_FROM_CPU_2: u32 = 1 << 0;
 
 /// Per-core flag indicating whether that core has registered the ECO 3.10
@@ -277,7 +292,7 @@ static CORE_STALLED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(
 static DPORT_STALL_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// Host simulation latch mirroring `DPORT_CPU_INTR_FROM_CPU_2_REG`.
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(target_os = "none"))]
 static HOST_DPORT_INTR_FROM_CPU_2: AtomicBool = AtomicBool::new(false);
 
 /// Returns the active CPU core index (`0` = PRO_CPU, `1` = APP_CPU).
@@ -299,11 +314,11 @@ fn current_core_id() -> usize {
         }
         ((prid >> 13) & 1) as usize
     }
-    #[cfg(all(not(target_arch = "xtensa"), test))]
+    #[cfg(all(not(target_os = "none"), test))]
     {
         test_sync::host_core_id()
     }
-    #[cfg(all(not(target_arch = "xtensa"), not(test)))]
+    #[cfg(all(not(target_arch = "xtensa"), any(target_os = "none", not(test))))]
     {
         0
     }
@@ -322,12 +337,25 @@ pub fn register_dual_core_dport_stall_isr() {
     CORE_STALL_ISR_REGISTERED[core].store(true, Ordering::Release);
 }
 
-/// Parks the current core in IRAM while `DPORT_STALL_REQUESTED` is asserted.
-#[cfg(any(target_arch = "xtensa", test))]
+/// Parks the current core in IRAM while `DPORT_STALL_REQUESTED` is asserted,
+/// raising `PS.INTLEVEL` to 15 on Xtensa so higher-priority ISRs cannot
+/// preempt the parked core and touch flash cache or DPORT registers.
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 #[inline]
 fn park_current_core_in_iram() {
     #[cfg(target_arch = "xtensa")]
+    let prev_ps = {
+        let ps: u32;
+        // JUSTIFICATION: Masking all local interrupts on the parked core prevents
+        // higher-priority ISRs from running flash-resident code or DPORT reads
+        // during the ESP32 ECO 3.10 stall window.
+        // SAFETY: `rsil` raises PS.INTLEVEL to 15 atomically and `wsr.ps` restores it below.
+        unsafe {
+            core::arch::asm!("rsil {0}, 15", out(reg) ps, options(nostack));
+        }
+        ps
+    };
+    #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
     {
         // JUSTIFICATION: Clears the `DPORT_CPU_INTR_FROM_CPU_2_REG` software
         // interrupt latch before acknowledging the IRAM park state.
@@ -344,6 +372,19 @@ fn park_current_core_in_iram() {
         core::hint::spin_loop();
     }
     CORE_STALLED[core].store(false, Ordering::Release);
+    #[cfg(target_arch = "xtensa")]
+    {
+        // JUSTIFICATION: Restores prior Xtensa interrupt mask after unparking.
+        // SAFETY: `prev_ps` was captured from `rsil` on this core above.
+        unsafe {
+            core::arch::asm!(
+                "wsr.ps {0}",
+                "rsync",
+                in(reg) prev_ps,
+                options(nostack)
+            );
+        }
+    }
 }
 
 /// Xtensa C-ABI interrupt handler for `ETS_FROM_CPU_INTR2_SOURCE`, placed in
@@ -351,7 +392,7 @@ fn park_current_core_in_iram() {
 ///
 /// # Safety
 /// Must only be invoked as the `DPORT_CPU_INTR_FROM_CPU_2_REG` ISR on Xtensa.
-#[cfg(target_arch = "xtensa")]
+#[cfg(all(target_arch = "xtensa", feature = "esp32"))]
 #[link_section = ".iram1.text"]
 pub unsafe extern "C" fn dual_core_dport_stall_isr(_arg: *mut core::ffi::c_void) {
     park_current_core_in_iram();
@@ -368,36 +409,47 @@ impl DualCoreDportGuard {
     #[inline]
     fn acquire() -> Self {
         let mmio_guard = MmioRmwGuard::acquire();
-        let this_cpu = current_core_id();
-        let other_cpu = 1 - this_cpu;
-        let stalled_peer = if CORE_STALL_ISR_REGISTERED[other_cpu].load(Ordering::Acquire) {
-            DPORT_STALL_REQUESTED.store(true, Ordering::Release);
-            #[cfg(target_arch = "xtensa")]
-            {
-                // JUSTIFICATION: Asserts `DPORT_CPU_INTR_FROM_CPU_2_REG` to
-                // trigger the peer core's IRAM park ISR for ECO 3.10 safety.
-                // SAFETY: `DPORT_CPU_INTR_FROM_CPU_2_REG` is a valid 4-byte
-                // aligned ESP32 DPORT register; `MmioRmwGuard` holds the
-                // cross-core lock and masks local interrupts.
-                unsafe {
-                    core::ptr::write_volatile(
-                        DPORT_CPU_INTR_FROM_CPU_2_REG as *mut u32,
-                        DPORT_CPU_INTR_FROM_CPU_2,
-                    );
-                    core::arch::asm!("memw", options(nostack, preserves_flags));
+        #[cfg(any(
+            all(target_arch = "xtensa", feature = "esp32"),
+            not(target_os = "none")
+        ))]
+        let stalled_peer = {
+            let this_cpu = current_core_id();
+            let other_cpu = 1 - this_cpu;
+            if CORE_STALL_ISR_REGISTERED[other_cpu].load(Ordering::Acquire) {
+                DPORT_STALL_REQUESTED.store(true, Ordering::Release);
+                #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
+                {
+                    // JUSTIFICATION: Asserts `DPORT_CPU_INTR_FROM_CPU_2_REG` to
+                    // trigger the peer core's IRAM park ISR for ECO 3.10 safety.
+                    // SAFETY: `DPORT_CPU_INTR_FROM_CPU_2_REG` is a valid 4-byte
+                    // aligned ESP32 DPORT register; `MmioRmwGuard` holds the
+                    // cross-core lock and masks local interrupts.
+                    unsafe {
+                        core::ptr::write_volatile(
+                            DPORT_CPU_INTR_FROM_CPU_2_REG as *mut u32,
+                            DPORT_CPU_INTR_FROM_CPU_2,
+                        );
+                        core::arch::asm!("memw", options(nostack, preserves_flags));
+                    }
                 }
+                #[cfg(not(target_os = "none"))]
+                {
+                    HOST_DPORT_INTR_FROM_CPU_2.store(true, Ordering::Release);
+                }
+                while !CORE_STALLED[other_cpu].load(Ordering::Acquire) {
+                    core::hint::spin_loop();
+                }
+                Some(other_cpu)
+            } else {
+                None
             }
-            #[cfg(not(target_arch = "xtensa"))]
-            {
-                HOST_DPORT_INTR_FROM_CPU_2.store(true, Ordering::Release);
-            }
-            while !CORE_STALLED[other_cpu].load(Ordering::Acquire) {
-                core::hint::spin_loop();
-            }
-            Some(other_cpu)
-        } else {
-            None
         };
+        #[cfg(all(
+            target_os = "none",
+            not(all(target_arch = "xtensa", feature = "esp32"))
+        ))]
+        let stalled_peer = None;
 
         Self {
             _mmio_guard: mmio_guard,
@@ -432,71 +484,79 @@ pub fn with_dual_core_dport_lock<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Non-elidable calibrated cycle delay on Xtensa using `rsr.ccount`.
+/// Non-elidable calibrated cycle delay on Xtensa using `rsr.ccount`, split into
+/// bounded 1 ms chunks (`240_000` cycles << `u32::MAX / 2`) so large `us`
+/// values can never saturate to `u32::MAX` and wrap-spin forever.
 #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
 #[inline]
 fn xtensa_delay_us_ccount(us: u32) {
     const CYCLES_PER_US: u32 = 240;
-    let target_cycles = us.saturating_mul(CYCLES_PER_US);
-    let start: u32;
-    // JUSTIFICATION: Reading Xtensa CCOUNT provides a non-elidable hardware
-    // cycle counter for calibrated reset pulse durations.
-    // SAFETY: `rsr.ccount` only reads the processor cycle counter register.
-    unsafe {
-        core::arch::asm!(
-            "rsr.ccount {0}",
-            out(reg) start,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    loop {
-        let now: u32;
-        // JUSTIFICATION: Volatile CCOUNT read prevents LLVM from eliding the
-        // hardware reset hold loop.
+    const CHUNK_US: u32 = 1_000;
+    let mut remaining = us;
+    while remaining > 0 {
+        let chunk = remaining.min(CHUNK_US);
+        let target_cycles = chunk * CYCLES_PER_US;
+        let start: u32;
+        // JUSTIFICATION: Reading Xtensa CCOUNT provides a non-elidable hardware
+        // cycle counter for calibrated reset pulse durations.
         // SAFETY: `rsr.ccount` only reads the processor cycle counter register.
         unsafe {
             core::arch::asm!(
                 "rsr.ccount {0}",
-                out(reg) now,
+                out(reg) start,
                 options(nomem, nostack, preserves_flags)
             );
         }
-        if now.wrapping_sub(start) >= target_cycles {
-            break;
+        loop {
+            let now: u32;
+            // JUSTIFICATION: Volatile CCOUNT read prevents LLVM from eliding the
+            // hardware reset hold loop.
+            // SAFETY: `rsr.ccount` only reads the processor cycle counter register.
+            unsafe {
+                core::arch::asm!(
+                    "rsr.ccount {0}",
+                    out(reg) now,
+                    options(nomem, nostack, preserves_flags)
+                );
+            }
+            if now.wrapping_sub(start) >= target_cycles {
+                break;
+            }
         }
+        remaining -= chunk;
     }
 }
 
 // ============================================================================
-// Host Simulation State (not(target_arch = "xtensa"))
+// Host Simulation State (not(target_os = "none"))
 // ============================================================================
 
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(target_os = "none"))]
 static MOCK_CHANNEL: AtomicU8 = AtomicU8::new(1);
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(target_os = "none"))]
 static MOCK_AGC_ENABLED: AtomicBool = AtomicBool::new(true);
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(target_os = "none"))]
 static MOCK_RX_ENABLED: AtomicBool = AtomicBool::new(false);
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(target_os = "none"))]
 static MOCK_PHY_ENABLED: AtomicBool = AtomicBool::new(false);
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(target_os = "none"))]
 static MOCK_MAX_TX_POWER_QDBM: AtomicI8 = AtomicI8::new(0);
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(target_os = "none"))]
 static MOCK_BB_WDT_ENABLED: AtomicBool = AtomicBool::new(false);
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(target_os = "none"))]
 static MOCK_LOW_RATE_DISABLED: AtomicBool = AtomicBool::new(false);
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(target_os = "none"))]
 static MOCK_LOW_RATE_ENABLED: AtomicBool = AtomicBool::new(false);
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(target_os = "none"))]
 static MOCK_PWCTRL_BG_CALLS: AtomicU32 = AtomicU32::new(0);
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(target_os = "none"))]
 static MOCK_BANDWIDTH: AtomicU8 = AtomicU8::new(WifiBandwidth::Ht20 as u8);
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(target_os = "none"))]
 static MOCK_LAST_CAL_MODE: AtomicU8 = AtomicU8::new(u8::MAX);
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(target_os = "none"))]
 static MOCK_CAL_CHECK_FAIL: AtomicBool = AtomicBool::new(false);
 
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(target_os = "none"))]
 /// Snapshot of the host-side PHY mock state for test inspection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostPhyMockState {
@@ -522,7 +582,7 @@ pub struct HostPhyMockState {
     pub last_cal_mode: Option<PhyCalMode>,
 }
 
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(target_os = "none"))]
 /// Captures a snapshot of the host mock PHY state.
 #[must_use]
 pub fn host_mock_snapshot() -> HostPhyMockState {
@@ -546,14 +606,14 @@ pub fn host_mock_snapshot() -> HostPhyMockState {
     }
 }
 
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(target_os = "none"))]
 /// Resets the host mock PHY state to baseline defaults.
 pub fn host_mock_reset() {
     MOCK_CHANNEL.store(1, Ordering::SeqCst);
     MOCK_AGC_ENABLED.store(true, Ordering::SeqCst);
     MOCK_RX_ENABLED.store(false, Ordering::SeqCst);
     MOCK_PHY_ENABLED.store(false, Ordering::SeqCst);
-    PHY_SESSION_ACTIVE.store(false, Ordering::SeqCst);
+    PHY_SESSION_COUNT.store(0, Ordering::SeqCst);
     MOCK_MAX_TX_POWER_QDBM.store(0, Ordering::SeqCst);
     MOCK_BB_WDT_ENABLED.store(false, Ordering::SeqCst);
     MOCK_LOW_RATE_DISABLED.store(false, Ordering::SeqCst);
@@ -565,25 +625,25 @@ pub fn host_mock_reset() {
     ACTIVE_REG_DOMAIN.store(RegulatoryDomain::Etsi as u8, Ordering::SeqCst);
 }
 
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(target_os = "none"))]
 /// Configures whether the next host `PhyCalMode::Partial` check simulates
 /// `ESP_CAL_DATA_CHECK_FAIL` and falls back to `PhyCalMode::Full`.
 pub fn host_mock_set_cal_check_fail(fail: bool) {
     MOCK_CAL_CHECK_FAIL.store(fail, Ordering::SeqCst);
 }
 
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(target_os = "none"))]
 /// Returns whether 802.11b low-rate CCK modulation is enabled on host.
 #[must_use]
 pub fn host_mock_is_low_rate_enabled() -> bool {
     MOCK_LOW_RATE_ENABLED.load(Ordering::SeqCst)
 }
 
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(target_os = "none"))]
 /// Sets the mock PHY hardware enabled state on host.
 pub fn host_mock_set_phy_enabled(enabled: bool) {
     MOCK_PHY_ENABLED.store(enabled, Ordering::SeqCst);
-    PHY_SESSION_ACTIVE.store(enabled, Ordering::SeqCst);
+    PHY_SESSION_COUNT.store(usize::from(enabled), Ordering::SeqCst);
 }
 
 // ============================================================================
@@ -731,7 +791,7 @@ impl XtensaPhySession {
             }
 
             MOCK_PHY_ENABLED.store(true, Ordering::SeqCst);
-            PHY_SESSION_ACTIVE.store(true, Ordering::Release);
+            PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);
             Self { _host_marker: () }
         }
 
@@ -822,7 +882,7 @@ impl XtensaPhySession {
                 guard
             };
 
-            PHY_SESSION_ACTIVE.store(true, Ordering::Release);
+            PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);
             Self {
                 _init_guard: init_guard,
                 _clock_guard: clock_guard,
@@ -856,10 +916,14 @@ impl XtensaPhySession {
                     Some(esp_phy::CalibrationResult::DataCheckFailed)
                 )
             {
-                cal_buf[0..4].copy_from_slice(&[0xC4, 0x1B, 0xA7, 0x01]);
-                store.save(&cal_buf);
+                let mut fresh_1904 = [0u8; CAL_PAYLOAD_LEN];
+                if esp_phy::backup_phy_calibration_data(&mut fresh_1904).is_ok() {
+                    cal_buf[..CAL_PAYLOAD_LEN].copy_from_slice(&fresh_1904);
+                    cal_buf[CAL_PAYLOAD_LEN..].fill(0);
+                    store.save(&cal_buf);
+                }
             }
-            PHY_SESSION_ACTIVE.store(true, Ordering::Release);
+            PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);
             Self {
                 _init_guard: init_guard,
                 _clock_guard: clock_guard,
@@ -869,12 +933,12 @@ impl XtensaPhySession {
 
     #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
     fn enable_dport_wifi_clocks() {
-        with_mmio_rmw_lock(|| {
+        with_dual_core_dport_lock(|| {
             // JUSTIFICATION: DPORT Wi-Fi and Bluetooth common clock gating
-            // requires volatile MMIO read-modify-write under ECO 3.10 lock.
+            // requires volatile MMIO read-modify-write under ECO 3.10 dual-core lock.
             // SAFETY: DPORT_WIFI_CLK_EN_REG is a valid 4-byte aligned ESP32
-            // MMIO register (soc/dport_reg.h). Interrupts are masked and
-            // cross-core lock + `memw` are held by `with_mmio_rmw_lock`.
+            // MMIO register (soc/dport_reg.h). Interrupts are masked, peer core
+            // is parked in IRAM, and cross-core lock + `memw` are held.
             unsafe {
                 let clk_ptr = DPORT_WIFI_CLK_EN_REG as *mut u32;
                 let clk = core::ptr::read_volatile(clk_ptr);
@@ -894,7 +958,7 @@ impl XtensaPhySession {
         #[cfg(not(target_os = "none"))]
         {
             MOCK_PHY_ENABLED.store(true, Ordering::SeqCst);
-            PHY_SESSION_ACTIVE.store(true, Ordering::Release);
+            PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);
             Self { _host_marker: () }
         }
         #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
@@ -904,7 +968,7 @@ impl XtensaPhySession {
 
             let clock_guard = esp_phy::enable_phy_clock();
             let init_guard = esp_phy::enable_phy();
-            PHY_SESSION_ACTIVE.store(true, Ordering::Release);
+            PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);
 
             Self {
                 _init_guard: init_guard,
@@ -918,7 +982,7 @@ impl XtensaPhySession {
         {
             let clock_guard = esp_phy::enable_phy_clock();
             let init_guard = esp_phy::enable_phy();
-            PHY_SESSION_ACTIVE.store(true, Ordering::Release);
+            PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);
 
             Self {
                 _init_guard: init_guard,
@@ -937,11 +1001,25 @@ impl XtensaPhySession {
 
 impl Drop for XtensaPhySession {
     fn drop(&mut self) {
+        let mut cur = PHY_SESSION_COUNT.load(Ordering::Acquire);
+        let prev = loop {
+            let next = cur.saturating_sub(1);
+            match PHY_SESSION_COUNT.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(p) => break p,
+                Err(actual) => cur = actual,
+            }
+        };
         #[cfg(not(target_os = "none"))]
-        {
+        if prev <= 1 {
             MOCK_PHY_ENABLED.store(false, Ordering::SeqCst);
         }
-        PHY_SESSION_ACTIVE.store(false, Ordering::Release);
+        #[cfg(target_os = "none")]
+        let _ = prev;
     }
 }
 
@@ -1005,13 +1083,14 @@ pub(crate) fn phy_reset_mac_and_coex() -> Result<(), PhyBridgeError> {
     }
     #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
     {
-        with_mmio_rmw_lock(|| {
+        with_dual_core_dport_lock(|| {
             // JUSTIFICATION: Hardware Wi-Fi MAC core reset, clock gating, and
             // RX DMA state clearing require direct MMIO writes and fences
-            // under ECO 3.10 interrupt-masked cross-core serialization.
+            // under ECO 3.10 dual-core interrupt-masked serialization.
             // SAFETY: DPORT_WIFI_CLK_EN_REG, DPORT_CORE_RST_EN_REG, and
             // RX_CTRL_REG are valid 4-byte aligned ESP32 hardware MMIO
-            // registers. `coex_bt_high_prio` is serialized under the lock.
+            // registers. Peer core is parked in IRAM and `coex_bt_high_prio`
+            // is serialized under the lock.
             unsafe {
                 let clk_ptr = DPORT_WIFI_CLK_EN_REG as *mut u32;
                 let clk = core::ptr::read_volatile(clk_ptr);
@@ -1098,21 +1177,24 @@ pub fn phy_switch_channel(
         not(all(target_arch = "xtensa", feature = "esp32"))
     ))]
     {
-        XTENSA_CHANNEL.store(primary, Ordering::SeqCst);
-        XTENSA_BANDWIDTH.store(bw as u8, Ordering::SeqCst);
+        let _ = bw;
+        return Err(PhyBridgeError::UnsupportedTarget);
     }
 
     #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
     {
+        if !is_phy_session_active() {
+            return Err(PhyBridgeError::PhySessionInactive);
+        }
         let ext_chan = sec_offset as u8;
         let bw_val = bw as u8;
-        XTENSA_CHANNEL.store(primary, Ordering::SeqCst);
-        XTENSA_BANDWIDTH.store(bw_val, Ordering::SeqCst);
         with_mmio_rmw_lock(|| {
+            XTENSA_CHANNEL.store(primary, Ordering::SeqCst);
+            XTENSA_BANDWIDTH.store(bw_val, Ordering::SeqCst);
             // JUSTIFICATION: libphy.a channel configuration requires disabling
             // AGC, updating RF channels/filters, and re-enabling AGC in order.
-            // SAFETY: Serialized via `with_mmio_rmw_lock`; `primary` and
-            // `sec_offset` are validated within `1..=max_chan`.
+            // SAFETY: Serialized via `with_mmio_rmw_lock`; PHY session is active
+            // and `primary`/`sec_offset` are validated within `1..=max_chan`.
             unsafe {
                 disable_wifi_agc();
                 phy_change_channel_nomac(primary, bw_val, 0, ext_chan);
@@ -1123,6 +1205,10 @@ pub fn phy_switch_channel(
         });
     }
 
+    #[cfg(any(
+        not(target_os = "none"),
+        all(target_arch = "xtensa", feature = "esp32")
+    ))]
     Ok(())
 }
 
@@ -1130,6 +1216,30 @@ pub fn phy_switch_channel(
 /// active regulatory domain's maximum channel.
 pub fn phy_switch_channel_20mhz(chan: u8) -> Result<(), PhyBridgeError> {
     phy_switch_channel(chan, HtSecondaryOffset::None)
+}
+
+/// Checked variant of [`phy_arm_bb_wdt`] requiring an active PHY session and
+/// returning [`PhyBridgeError::UnsupportedTarget`] on unsupported bare-metal targets.
+pub fn try_phy_arm_bb_wdt(enable: bool) -> Result<(), PhyBridgeError> {
+    if !is_phy_session_active() {
+        return Err(PhyBridgeError::PhySessionInactive);
+    }
+    #[cfg(all(
+        target_os = "none",
+        not(all(target_arch = "xtensa", feature = "esp32"))
+    ))]
+    {
+        let _ = enable;
+        return Err(PhyBridgeError::UnsupportedTarget);
+    }
+    #[cfg(any(
+        not(target_os = "none"),
+        all(target_arch = "xtensa", feature = "esp32")
+    ))]
+    {
+        phy_arm_bb_wdt(enable);
+        Ok(())
+    }
 }
 
 /// Configures the baseband hardware watchdog interrupt enable state.
@@ -1143,18 +1253,46 @@ pub fn phy_arm_bb_wdt(enable: bool) {
         not(all(target_arch = "xtensa", feature = "esp32"))
     ))]
     {
-        TARGET_BB_WDT_ENABLED.store(enable, Ordering::SeqCst);
+        let _ = enable;
     }
     #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
     {
+        if !is_phy_session_active() {
+            return;
+        }
         let en_val = if enable { 1_u32 } else { 0_u32 };
         with_mmio_rmw_lock(|| {
             // JUSTIFICATION: Configures hardware baseband watchdog in libphy.
-            // SAFETY: `bb_wdt_int_enable` accepts 0 or 1 and is serialized.
+            // SAFETY: `bb_wdt_int_enable` accepts 0 or 1 and PHY session is active.
             unsafe {
                 bb_wdt_int_enable(en_val);
             }
         });
+    }
+}
+
+/// Checked variant of [`phy_set_max_tx_power_qdbm`] requiring an active PHY
+/// session and returning [`PhyBridgeError::UnsupportedTarget`] on unsupported
+/// bare-metal targets.
+pub fn try_phy_set_max_tx_power_qdbm(power_qdbm: i8) -> Result<(), PhyBridgeError> {
+    if !is_phy_session_active() {
+        return Err(PhyBridgeError::PhySessionInactive);
+    }
+    #[cfg(all(
+        target_os = "none",
+        not(all(target_arch = "xtensa", feature = "esp32"))
+    ))]
+    {
+        let _ = power_qdbm;
+        return Err(PhyBridgeError::UnsupportedTarget);
+    }
+    #[cfg(any(
+        not(target_os = "none"),
+        all(target_arch = "xtensa", feature = "esp32")
+    ))]
+    {
+        phy_set_max_tx_power_qdbm(power_qdbm);
+        Ok(())
     }
 }
 
@@ -1171,14 +1309,17 @@ pub fn phy_set_max_tx_power_qdbm(power_qdbm: i8) {
         not(all(target_arch = "xtensa", feature = "esp32"))
     ))]
     {
-        TARGET_MAX_TX_POWER_QDBM.store(clamped as u8, Ordering::SeqCst);
+        let _ = clamped;
     }
     #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
     {
+        if !is_phy_session_active() {
+            return;
+        }
         with_mmio_rmw_lock(|| {
             // JUSTIFICATION: Programs maximum RF TX power ceiling in libphy.
-            // SAFETY: `clamped` is bounded within ESP-IDF PA limits 8..=84 qdBm
-            // and serialized under `with_mmio_rmw_lock`.
+            // SAFETY: `clamped` is bounded within ESP-IDF PA limits 8..=84 qdBm,
+            // PHY session is active, and call is serialized under `with_mmio_rmw_lock`.
             unsafe {
                 phy_set_most_tpw(clamped);
             }
@@ -1194,30 +1335,34 @@ pub fn set_tx_power_qdbm(qdbm: i8) {
     phy_set_max_tx_power_qdbm(qdbm);
 }
 
-#[cfg(target_os = "none")]
+#[cfg(all(target_arch = "xtensa", feature = "esp32"))]
 static XTENSA_CHANNEL: AtomicU8 = AtomicU8::new(1);
-#[cfg(target_os = "none")]
+#[cfg(all(target_arch = "xtensa", feature = "esp32"))]
 static XTENSA_BANDWIDTH: AtomicU8 = AtomicU8::new(0);
-#[cfg(all(
-    target_os = "none",
-    not(all(target_arch = "xtensa", feature = "esp32"))
-))]
-static TARGET_BB_WDT_ENABLED: AtomicBool = AtomicBool::new(false);
-#[cfg(all(
-    target_os = "none",
-    not(all(target_arch = "xtensa", feature = "esp32"))
-))]
-static TARGET_MAX_TX_POWER_QDBM: AtomicU8 = AtomicU8::new(84);
-#[cfg(all(
-    target_os = "none",
-    not(all(target_arch = "xtensa", feature = "esp32"))
-))]
-static TARGET_LOW_RATE_ENABLED: AtomicBool = AtomicBool::new(true);
-#[cfg(all(
-    target_os = "none",
-    not(all(target_arch = "xtensa", feature = "esp32"))
-))]
-static TARGET_PWCTRL_BG_CALLS: AtomicU8 = AtomicU8::new(0);
+
+/// Checked variant of [`set_bandwidth`] requiring an active PHY session and
+/// returning [`PhyBridgeError::UnsupportedTarget`] on unsupported bare-metal targets.
+pub fn try_set_bandwidth(bw: WifiBandwidth) -> Result<(), PhyBridgeError> {
+    if !is_phy_session_active() {
+        return Err(PhyBridgeError::PhySessionInactive);
+    }
+    #[cfg(all(
+        target_os = "none",
+        not(all(target_arch = "xtensa", feature = "esp32"))
+    ))]
+    {
+        let _ = bw;
+        return Err(PhyBridgeError::UnsupportedTarget);
+    }
+    #[cfg(any(
+        not(target_os = "none"),
+        all(target_arch = "xtensa", feature = "esp32")
+    ))]
+    {
+        set_bandwidth(bw);
+        Ok(())
+    }
+}
 
 /// Configures the Wi-Fi channel bandwidth (`Ht20` or `Ht40`) (`GAP-15`).
 ///
@@ -1233,21 +1378,48 @@ pub fn set_bandwidth(bw: WifiBandwidth) {
         not(all(target_arch = "xtensa", feature = "esp32"))
     ))]
     {
-        XTENSA_BANDWIDTH.store(bw as u8, Ordering::SeqCst);
+        let _ = bw;
     }
     #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
     {
+        if !is_phy_session_active() {
+            return;
+        }
         let bw_val = bw as u8;
-        XTENSA_BANDWIDTH.store(bw_val, Ordering::SeqCst);
-        let chan = XTENSA_CHANNEL.load(Ordering::SeqCst);
         with_mmio_rmw_lock(|| {
+            XTENSA_BANDWIDTH.store(bw_val, Ordering::SeqCst);
+            let chan = XTENSA_CHANNEL.load(Ordering::SeqCst);
             // JUSTIFICATION: Programs baseband channel filter width in libphy.
-            // SAFETY: `chan` is within `1..=14` and `bw_val` is `0` or `1`,
-            // serialized under `with_mmio_rmw_lock`.
+            // SAFETY: `chan` is within `1..=14`, `bw_val` is `0` or `1`, PHY
+            // session is active, and state/MMIO updates are serialized.
             unsafe {
                 phy_chan_filt_set(chan, bw_val);
             }
         });
+    }
+}
+
+/// Checked variant of [`phy_disable_11b_low_rate`] requiring an active PHY
+/// session and returning [`PhyBridgeError::UnsupportedTarget`] on unsupported
+/// bare-metal targets.
+pub fn try_phy_disable_11b_low_rate() -> Result<(), PhyBridgeError> {
+    if !is_phy_session_active() {
+        return Err(PhyBridgeError::PhySessionInactive);
+    }
+    #[cfg(all(
+        target_os = "none",
+        not(all(target_arch = "xtensa", feature = "esp32"))
+    ))]
+    {
+        return Err(PhyBridgeError::UnsupportedTarget);
+    }
+    #[cfg(any(
+        not(target_os = "none"),
+        all(target_arch = "xtensa", feature = "esp32")
+    ))]
+    {
+        phy_disable_11b_low_rate();
+        Ok(())
     }
 }
 
@@ -1256,23 +1428,45 @@ pub fn phy_disable_11b_low_rate() {
     #[cfg(not(target_os = "none"))]
     {
         MOCK_LOW_RATE_DISABLED.store(true, Ordering::SeqCst);
+        MOCK_LOW_RATE_ENABLED.store(false, Ordering::SeqCst);
+    }
+    #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
+    {
+        if !is_phy_session_active() {
+            return;
+        }
+        with_mmio_rmw_lock(|| {
+            // JUSTIFICATION: Disables 802.11b CCK low rates to save airtime.
+            // SAFETY: `phy_disable_low_rate` takes no args, PHY session is active, and serialized.
+            unsafe {
+                phy_disable_low_rate();
+            }
+        });
+    }
+}
+
+/// Checked variant of [`phy_set_low_rate_enabled`] requiring an active PHY
+/// session and returning [`PhyBridgeError::UnsupportedTarget`] on unsupported
+/// bare-metal targets.
+pub fn try_phy_set_low_rate_enabled(enabled: bool) -> Result<(), PhyBridgeError> {
+    if !is_phy_session_active() {
+        return Err(PhyBridgeError::PhySessionInactive);
     }
     #[cfg(all(
         target_os = "none",
         not(all(target_arch = "xtensa", feature = "esp32"))
     ))]
     {
-        TARGET_LOW_RATE_ENABLED.store(false, Ordering::SeqCst);
+        let _ = enabled;
+        return Err(PhyBridgeError::UnsupportedTarget);
     }
-    #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
+    #[cfg(any(
+        not(target_os = "none"),
+        all(target_arch = "xtensa", feature = "esp32")
+    ))]
     {
-        with_mmio_rmw_lock(|| {
-            // JUSTIFICATION: Disables 802.11b CCK low rates to save airtime.
-            // SAFETY: `phy_disable_low_rate` takes no args and is serialized.
-            unsafe {
-                phy_disable_low_rate();
-            }
-        });
+        phy_set_low_rate_enabled(enabled);
+        Ok(())
     }
 }
 
@@ -1281,19 +1475,23 @@ pub fn phy_set_low_rate_enabled(enabled: bool) {
     #[cfg(not(target_os = "none"))]
     {
         MOCK_LOW_RATE_ENABLED.store(enabled, Ordering::SeqCst);
+        MOCK_LOW_RATE_DISABLED.store(!enabled, Ordering::SeqCst);
     }
     #[cfg(all(
         target_os = "none",
         not(all(target_arch = "xtensa", feature = "esp32"))
     ))]
     {
-        TARGET_LOW_RATE_ENABLED.store(enabled, Ordering::SeqCst);
+        let _ = enabled;
     }
     #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
     {
+        if !is_phy_session_active() {
+            return;
+        }
         with_mmio_rmw_lock(|| {
             // JUSTIFICATION: Controls 802.11b CCK low-rate state in libphy.
-            // SAFETY: Both FFI symbols take no args and are serialized.
+            // SAFETY: Both FFI symbols take no args, PHY session is active, and serialized.
             unsafe {
                 if enabled {
                     phy_enable_low_rate();
@@ -1305,25 +1503,44 @@ pub fn phy_set_low_rate_enabled(enabled: bool) {
     }
 }
 
-/// Runs a single background TX power control recalibration cycle.
-pub fn phy_run_tx_pwctrl_bg() {
-    #[cfg(not(target_os = "none"))]
-    {
-        MOCK_PWCTRL_BG_CALLS.fetch_add(1, Ordering::SeqCst);
+/// Checked variant of [`phy_run_tx_pwctrl_bg`] requiring an active PHY session
+/// and returning [`PhyBridgeError::UnsupportedTarget`] on unsupported bare-metal targets.
+pub fn try_phy_run_tx_pwctrl_bg() -> Result<(), PhyBridgeError> {
+    if !is_phy_session_active() {
+        return Err(PhyBridgeError::PhySessionInactive);
     }
     #[cfg(all(
         target_os = "none",
         not(all(target_arch = "xtensa", feature = "esp32"))
     ))]
     {
-        TARGET_PWCTRL_BG_CALLS.fetch_add(1, Ordering::SeqCst);
+        return Err(PhyBridgeError::UnsupportedTarget);
+    }
+    #[cfg(any(
+        not(target_os = "none"),
+        all(target_arch = "xtensa", feature = "esp32")
+    ))]
+    {
+        phy_run_tx_pwctrl_bg();
+        Ok(())
+    }
+}
+
+/// Runs a single background TX power control recalibration cycle.
+pub fn phy_run_tx_pwctrl_bg() {
+    #[cfg(not(target_os = "none"))]
+    {
+        MOCK_PWCTRL_BG_CALLS.fetch_add(1, Ordering::SeqCst);
     }
     #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
     {
+        if !is_phy_session_active() {
+            return;
+        }
         with_mmio_rmw_lock(|| {
             // JUSTIFICATION: Performs background TX power calibration against
             // thermal drift in libphy.
-            // SAFETY: Fixed valid control flags (en=1, cal=0), serialized.
+            // SAFETY: Fixed valid control flags (en=1, cal=0), PHY session active, serialized.
             unsafe {
                 tx_pwctrl_background(1, 0);
             }
@@ -1787,6 +2004,132 @@ mod tests {
         assert_eq!(host_mock_snapshot().channel, 1);
         assert_eq!(host_mock_snapshot().bandwidth, WifiBandwidth::Ht20);
 
+        host_mock_reset();
+    }
+
+    #[test]
+    fn test_dual_core_dport_and_mmio_rmw_no_abba_deadlock() {
+        let _guard = lock_host_phy();
+        host_mock_reset_dport_stall_state();
+        host_mock_reset();
+
+        set_host_core_id(0);
+        register_dual_core_dport_stall_isr();
+
+        let core1_registered = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_core1 = std::sync::Arc::new(AtomicBool::new(false));
+        let mmio_iters = std::sync::Arc::new(AtomicU32::new(0));
+
+        let reg_c = std::sync::Arc::clone(&core1_registered);
+        let stop_c = std::sync::Arc::clone(&stop_core1);
+        let iters_c = std::sync::Arc::clone(&mmio_iters);
+
+        // Core 1 continuously acquires `with_mmio_rmw_lock` without servicing any
+        // external ISR, simulating `rsil 15` already active on Core 1.
+        let core1 = std::thread::spawn(move || {
+            set_host_core_id(1);
+            register_dual_core_dport_stall_isr();
+            reg_c.store(true, Ordering::Release);
+            while !stop_c.load(Ordering::Acquire) {
+                let _ = with_mmio_rmw_lock(|| {
+                    iters_c.fetch_add(1, Ordering::Relaxed);
+                });
+                std::thread::yield_now();
+            }
+        });
+
+        while !core1_registered.load(Ordering::Acquire) || mmio_iters.load(Ordering::Relaxed) == 0 {
+            std::thread::yield_now();
+        }
+
+        // Core 0 acquires DualCoreDportGuard repeatedly; cooperative parking in
+        // `MmioRmwGuard::acquire()` must break any AB-BA deadlock.
+        for _ in 0..5 {
+            let out = with_dual_core_dport_lock(|| {
+                assert!(CORE_STALLED[1].load(Ordering::Acquire));
+                77u32
+            });
+            assert_eq!(out, 77);
+        }
+
+        stop_core1.store(true, Ordering::Release);
+        core1.join().expect("core 1 must not deadlock");
+        assert!(mmio_iters.load(Ordering::Relaxed) > 0);
+
+        host_mock_reset_dport_stall_state();
+        host_mock_reset();
+    }
+
+    #[test]
+    fn test_phy_session_refcount_survives_overlapping_drop() {
+        let _guard = lock_host_phy();
+        host_mock_reset();
+
+        assert!(!is_phy_session_active());
+        let s1 = XtensaPhySession::new();
+        let s2 = XtensaPhySession::new();
+        assert!(is_phy_session_active());
+        assert!(host_mock_snapshot().phy_enabled);
+
+        drop(s1);
+        assert!(is_phy_session_active());
+        assert!(host_mock_snapshot().phy_enabled);
+        assert_eq!(phy_reset_mac_and_coex(), Ok(()));
+
+        drop(s2);
+        assert!(!is_phy_session_active());
+        assert!(!host_mock_snapshot().phy_enabled);
+        assert_eq!(
+            phy_reset_mac_and_coex(),
+            Err(PhyBridgeError::PhySessionInactive)
+        );
+        host_mock_reset();
+    }
+
+    #[test]
+    fn test_try_phy_wrappers_require_active_session_and_low_rate_synced() {
+        let _guard = lock_host_phy();
+        host_mock_reset();
+
+        assert_eq!(
+            try_phy_arm_bb_wdt(true),
+            Err(PhyBridgeError::PhySessionInactive)
+        );
+        assert_eq!(
+            try_phy_set_max_tx_power_qdbm(60),
+            Err(PhyBridgeError::PhySessionInactive)
+        );
+        assert_eq!(
+            try_set_bandwidth(WifiBandwidth::Ht40),
+            Err(PhyBridgeError::PhySessionInactive)
+        );
+        assert_eq!(
+            try_phy_disable_11b_low_rate(),
+            Err(PhyBridgeError::PhySessionInactive)
+        );
+        assert_eq!(
+            try_phy_set_low_rate_enabled(true),
+            Err(PhyBridgeError::PhySessionInactive)
+        );
+        assert_eq!(
+            try_phy_run_tx_pwctrl_bg(),
+            Err(PhyBridgeError::PhySessionInactive)
+        );
+
+        let _session = XtensaPhySession::new();
+        assert_eq!(try_phy_set_low_rate_enabled(true), Ok(()));
+        assert!(host_mock_is_low_rate_enabled());
+        assert!(!host_mock_snapshot().low_rate_disabled);
+
+        assert_eq!(try_phy_disable_11b_low_rate(), Ok(()));
+        assert!(!host_mock_is_low_rate_enabled());
+        assert!(host_mock_snapshot().low_rate_disabled);
+
+        assert_eq!(try_phy_set_low_rate_enabled(false), Ok(()));
+        assert!(!host_mock_is_low_rate_enabled());
+        assert!(host_mock_snapshot().low_rate_disabled);
+
+        drop(_session);
         host_mock_reset();
     }
 }

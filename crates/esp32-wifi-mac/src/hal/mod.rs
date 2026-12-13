@@ -85,28 +85,58 @@ pub(crate) fn riscv_memory_fence() {
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 }
 
-/// Reads a monotonic microsecond timestamp from RISC-V `SYSTIMER` or `mcycle`.
+/// Converts a 52-bit RISC-V `SYSTIMER` unit0 `(hi, lo)` pair into microseconds.
+#[cfg(any(target_arch = "riscv32", test))]
 #[inline]
-pub(crate) fn riscv_read_cycle_us(
-    #[cfg_attr(not(target_arch = "riscv32"), allow(unused_variables))] systimer_lo_reg: u32,
-    #[cfg_attr(not(target_arch = "riscv32"), allow(unused_variables))] ticks_per_us: u32,
-) -> u64 {
+pub(crate) const fn systimer_ticks_to_us(hi: u32, lo: u32, ticks_per_us: u32) -> u64 {
+    let divisor = if ticks_per_us == 0 {
+        1
+    } else {
+        ticks_per_us as u64
+    };
+    let ticks = (((hi & 0x000F_FFFF) as u64) << 32) | (lo as u64);
+    ticks / divisor
+}
+
+/// Reads a monotonic 52-bit microsecond timestamp from RISC-V `SYSTIMER` unit0
+/// (`UNIT0_OP` latch + `UNIT0_VALUE_HI` / `UNIT0_VALUE_LO`) without falling back
+/// to `mcycle` when `lo` wraps through `0`.
+#[inline]
+pub(crate) fn riscv_read_cycle_us(systimer_base: u32, ticks_per_us: u32) -> u64 {
     #[cfg(target_arch = "riscv32")]
     {
-        // JUSTIFICATION: Reading `SYSTIMER` unit0 value provides monotonic ticks at 16 MHz.
-        // SAFETY: `systimer_lo_reg` is a 4-byte aligned read-only SYSTIMER MMIO register.
-        let lo = unsafe { core::ptr::read_volatile(systimer_lo_reg as *const u32) };
-        let mcycle_lo: u32;
-        // JUSTIFICATION: Reading `mcycle` CSR is non-privileged/M-mode cycle counter.
-        // SAFETY: `csrr` reads `mcycle` without side effects.
+        const UNIT0_OP_OFFSET: u32 = 0x04;
+        const UNIT0_VALUE_HI_OFFSET: u32 = 0x40;
+        const UNIT0_VALUE_LO_OFFSET: u32 = 0x44;
+        const UNIT0_UPDATE_BIT: u32 = 1 << 30;
+        const UNIT0_VALUE_VALID_BIT: u32 = 1 << 29;
+        const MAX_SYSTIMER_SYNC_POLLS: u32 = 128;
+
+        let op_reg = systimer_base.wrapping_add(UNIT0_OP_OFFSET) as *mut u32;
+        let hi_reg = systimer_base.wrapping_add(UNIT0_VALUE_HI_OFFSET) as *const u32;
+        let lo_reg = systimer_base.wrapping_add(UNIT0_VALUE_LO_OFFSET) as *const u32;
+
+        // JUSTIFICATION: Triggering `UNIT0_UPDATE` latches a coherent 52-bit
+        // snapshot into `UNIT0_VALUE_HI`/`UNIT0_VALUE_LO` on ESP32-C2/C3/C6.
+        // SAFETY: `systimer_base` is a verified 4-byte aligned chip SYSTIMER base.
         unsafe {
-            core::arch::asm!("csrr {0}, mcycle", out(reg) mcycle_lo, options(nomem, nostack, preserves_flags));
+            core::ptr::write_volatile(op_reg, UNIT0_UPDATE_BIT);
+            let mut polls = 0u32;
+            while polls < MAX_SYSTIMER_SYNC_POLLS {
+                if (core::ptr::read_volatile(op_reg as *const u32) & UNIT0_VALUE_VALID_BIT) != 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+                polls += 1;
+            }
+            let hi = core::ptr::read_volatile(hi_reg);
+            let lo = core::ptr::read_volatile(lo_reg);
+            systimer_ticks_to_us(hi, lo, ticks_per_us)
         }
-        let ticks = if lo != 0 { lo } else { mcycle_lo };
-        u64::from(ticks) / u64::from(ticks_per_us.max(1))
     }
     #[cfg(not(target_arch = "riscv32"))]
     {
+        let _ = (systimer_base, ticks_per_us);
         0
     }
 }
@@ -128,26 +158,88 @@ pub(crate) const fn is_valid_chip_mmio_addr(
             || (addr >= clk_start && addr <= clk_end))
 }
 
-/// Returns `true` if `addr` is a valid readable MMIO register on any supported silicon target.
+/// Returns `true` if `addr` is a valid readable MMIO register on the active
+/// bare-metal silicon target, or on any supported target in host tests.
 #[inline]
 pub(crate) fn is_valid_any_chip_mmio_read_addr(addr: u32) -> bool {
-    Esp32Chip::is_valid_mmio_read_addr(addr)
-        || Esp32S2Chip::is_valid_mmio_read_addr(addr)
-        || Esp32S3Chip::is_valid_mmio_read_addr(addr)
-        || Esp32C2Chip::is_valid_mmio_read_addr(addr)
-        || Esp32C3Chip::is_valid_mmio_read_addr(addr)
-        || Esp32C6Chip::is_valid_mmio_read_addr(addr)
+    #[cfg(target_os = "none")]
+    {
+        #[cfg(feature = "esp32")]
+        {
+            Esp32Chip::is_valid_mmio_read_addr(addr)
+        }
+        #[cfg(feature = "esp32s2")]
+        {
+            Esp32S2Chip::is_valid_mmio_read_addr(addr)
+        }
+        #[cfg(feature = "esp32s3")]
+        {
+            Esp32S3Chip::is_valid_mmio_read_addr(addr)
+        }
+        #[cfg(feature = "esp32c2")]
+        {
+            Esp32C2Chip::is_valid_mmio_read_addr(addr)
+        }
+        #[cfg(feature = "esp32c3")]
+        {
+            Esp32C3Chip::is_valid_mmio_read_addr(addr)
+        }
+        #[cfg(feature = "esp32c6")]
+        {
+            Esp32C6Chip::is_valid_mmio_read_addr(addr)
+        }
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        Esp32Chip::is_valid_mmio_read_addr(addr)
+            || Esp32S2Chip::is_valid_mmio_read_addr(addr)
+            || Esp32S3Chip::is_valid_mmio_read_addr(addr)
+            || Esp32C2Chip::is_valid_mmio_read_addr(addr)
+            || Esp32C3Chip::is_valid_mmio_read_addr(addr)
+            || Esp32C6Chip::is_valid_mmio_read_addr(addr)
+    }
 }
 
-/// Returns `true` if `addr` is a valid writable MMIO register on any supported silicon target.
+/// Returns `true` if `addr` is a valid writable MMIO register on the active
+/// bare-metal silicon target, or on any supported target in host tests.
 #[inline]
 pub(crate) fn is_valid_any_chip_mmio_write_addr(addr: u32) -> bool {
-    Esp32Chip::is_valid_mmio_write_addr(addr)
-        || Esp32S2Chip::is_valid_mmio_write_addr(addr)
-        || Esp32S3Chip::is_valid_mmio_write_addr(addr)
-        || Esp32C2Chip::is_valid_mmio_write_addr(addr)
-        || Esp32C3Chip::is_valid_mmio_write_addr(addr)
-        || Esp32C6Chip::is_valid_mmio_write_addr(addr)
+    #[cfg(target_os = "none")]
+    {
+        #[cfg(feature = "esp32")]
+        {
+            Esp32Chip::is_valid_mmio_write_addr(addr)
+        }
+        #[cfg(feature = "esp32s2")]
+        {
+            Esp32S2Chip::is_valid_mmio_write_addr(addr)
+        }
+        #[cfg(feature = "esp32s3")]
+        {
+            Esp32S3Chip::is_valid_mmio_write_addr(addr)
+        }
+        #[cfg(feature = "esp32c2")]
+        {
+            Esp32C2Chip::is_valid_mmio_write_addr(addr)
+        }
+        #[cfg(feature = "esp32c3")]
+        {
+            Esp32C3Chip::is_valid_mmio_write_addr(addr)
+        }
+        #[cfg(feature = "esp32c6")]
+        {
+            Esp32C6Chip::is_valid_mmio_write_addr(addr)
+        }
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        Esp32Chip::is_valid_mmio_write_addr(addr)
+            || Esp32S2Chip::is_valid_mmio_write_addr(addr)
+            || Esp32S3Chip::is_valid_mmio_write_addr(addr)
+            || Esp32C2Chip::is_valid_mmio_write_addr(addr)
+            || Esp32C3Chip::is_valid_mmio_write_addr(addr)
+            || Esp32C6Chip::is_valid_mmio_write_addr(addr)
+    }
 }
 
 mod private {
@@ -289,5 +381,26 @@ pub trait ChipLmacHal: private::Sealed + Copy + Send + Sync + 'static {
     #[inline]
     fn is_valid_dma_addr(addr: u32) -> bool {
         (addr & 0x3) == 0 && Self::DMA_DRAM_RANGE.contains(&(addr as usize))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn systimer_52bit_conversion_handles_32bit_lo_wrap_monotonically() {
+        // One tick before 32-bit lo wrap at 16 MHz.
+        let before = systimer_ticks_to_us(0, u32::MAX, 16);
+        // Exact 32-bit wrap: lo == 0, hi == 1 must advance monotonically past 268.4s.
+        let at_wrap = systimer_ticks_to_us(1, 0, 16);
+        let after = systimer_ticks_to_us(1, 16, 16);
+        assert_eq!(before, 268_435_455);
+        assert_eq!(at_wrap, 268_435_456);
+        assert_eq!(after, 268_435_457);
+        // Zero ticks returns 0 (never substitutes mcycle).
+        assert_eq!(systimer_ticks_to_us(0, 0, 16), 0);
+        // Upper bits beyond 52-bit counter are masked cleanly.
+        assert_eq!(systimer_ticks_to_us(0xFFF0_0001, 0, 16), 268_435_456);
     }
 }

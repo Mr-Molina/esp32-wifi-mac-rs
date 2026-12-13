@@ -15,7 +15,7 @@ const MODEM_SYSCON_CLK_CONF_REG: u32 = 0x600A_9808;
 const MODEM_SYSCON_MODEM_RST_CONF_REG: u32 = 0x600A_9814;
 const MODEM_SYSCON_WIFI_CLK_EN_M: u32 = 1 << 0;
 const MODEM_SYSCON_WIFIMAC_RST_M: u32 = 1 << 8;
-const SYSTIMER_UNIT0_VALUE_LO_REG: u32 = 0x6000_A040;
+const SYSTIMER_BASE: u32 = 0x6000_A000;
 const SYSTIMER_TICKS_PER_US: u32 = 16;
 
 /// IEEE 802.11ax Extension Element ID (`255`) sub-ID for HE Capabilities (`35`).
@@ -156,7 +156,7 @@ impl ChipLmacHal for Esp32C6Chip {
 
     #[inline]
     fn read_cycle_us() -> u64 {
-        riscv_read_cycle_us(SYSTIMER_UNIT0_VALUE_LO_REG, SYSTIMER_TICKS_PER_US)
+        riscv_read_cycle_us(SYSTIMER_BASE, SYSTIMER_TICKS_PER_US)
     }
 
     #[inline]

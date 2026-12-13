@@ -15,7 +15,7 @@ const APB_CTRL_WIFI_CLK_EN_REG: u32 = 0x6002_6014;
 const APB_CTRL_WIFI_RST_EN_REG: u32 = 0x6002_6018;
 const APB_CTRL_WIFI_CLK_EN_M: u32 = 0x0000_07CF;
 const APB_CTRL_WIFIMAC_RST_M: u32 = 1 << 2;
-const SYSTIMER_UNIT0_VALUE_LO_REG: u32 = 0x6002_3040;
+const SYSTIMER_BASE: u32 = 0x6002_3000;
 const SYSTIMER_TICKS_PER_US: u32 = 16;
 
 /// ESP32-C2 (RISC-V RV32IMC) silicon backend for [`LmacHal`](crate::lmac_mmio::LmacHal).
@@ -74,26 +74,28 @@ impl ChipLmacHal for Esp32C2Chip {
             0x6004_7CD4,
             0x6004_7CCC,
         ],
+        // Verified against esp-wifi-sys-esp32c2 0.3.0 libpp.a (`mac_tx_set_plcp1`,
+        // `mac_tx_set_duration`, `hal_mac_get_txq_pmd`): slot stride is `-0x4C`.
         tx_plcp1_slots: [
-            0x6004_81E0,
-            0x6004_81D0,
-            0x6004_81C0,
-            0x6004_81B0,
-            0x6004_81A0,
+            0x6004_81C8,
+            0x6004_817C,
+            0x6004_8130,
+            0x6004_80E4,
+            0x6004_8098,
         ],
         tx_duration_slots: [
             0x6004_81E8,
-            0x6004_81D8,
-            0x6004_81C8,
-            0x6004_81B8,
-            0x6004_81A8,
+            0x6004_819C,
+            0x6004_8150,
+            0x6004_8104,
+            0x6004_80B8,
         ],
         tx_pmd_slots: [
             0x6004_81F0,
-            0x6004_81E0,
-            0x6004_81D0,
-            0x6004_81C0,
-            0x6004_81B0,
+            0x6004_81A4,
+            0x6004_8158,
+            0x6004_810C,
+            0x6004_80C0,
         ],
         tx_plcp2: 0x6004_81E4,
 
@@ -132,7 +134,7 @@ impl ChipLmacHal for Esp32C2Chip {
 
     #[inline]
     fn read_cycle_us() -> u64 {
-        riscv_read_cycle_us(SYSTIMER_UNIT0_VALUE_LO_REG, SYSTIMER_TICKS_PER_US)
+        riscv_read_cycle_us(SYSTIMER_BASE, SYSTIMER_TICKS_PER_US)
     }
 
     #[inline]
@@ -156,7 +158,18 @@ impl ChipLmacHal for Esp32C2Chip {
 
     #[inline]
     fn is_valid_mmio_write_addr(addr: u32) -> bool {
-        Self::is_valid_mmio_read_addr(addr)
+        // Exclude APB_CTRL clock/reset window (`0x6002_6000..=0x6002_60FF`) from
+        // generic MMIO writes (M-016 parity with Esp32Chip) and exclude RO status regs.
+        let is_ro = addr == Self::REG_MAP.mac_timer_us
+            || addr == Self::REG_MAP.tsf_lo
+            || addr == Self::REG_MAP.tsf_hi
+            || addr == Self::REG_MAP.int_status
+            || addr == Self::REG_MAP.coex_wifi_status;
+        (addr & 0x3) == 0
+            && !is_ro
+            && ((0x6004_7000..=0x6004_8FFF).contains(&addr)
+                || (0x6004_D000..=0x6004_DFFF).contains(&addr)
+                || (0x6004_C400..=0x6004_C4FF).contains(&addr))
     }
 }
 
@@ -188,5 +201,36 @@ mod tests {
             bus.read_reg(APB_CTRL_WIFI_CLK_EN_REG) & APB_CTRL_WIFI_CLK_EN_M,
             0
         );
+    }
+
+    #[test]
+    fn esp32c2_tx_slot_registers_are_disjoint_and_apb_ctrl_writes_blocked() {
+        let map = Esp32C2Chip::REG_MAP;
+        for i in 0..5 {
+            if i > 0 {
+                assert_eq!(map.tx_plcp1_slots[i - 1] - map.tx_plcp1_slots[i], 0x4C);
+                assert_eq!(
+                    map.tx_duration_slots[i - 1] - map.tx_duration_slots[i],
+                    0x4C
+                );
+                assert_eq!(map.tx_pmd_slots[i - 1] - map.tx_pmd_slots[i], 0x4C);
+            }
+            for j in 0..5 {
+                assert_ne!(map.tx_plcp1_slots[i], map.tx_duration_slots[j]);
+                assert_ne!(map.tx_plcp1_slots[i], map.tx_pmd_slots[j]);
+                assert_ne!(map.tx_duration_slots[i], map.tx_pmd_slots[j]);
+            }
+        }
+        assert!(Esp32C2Chip::is_valid_mmio_read_addr(
+            APB_CTRL_WIFI_CLK_EN_REG
+        ));
+        assert!(!Esp32C2Chip::is_valid_mmio_write_addr(0x6002_6000));
+        assert!(!Esp32C2Chip::is_valid_mmio_write_addr(
+            APB_CTRL_WIFI_CLK_EN_REG
+        ));
+        assert!(!Esp32C2Chip::is_valid_mmio_write_addr(
+            APB_CTRL_WIFI_RST_EN_REG
+        ));
+        assert!(Esp32C2Chip::is_valid_mmio_write_addr(map.rx_ctrl));
     }
 }

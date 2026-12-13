@@ -4,6 +4,7 @@ use core::hint::black_box;
 use std::time::Instant;
 
 use esp32_wifi_mac::frames_80211::{eth_to_80211_data, rx_80211_data_to_eth};
+use esp32_wpa2::crypto::ccm::ccmp_encrypt_mpdu_split;
 
 fn run_bench<F: FnMut()>(name: &str, iters: u32, mut f: F) {
     for _ in 0..10 {
@@ -54,18 +55,37 @@ fn main() {
         ));
     });
 
-    // Build a FromDS CCMP frame addressed to sta_mac for RX benchmark.
-    let rx_mpdu_len = match eth_to_80211_data(&mut mpdu_out, &eth, bssid, 1, Some((&tk, 0, 1))) {
-        Ok(len) => len,
-        Err(e) => {
-            eprintln!("eth_to_80211_data failed: {e:?}");
-            return;
-        }
-    };
-    // Flip ToDS (0x01) -> FromDS (0x02) and swap addr1/addr2 for STA RX view.
-    mpdu_out[1] = (mpdu_out[1] & !0x03) | 0x02;
-    mpdu_out[4..10].copy_from_slice(&sta_mac);
-    mpdu_out[10..16].copy_from_slice(&bssid);
+    // Build a genuine FromDS CCMP frame addressed to sta_mac prior to encryption
+    // so CCMP AAD (FromDS/Addr1/Addr2) and CCM nonce (Addr2) match RX verification.
+    let mut rx_hdr = [0u8; 24];
+    rx_hdr[0] = 0x08;
+    rx_hdr[1] = 0x42; // Protected=1, FromDS=1
+    rx_hdr[4..10].copy_from_slice(&sta_mac);
+    rx_hdr[10..16].copy_from_slice(&bssid);
+    rx_hdr[16..22].copy_from_slice(&bssid);
+    rx_hdr[22..24].copy_from_slice(&(1u16 << 4).to_le_bytes());
+    let llc = [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, eth[12], eth[13]];
+    let rx_mpdu_len =
+        match ccmp_encrypt_mpdu_split(&tk, 0, 1, &rx_hdr, &llc, &eth[14..], &mut mpdu_out) {
+            Ok(len) => len,
+            Err(e) => {
+                eprintln!("ccmp_encrypt_mpdu_split failed: {e:?}");
+                return;
+            }
+        };
+    if let Err(e) = rx_80211_data_to_eth(
+        &mpdu_out[..rx_mpdu_len],
+        &mut scratch,
+        &mut eth_out,
+        Some(&tk),
+        None,
+        &bssid,
+        &sta_mac,
+        true,
+    ) {
+        eprintln!("rx_80211_data_to_eth pre-check failed: {e:?}");
+        return;
+    }
 
     run_bench("rx_80211_data_to_eth_ccmp_1514B", 2_000, || {
         let _ = black_box(rx_80211_data_to_eth(

@@ -104,6 +104,7 @@ pub use crate::lmac_mmio::HardwareWifiMmioBus;
 pub use crate::lmac_mmio::LmacError;
 pub use crate::lmac_mmio::LmacHal;
 pub use crate::lmac_mmio::LmacIrqEvents;
+#[cfg(any(test, not(target_os = "none")))]
 pub use crate::lmac_mmio::MockWifiMmioBus;
 pub use crate::lmac_mmio::VifId;
 pub use crate::lmac_mmio::WifiMmioBus;

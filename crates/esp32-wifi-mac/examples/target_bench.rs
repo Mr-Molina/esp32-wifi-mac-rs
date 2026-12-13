@@ -123,16 +123,33 @@ fn main() {
         ));
     });
 
-    let rx_len = match eth_to_80211_data(&mut mpdu, &eth, bssid, 1, Some((&key, 0, 1))) {
+    let mut rx_hdr = [0u8; 24];
+    rx_hdr[0] = 0x08;
+    rx_hdr[1] = 0x42; // Protected=1, FromDS=1
+    rx_hdr[4..10].copy_from_slice(&sta_mac);
+    rx_hdr[10..16].copy_from_slice(&bssid);
+    rx_hdr[16..22].copy_from_slice(&bssid);
+    rx_hdr[22..24].copy_from_slice(&(1u16 << 4).to_le_bytes());
+    let rx_len = match ccmp_encrypt_mpdu_split(&key, 0, 1, &rx_hdr, &llc, &eth[14..], &mut mpdu) {
         Ok(len) => len,
         Err(e) => {
-            eprintln!("eth_to_80211_data failed: {e:?}");
+            eprintln!("ccmp_encrypt_mpdu_split (RX) failed: {e:?}");
             return;
         }
     };
-    mpdu[1] = (mpdu[1] & !0x03) | 0x02;
-    mpdu[4..10].copy_from_slice(&sta_mac);
-    mpdu[10..16].copy_from_slice(&bssid);
+    if let Err(e) = rx_80211_data_to_eth(
+        &mpdu[..rx_len],
+        &mut plain,
+        &mut eth_out,
+        Some(&key),
+        None,
+        &bssid,
+        &sta_mac,
+        true,
+    ) {
+        eprintln!("rx_80211_data_to_eth pre-check failed: {e:?}");
+        return;
+    }
 
     measure("rx_80211_ccmp_to_eth_1514B", 2_000, || {
         let _ = black_box(rx_80211_data_to_eth(
@@ -149,6 +166,20 @@ fn main() {
 }
 
 #[cfg(target_os = "none")]
+struct StaticBenchBufs {
+    bufs: core::cell::UnsafeCell<([u8; 1600], [u8; 1600], [u8; 1600])>,
+}
+
+#[cfg(target_os = "none")]
+// SAFETY: Accessed exclusively once inside single-threaded bare-metal `main()`.
+unsafe impl Sync for StaticBenchBufs {}
+
+#[cfg(target_os = "none")]
+static BENCH_BUFS: StaticBenchBufs = StaticBenchBufs {
+    bufs: core::cell::UnsafeCell::new(([0u8; 1600], [0u8; 1600], [0u8; 1600])),
+};
+
+#[cfg(target_os = "none")]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {}
@@ -163,19 +194,20 @@ pub extern "C" fn main() -> ! {
     let mut block_out = [0u8; 16];
     expanded.encrypt_block(black_box(&block_in), black_box(&mut block_out));
 
+    // SAFETY: Single-threaded bare-metal entrypoint holds unique access to `BENCH_BUFS`.
+    let (mpdu, plain, scratch) = unsafe { &mut *BENCH_BUFS.bufs.get() };
+
     let mut hdr = [0u8; 24];
     hdr[0] = 0x08;
     hdr[1] = 0x41;
     let llc = [0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00];
-    let payload = [0x5au8; 1480];
-    let mut mpdu = [0u8; 1600];
-    let mut plain = [0u8; 1600];
+    scratch[..1480].fill(0x5au8);
 
-    if let Ok(mpdu_len) = ccmp_encrypt_mpdu_split(&key, 0, 1, &hdr, &llc, &payload, &mut mpdu) {
+    if let Ok(mpdu_len) = ccmp_encrypt_mpdu_split(&key, 0, 1, &hdr, &llc, &scratch[..1480], mpdu) {
         let _ = black_box(ccmp_decrypt_mpdu(
             black_box(&key),
             black_box(&mpdu[..mpdu_len]),
-            black_box(&mut plain),
+            black_box(plain),
         ));
     }
 
@@ -189,25 +221,39 @@ pub extern "C" fn main() -> ! {
 
     let bssid = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
     let sta_mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
-    let mut eth = [0u8; 1514];
-    eth[0..6].copy_from_slice(&bssid);
-    eth[6..12].copy_from_slice(&sta_mac);
-    eth[12..14].copy_from_slice(&[0x08, 0x00]);
-    let mut eth_out = [0u8; 1600];
-    if let Ok(rx_len) = eth_to_80211_data(&mut mpdu, &eth, bssid, 1, Some((&key, 0, 1))) {
-        mpdu[1] = (mpdu[1] & !0x03) | 0x02;
-        mpdu[4..10].copy_from_slice(&sta_mac);
-        mpdu[10..16].copy_from_slice(&bssid);
-        let _ = black_box(rx_80211_data_to_eth(
+    scratch[..1514].fill(0);
+    scratch[0..6].copy_from_slice(&bssid);
+    scratch[6..12].copy_from_slice(&sta_mac);
+    scratch[12..14].copy_from_slice(&[0x08, 0x00]);
+    let _ = black_box(eth_to_80211_data(
+        black_box(mpdu),
+        black_box(&scratch[..1514]),
+        bssid,
+        1,
+        Some((black_box(&key), 0, 1)),
+    ));
+
+    let mut rx_hdr = [0u8; 24];
+    rx_hdr[0] = 0x08;
+    rx_hdr[1] = 0x42; // Protected=1, FromDS=1
+    rx_hdr[4..10].copy_from_slice(&sta_mac);
+    rx_hdr[10..16].copy_from_slice(&bssid);
+    rx_hdr[16..22].copy_from_slice(&bssid);
+    rx_hdr[22..24].copy_from_slice(&(1u16 << 4).to_le_bytes());
+    if let Ok(rx_len) = ccmp_encrypt_mpdu_split(&key, 0, 1, &rx_hdr, &llc, &scratch[14..1514], mpdu)
+    {
+        if let Ok(dec_len) = rx_80211_data_to_eth(
             black_box(&mpdu[..rx_len]),
-            black_box(&mut plain),
-            black_box(&mut eth_out),
+            black_box(plain),
+            black_box(scratch),
             Some(black_box(&key)),
             None,
             &bssid,
             &sta_mac,
             true,
-        ));
+        ) {
+            let _ = black_box(dec_len);
+        }
     }
 
     loop {}

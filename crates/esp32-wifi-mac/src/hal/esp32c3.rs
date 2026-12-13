@@ -15,7 +15,7 @@ const APB_CTRL_WIFI_CLK_EN_REG: u32 = 0x6002_6014;
 const APB_CTRL_WIFI_RST_EN_REG: u32 = 0x6002_6018;
 const APB_CTRL_WIFI_CLK_EN_M: u32 = 0x0000_07CF;
 const APB_CTRL_WIFIMAC_RST_M: u32 = 1 << 2;
-const SYSTIMER_UNIT0_VALUE_LO_REG: u32 = 0x6002_3040;
+const SYSTIMER_BASE: u32 = 0x6002_3000;
 const SYSTIMER_TICKS_PER_US: u32 = 16;
 
 /// ESP32-C3 (RISC-V RV32IMC) silicon backend for [`LmacHal`](crate::lmac_mmio::LmacHal).
@@ -132,7 +132,7 @@ impl ChipLmacHal for Esp32C3Chip {
 
     #[inline]
     fn read_cycle_us() -> u64 {
-        riscv_read_cycle_us(SYSTIMER_UNIT0_VALUE_LO_REG, SYSTIMER_TICKS_PER_US)
+        riscv_read_cycle_us(SYSTIMER_BASE, SYSTIMER_TICKS_PER_US)
     }
 
     #[inline]

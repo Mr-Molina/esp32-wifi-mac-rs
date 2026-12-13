@@ -63,60 +63,56 @@ pub const fn try_bssid_mask_high_ctrl_reg(slot: usize) -> Option<u32> {
     }
 }
 
-/// Returns the MMIO address for BSSID filter slot low-word register.
+/// Returns the MMIO address for BSSID filter slot low-word register, or `0`
+/// (which fails MMIO allowlist checks) if `slot >= BSSID_FILTER_SLOT_COUNT`.
 ///
-/// # Panics
-/// Panics if `slot >= BSSID_FILTER_SLOT_COUNT`.
+/// Prefer [`try_bssid_filter_low_reg`] for runtime callers.
 #[inline]
 #[must_use]
 pub const fn bssid_filter_low_reg(slot: usize) -> u32 {
-    assert!(
-        slot < BSSID_FILTER_SLOT_COUNT,
-        "BSSID filter slot out of bounds"
-    );
-    BSSID_FILTER_BASE_LOW + (slot as u32) * BSSID_FILTER_STRIDE
+    match try_bssid_filter_low_reg(slot) {
+        Some(addr) => addr,
+        None => 0,
+    }
 }
 
-/// Returns the MMIO address for BSSID filter slot high-word register.
+/// Returns the MMIO address for BSSID filter slot high-word register, or `0`
+/// (which fails MMIO allowlist checks) if `slot >= BSSID_FILTER_SLOT_COUNT`.
 ///
-/// # Panics
-/// Panics if `slot >= BSSID_FILTER_SLOT_COUNT`.
+/// Prefer [`try_bssid_filter_high_reg`] for runtime callers.
 #[inline]
 #[must_use]
 pub const fn bssid_filter_high_reg(slot: usize) -> u32 {
-    assert!(
-        slot < BSSID_FILTER_SLOT_COUNT,
-        "BSSID filter slot out of bounds"
-    );
-    BSSID_FILTER_BASE_HIGH + (slot as u32) * BSSID_FILTER_STRIDE
+    match try_bssid_filter_high_reg(slot) {
+        Some(addr) => addr,
+        None => 0,
+    }
 }
 
-/// Returns the MMIO address for BSSID filter slot mask-low register.
+/// Returns the MMIO address for BSSID filter slot mask-low register, or `0`
+/// (which fails MMIO allowlist checks) if `slot >= BSSID_FILTER_SLOT_COUNT`.
 ///
-/// # Panics
-/// Panics if `slot >= BSSID_FILTER_SLOT_COUNT`.
+/// Prefer [`try_bssid_mask_low_reg`] for runtime callers.
 #[inline]
 #[must_use]
 pub const fn bssid_mask_low_reg(slot: usize) -> u32 {
-    assert!(
-        slot < BSSID_FILTER_SLOT_COUNT,
-        "BSSID filter slot out of bounds"
-    );
-    BSSID_MASK_BASE_LOW + (slot as u32) * BSSID_FILTER_STRIDE
+    match try_bssid_mask_low_reg(slot) {
+        Some(addr) => addr,
+        None => 0,
+    }
 }
 
-/// Returns the MMIO address for BSSID filter slot mask-high control register.
+/// Returns the MMIO address for BSSID filter slot mask-high control register,
+/// or `0` (which fails MMIO allowlist checks) if `slot >= BSSID_FILTER_SLOT_COUNT`.
 ///
-/// # Panics
-/// Panics if `slot >= BSSID_FILTER_SLOT_COUNT`.
+/// Prefer [`try_bssid_mask_high_ctrl_reg`] for runtime callers.
 #[inline]
 #[must_use]
 pub const fn bssid_mask_high_ctrl_reg(slot: usize) -> u32 {
-    assert!(
-        slot < BSSID_FILTER_SLOT_COUNT,
-        "BSSID filter slot out of bounds"
-    );
-    BSSID_MASK_BASE_HIGH_CTRL + (slot as u32) * BSSID_FILTER_STRIDE
+    match try_bssid_mask_high_ctrl_reg(slot) {
+        Some(addr) => addr,
+        None => 0,
+    }
 }
 
 // --- STA MAC Address Table Registers (Slots 0..=2) ---
@@ -180,48 +176,56 @@ pub const fn try_sta_mac_mask_high_ctrl_reg(slot: usize) -> Option<u32> {
     }
 }
 
-/// Returns the MMIO address for STA MAC address slot low-word register.
+/// Returns the MMIO address for STA MAC address slot low-word register, or `0`
+/// (which fails MMIO allowlist checks) if `slot >= STA_MAC_SLOT_COUNT`.
 ///
-/// # Panics
-/// Panics if `slot >= STA_MAC_SLOT_COUNT`.
+/// Prefer [`try_sta_mac_low_reg`] for runtime callers.
 #[inline]
 #[must_use]
 pub const fn sta_mac_low_reg(slot: usize) -> u32 {
-    assert!(slot < STA_MAC_SLOT_COUNT, "STA MAC slot out of bounds");
-    STA_MAC_BASE_LOW + (slot as u32) * STA_MAC_STRIDE
+    match try_sta_mac_low_reg(slot) {
+        Some(addr) => addr,
+        None => 0,
+    }
 }
 
-/// Returns the MMIO address for STA MAC address slot high-word register.
+/// Returns the MMIO address for STA MAC address slot high-word register, or `0`
+/// (which fails MMIO allowlist checks) if `slot >= STA_MAC_SLOT_COUNT`.
 ///
-/// # Panics
-/// Panics if `slot >= STA_MAC_SLOT_COUNT`.
+/// Prefer [`try_sta_mac_high_reg`] for runtime callers.
 #[inline]
 #[must_use]
 pub const fn sta_mac_high_reg(slot: usize) -> u32 {
-    assert!(slot < STA_MAC_SLOT_COUNT, "STA MAC slot out of bounds");
-    STA_MAC_BASE_HIGH + (slot as u32) * STA_MAC_STRIDE
+    match try_sta_mac_high_reg(slot) {
+        Some(addr) => addr,
+        None => 0,
+    }
 }
 
-/// Returns the MMIO address for STA MAC address slot mask-low register.
+/// Returns the MMIO address for STA MAC address slot mask-low register, or `0`
+/// (which fails MMIO allowlist checks) if `slot >= STA_MAC_SLOT_COUNT`.
 ///
-/// # Panics
-/// Panics if `slot >= STA_MAC_SLOT_COUNT`.
+/// Prefer [`try_sta_mac_mask_low_reg`] for runtime callers.
 #[inline]
 #[must_use]
 pub const fn sta_mac_mask_low_reg(slot: usize) -> u32 {
-    assert!(slot < STA_MAC_SLOT_COUNT, "STA MAC slot out of bounds");
-    STA_MAC_MASK_BASE_LOW + (slot as u32) * STA_MAC_STRIDE
+    match try_sta_mac_mask_low_reg(slot) {
+        Some(addr) => addr,
+        None => 0,
+    }
 }
 
-/// Returns the MMIO address for STA MAC slot mask-high control register.
+/// Returns the MMIO address for STA MAC slot mask-high control register, or `0`
+/// (which fails MMIO allowlist checks) if `slot >= STA_MAC_SLOT_COUNT`.
 ///
-/// # Panics
-/// Panics if `slot >= STA_MAC_SLOT_COUNT`.
+/// Prefer [`try_sta_mac_mask_high_ctrl_reg`] for runtime callers.
 #[inline]
 #[must_use]
 pub const fn sta_mac_mask_high_ctrl_reg(slot: usize) -> u32 {
-    assert!(slot < STA_MAC_SLOT_COUNT, "STA MAC slot out of bounds");
-    STA_MAC_MASK_BASE_HIGH_CTRL + (slot as u32) * STA_MAC_STRIDE
+    match try_sta_mac_mask_high_ctrl_reg(slot) {
+        Some(addr) => addr,
+        None => 0,
+    }
 }
 
 // --- RX Policy & DMA Registers ---
@@ -257,15 +261,17 @@ pub const fn try_rx_policy_reg(slot: usize) -> Option<u32> {
     }
 }
 
-/// Returns the MMIO address for RX policy slot register.
+/// Returns the MMIO address for RX policy slot register, or `0` (which fails
+/// MMIO allowlist checks) if `slot >= RX_POLICY_SLOT_COUNT`.
 ///
-/// # Panics
-/// Panics if `slot >= RX_POLICY_SLOT_COUNT`.
+/// Prefer [`try_rx_policy_reg`] for runtime callers.
 #[inline]
 #[must_use]
 pub const fn rx_policy_reg(slot: usize) -> u32 {
-    assert!(slot < RX_POLICY_SLOT_COUNT, "RX policy slot out of bounds");
-    RX_POLICY_BASE_REG + (slot as u32) * 4
+    match try_rx_policy_reg(slot) {
+        Some(addr) => addr,
+        None => 0,
+    }
 }
 
 /// RX configuration register.
@@ -961,6 +967,19 @@ mod tests {
         assert_eq!(try_rx_policy_reg(0), Some(RX_POLICY_BASE_REG));
         assert_eq!(try_rx_policy_reg(3), Some(RX_POLICY_BASE_REG + 12));
         assert_eq!(try_rx_policy_reg(4), None);
+
+        // Out-of-bounds calls to non-panicking helpers return 0 (rejected by MMIO allowlists).
+        assert_eq!(bssid_filter_low_reg(3), 0);
+        assert_eq!(bssid_filter_high_reg(3), 0);
+        assert_eq!(bssid_mask_low_reg(3), 0);
+        assert_eq!(bssid_mask_high_ctrl_reg(3), 0);
+        assert_eq!(sta_mac_low_reg(3), 0);
+        assert_eq!(sta_mac_high_reg(3), 0);
+        assert_eq!(sta_mac_mask_low_reg(3), 0);
+        assert_eq!(sta_mac_mask_high_ctrl_reg(3), 0);
+        assert_eq!(rx_policy_reg(4), 0);
+        assert!(!is_valid_wifi_mmio_read_addr(0));
+        assert!(!is_valid_wifi_mmio_write_addr(0));
     }
 
     #[test]

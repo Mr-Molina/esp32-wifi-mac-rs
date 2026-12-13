@@ -12,7 +12,9 @@ use esp32_wifi_mac::{
     ApConfig, ApMacCore, ApTxSink, StaAuthThreshold, StaConnectConfig, StaError, StaMacCore,
     StaState, StaTxSink, MAX_AP_CLIENTS,
 };
+use esp32_wpa2::crypto::hash::hmac_sha1_vector;
 use esp32_wpa2::ie::{gen_rsn_ie_multi_akm, WPA_CIPHER_TKIP, WPA_KEY_MGMT_PSK};
+use esp32_wpa2::kdf::{pbkdf2_hmac_sha1, wpa_pmk_to_ptk};
 
 static HOST_MOCK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -234,7 +236,8 @@ fn softap_rejects_msg2_rsn_downgrade_and_bad_key_info() {
 
     sta.start_connect(sta_cfg, 0, &mut sta_sink).expect("scan");
 
-    // Advance until STA sends M2 (FourWayWait).
+    // Advance until STA sends M2 (FourWayWait), capturing AP's M1 ANonce too.
+    let mut captured_anonce: Option<[u8; 32]> = None;
     let mut captured_m2: Option<Vec<u8>> = None;
     for _ in 0..30 {
         ap.poll_tick(now_ms, &mut ap_sink);
@@ -251,24 +254,58 @@ fn softap_rejects_msg2_rsn_downgrade_and_bad_key_info() {
         }
         while !ap_sink.frames.is_empty() {
             let f = ap_sink.frames.remove(0);
+            if f.len() >= 32 + 99 && f[0] == 0x08 && f[30] == 0x88 && f[31] == 0x8E {
+                let mut an = [0u8; 32];
+                an.copy_from_slice(&f[32 + 17..32 + 49]);
+                captured_anonce = Some(an);
+            }
             let _ = sta.handle_rx_mpdu(&f, -35, now_ms, &mut sta_sink, |_| {});
         }
         let _ = sta.poll_tick(now_ms, &mut sta_sink);
         now_ms += 150;
     }
+    let anonce = captured_anonce.expect("captured M1 ANonce");
     let orig_m2 = captured_m2.expect("captured M2");
+    let mut snonce = [0u8; 32];
+    snonce.copy_from_slice(&orig_m2[32 + 17..32 + 49]);
 
-    // 1. Bad KeyInfo (Install bit set on M2) must be rejected by SoftAP.
+    // Derive real PTK KCK so negative tests carry valid HMAC-SHA1-128 MICs.
+    let mut pmk = [0u8; 32];
+    pbkdf2_hmac_sha1(pass, ssid, 4096, &mut pmk).expect("pbkdf2");
+    let ptk = wpa_pmk_to_ptk(
+        &pmk,
+        b"Pairwise key expansion",
+        &sta_mac,
+        &AP_MAC,
+        &snonce,
+        &anonce,
+        false,
+    );
+    let recompute_m2_mic = |mpdu: &mut [u8]| {
+        mpdu[32 + 81..32 + 97].fill(0);
+        let mic = hmac_sha1_vector(&ptk.kck, &[&mpdu[32..]]);
+        mpdu[32 + 81..32 + 97].copy_from_slice(&mic[..16]);
+    };
+    let mut orig_check = orig_m2.clone();
+    recompute_m2_mic(&mut orig_check);
+    assert_eq!(
+        &orig_check[32 + 81..32 + 97],
+        &orig_m2[32 + 81..32 + 97],
+        "recomputed KCK MIC must match genuine M2"
+    );
+
+    // 1. Bad KeyInfo (Install bit set on M2) with valid MIC must be rejected by SoftAP.
     ap_sink.frames.clear();
     let mut bad_ki_m2 = orig_m2.clone();
     bad_ki_m2[32 + 6] |= 0x40; // Install bit
+    recompute_m2_mic(&mut bad_ki_m2);
     ap.handle_rx_mpdu(&bad_ki_m2, now_ms, &mut ap_sink, &mut eth_buf);
     assert!(
         ap_sink.frames.is_empty(),
-        "SoftAP must reject M2 with Install bit set"
+        "SoftAP must reject M2 with Install bit set even with valid MIC"
     );
 
-    // 2. Downgraded RSN IE (TKIP pairwise) in M2 KeyData must be rejected by SoftAP.
+    // 2. Downgraded RSN IE (TKIP pairwise) in M2 KeyData with valid MIC must be rejected.
     let mut tkip_m2 = orig_m2.clone();
     let mut tkip_rsn = [0u8; 64];
     let tkip_len = gen_rsn_ie_multi_akm(
@@ -281,14 +318,28 @@ fn softap_rejects_msg2_rsn_downgrade_and_bad_key_info() {
     )
     .expect("tkip rsn");
     let kd_off = 32 + 99;
-    if tkip_m2.len() >= kd_off + tkip_len {
-        tkip_m2[kd_off..kd_off + tkip_len].copy_from_slice(&tkip_rsn[..tkip_len]);
-        ap.handle_rx_mpdu(&tkip_m2, now_ms, &mut ap_sink, &mut eth_buf);
-        assert!(
-            ap_sink.frames.is_empty(),
-            "SoftAP must reject M2 with TKIP RSN downgrade"
-        );
-    }
+    assert!(
+        tkip_m2.len() >= kd_off + tkip_len,
+        "captured M2 must be long enough to splice TKIP RSN IE"
+    );
+    tkip_m2.truncate(kd_off + tkip_len);
+    let eapol_body_len = (95 + tkip_len) as u16;
+    tkip_m2[32 + 2..32 + 4].copy_from_slice(&eapol_body_len.to_be_bytes());
+    tkip_m2[32 + 97..32 + 99].copy_from_slice(&(tkip_len as u16).to_be_bytes());
+    tkip_m2[kd_off..kd_off + tkip_len].copy_from_slice(&tkip_rsn[..tkip_len]);
+    recompute_m2_mic(&mut tkip_m2);
+    ap.handle_rx_mpdu(&tkip_m2, now_ms, &mut ap_sink, &mut eth_buf);
+    assert!(
+        ap_sink.frames.is_empty(),
+        "SoftAP must reject M2 with TKIP RSN downgrade even with valid MIC"
+    );
+
+    // 3. Control: unmodified orig_m2 must advance the handshake and emit M3.
+    ap.handle_rx_mpdu(&orig_m2, now_ms, &mut ap_sink, &mut eth_buf);
+    assert!(
+        !ap_sink.frames.is_empty(),
+        "SoftAP must accept genuine M2 and emit M3"
+    );
 }
 
 #[test]
@@ -368,6 +419,11 @@ fn softap_10_clients_and_gtk_rotation_on_leave_and_timer() {
             let _ = sta.handle_rx_mpdu(f, -35, now_ms, &mut sta_sink, |_| {});
         }
     }
+    assert_eq!(
+        sta_sink.frames.len(),
+        9,
+        "all 9 remaining STAs must emit GM2 replies after receiving GM1"
+    );
     ap_sink.frames.clear();
     while !sta_sink.frames.is_empty() {
         let f = sta_sink.frames.remove(0);

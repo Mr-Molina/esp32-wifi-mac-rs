@@ -70,26 +70,28 @@ impl ChipLmacHal for Esp32S3Chip {
             0x6003_3CF4,
             0x6003_3CEC,
         ],
+        // Verified against esp-wifi-sys-esp32s3 0.3.0 libpp.a (`mac_tx_set_plcp1`,
+        // `mac_tx_set_duration`, `hal_mac_get_txq_pmd`): slot stride is `-0x4C`.
         tx_plcp1_slots: [
             0x6003_42F8,
-            0x6003_42E8,
-            0x6003_42D8,
-            0x6003_42C8,
-            0x6003_42B8,
+            0x6003_42AC,
+            0x6003_4260,
+            0x6003_4214,
+            0x6003_41C8,
         ],
         tx_duration_slots: [
             0x6003_4318,
-            0x6003_4308,
-            0x6003_42F8,
-            0x6003_42E8,
-            0x6003_42D8,
+            0x6003_42CC,
+            0x6003_4280,
+            0x6003_4234,
+            0x6003_41E8,
         ],
         tx_pmd_slots: [
             0x6003_4320,
-            0x6003_4310,
-            0x6003_4300,
-            0x6003_42F0,
-            0x6003_42E0,
+            0x6003_42D4,
+            0x6003_4288,
+            0x6003_423C,
+            0x6003_41F0,
         ],
         tx_plcp2: 0x6003_4314,
 
@@ -168,7 +170,18 @@ impl ChipLmacHal for Esp32S3Chip {
 
     #[inline]
     fn is_valid_mmio_write_addr(addr: u32) -> bool {
-        Self::is_valid_mmio_read_addr(addr)
+        let is_ro = addr == Self::REG_MAP.mac_timer_us
+            || addr == Self::REG_MAP.tsf_lo
+            || addr == Self::REG_MAP.tsf_hi
+            || addr == Self::REG_MAP.int_status
+            || addr == Self::REG_MAP.coex_wifi_status;
+        let is_wifi_clk_or_rst =
+            addr == APB_CTRL_WIFI_CLK_EN_REG || addr == APB_CTRL_WIFI_RST_EN_REG;
+        (addr & 0x3) == 0
+            && !is_ro
+            && ((0x6003_3000..=0x6003_4FFF).contains(&addr)
+                || (0x6003_5000..=0x6003_5FFF).contains(&addr)
+                || is_wifi_clk_or_rst)
     }
 }
 
@@ -203,5 +216,38 @@ mod tests {
             bus.read_reg(APB_CTRL_WIFI_RST_EN_REG) & APB_CTRL_WIFIMAC_RST_M,
             0
         );
+    }
+
+    #[test]
+    fn esp32s3_tx_slot_registers_are_disjoint_and_write_allowlist_restricted() {
+        let map = Esp32S3Chip::REG_MAP;
+        for i in 0..5 {
+            if i > 0 {
+                assert_eq!(map.tx_plcp1_slots[i - 1] - map.tx_plcp1_slots[i], 0x4C);
+                assert_eq!(
+                    map.tx_duration_slots[i - 1] - map.tx_duration_slots[i],
+                    0x4C
+                );
+                assert_eq!(map.tx_pmd_slots[i - 1] - map.tx_pmd_slots[i], 0x4C);
+            }
+            for j in 0..5 {
+                assert_ne!(map.tx_plcp1_slots[i], map.tx_duration_slots[j]);
+                assert_ne!(map.tx_plcp1_slots[i], map.tx_pmd_slots[j]);
+                assert_ne!(map.tx_duration_slots[i], map.tx_pmd_slots[j]);
+            }
+        }
+        assert!(Esp32S3Chip::is_valid_mmio_write_addr(
+            APB_CTRL_WIFI_CLK_EN_REG
+        ));
+        assert!(Esp32S3Chip::is_valid_mmio_write_addr(
+            APB_CTRL_WIFI_RST_EN_REG
+        ));
+        assert!(!Esp32S3Chip::is_valid_mmio_write_addr(0x6002_6000));
+        assert!(!Esp32S3Chip::is_valid_mmio_write_addr(0x6002_60FC));
+        assert!(!Esp32S3Chip::is_valid_mmio_write_addr(map.mac_timer_us));
+        assert!(!Esp32S3Chip::is_valid_mmio_write_addr(map.tsf_lo));
+        assert!(!Esp32S3Chip::is_valid_mmio_write_addr(map.int_status));
+        assert!(!Esp32S3Chip::is_valid_mmio_write_addr(map.coex_wifi_status));
+        assert!(Esp32S3Chip::is_valid_mmio_write_addr(map.rx_ctrl));
     }
 }
