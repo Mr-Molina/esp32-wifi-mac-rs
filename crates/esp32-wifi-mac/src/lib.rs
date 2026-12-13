@@ -17,6 +17,7 @@ pub mod frames_80211;
 pub mod irq;
 pub mod lmac_mmio;
 pub mod phy_bridge;
+pub mod power_save;
 pub mod rate_ctrl;
 pub mod regs;
 pub mod smoltcp_phy;
@@ -89,6 +90,10 @@ pub use crate::lmac_mmio::VifId;
 pub use crate::lmac_mmio::WifiMmioBus;
 
 pub use crate::phy_bridge::PhyBridgeError;
+
+pub use crate::power_save::ModemSleepScheduler;
+pub use crate::power_save::PmState;
+pub use crate::power_save::SleepAction;
 
 pub use crate::rate_ctrl::estimate_tx_duration_us;
 pub use crate::rate_ctrl::RateController;

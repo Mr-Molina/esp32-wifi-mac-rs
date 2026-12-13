@@ -21,6 +21,7 @@ use crate::frames_80211::build_null_data_keepalive;
 use crate::frames_80211::build_open_auth_req;
 use crate::frames_80211::build_probe_req;
 use crate::frames_80211::build_ps_poll;
+use crate::frames_80211::build_qos_null_data;
 use crate::frames_80211::build_sae_commit_frame;
 use crate::frames_80211::build_sae_confirm_frame;
 use crate::frames_80211::eth_parts_to_80211_data_tid_with_key;
@@ -61,6 +62,8 @@ use crate::phy_bridge::set_bandwidth;
 use crate::phy_bridge::HtSecondaryOffset;
 use crate::phy_bridge::PhyBridgeError;
 use crate::phy_bridge::WifiBandwidth;
+use crate::power_save::ModemSleepScheduler;
+use crate::power_save::SleepAction;
 use crate::rate_ctrl::classify_eth_wmm_tid;
 use crate::rate_ctrl::next_sta_data_fallback_rate_clamped;
 use crate::rate_ctrl::RateController;
@@ -478,6 +481,22 @@ pub trait StaTxSink {
     fn on_clear_crypto_keys(&mut self) -> Result<(), StaError> {
         Ok(())
     }
+
+    /// Enables or disables baseband PHY RX (`phy_enable_rx` / `phy_disable_rx`).
+    fn on_phy_rx_enable(&mut self, _enabled: bool) {}
+
+    /// Reads the current hardware TSF timestamp in microseconds.
+    fn read_tsf_us(&self) -> u64 {
+        0
+    }
+
+    /// Arms the hardware TBTT wakeup timer for `target_tsf_us`.
+    fn arm_tbtt_timer_us(&mut self, _target_tsf_us: u64) {}
+
+    /// Returns `true` if the armed TBTT wakeup timer has expired.
+    fn is_tbtt_due(&self) -> bool {
+        false
+    }
 }
 
 const MAX_SCAN_CANDIDATES: usize = 8;
@@ -577,7 +596,7 @@ pub struct StaMacCore {
     scan_second_probe_sent: bool,
     early_scan_exit: bool,
     last_mgmt_tx_ms: u64,
-    ps_mode: PowerSaveMode,
+    ps: ModemSleepScheduler,
     dup_cache: DupCache<32>,
     frag_reasm: FragReassembler<4>,
     protocol_mode: WifiProtocolMode,
@@ -680,7 +699,7 @@ impl StaMacCore {
                 scan_second_probe_sent: _,
                 early_scan_exit: _,
                 last_mgmt_tx_ms: _,
-                ps_mode: _,
+                ps: _,
                 dup_cache: _,
                 frag_reasm: _,
                 protocol_mode: _,
@@ -787,7 +806,7 @@ impl StaMacCore {
             core::ptr::addr_of_mut!((*ptr).scan_second_probe_sent).write(false);
             core::ptr::addr_of_mut!((*ptr).early_scan_exit).write(false);
             core::ptr::addr_of_mut!((*ptr).last_mgmt_tx_ms).write(0);
-            core::ptr::addr_of_mut!((*ptr).ps_mode).write(PowerSaveMode::None);
+            core::ptr::addr_of_mut!((*ptr).ps).write(ModemSleepScheduler::new());
             core::ptr::addr_of_mut!((*ptr).dup_cache).write(DupCache::new());
             FragReassembler::init_in_place(core::ptr::addr_of_mut!((*ptr).frag_reasm));
             core::ptr::addr_of_mut!((*ptr).protocol_mode).write(WifiProtocolMode::BGN);
@@ -881,7 +900,7 @@ impl StaMacCore {
             scan_second_probe_sent: false,
             early_scan_exit: false,
             last_mgmt_tx_ms: 0,
-            ps_mode: PowerSaveMode::None,
+            ps: ModemSleepScheduler::new(),
             dup_cache: DupCache::new(),
             frag_reasm: FragReassembler::new(),
             protocol_mode: WifiProtocolMode::BGN,
@@ -980,7 +999,7 @@ impl StaMacCore {
         self.scan_second_probe_sent = false;
         self.early_scan_exit = false;
         self.last_mgmt_tx_ms = 0;
-        self.ps_mode = PowerSaveMode::None;
+        self.ps.reset_connection_state();
         self.dup_cache.clear();
         self.frag_reasm.on_rekey();
         self.protocol_mode = WifiProtocolMode::BGN;
@@ -1130,13 +1149,100 @@ impl StaMacCore {
 
     /// Sets the 802.11 power save mode.
     pub fn set_power_save_mode(&mut self, mode: PowerSaveMode) {
-        self.ps_mode = mode;
+        self.ps.set_mode(mode);
     }
 
     /// Returns the active 802.11 power save mode.
     #[must_use]
     pub const fn power_save_mode(&self) -> PowerSaveMode {
-        self.ps_mode
+        self.ps.mode()
+    }
+
+    /// Sets the Modem Sleep listen interval in beacon intervals (`PowerSaveMode::Maximum`).
+    pub fn set_ps_listen_interval(&mut self, listen_interval: u16) {
+        self.ps.set_listen_interval(listen_interval);
+    }
+
+    /// Configures WMM-PS `U-APSD` enabled Access Categories bitmask (`0..=0x0F`).
+    pub fn set_uapsd_ac_mask(&mut self, mask: u8) {
+        self.ps.set_uapsd_ac_mask(mask);
+    }
+
+    /// Sets the active-traffic holdoff in milliseconds before entering Modem Sleep.
+    pub fn set_ps_active_hold_ms(&mut self, hold_ms: u32) {
+        self.ps.set_active_traffic_hold_ms(hold_ms);
+    }
+
+    /// Returns a shared reference to the [`ModemSleepScheduler`].
+    #[must_use]
+    pub const fn modem_sleep(&self) -> &ModemSleepScheduler {
+        &self.ps
+    }
+
+    fn execute_sleep_action(
+        &mut self,
+        action: SleepAction,
+        now_ms: u64,
+        sink: &mut dyn StaTxSink,
+    ) -> Result<(), StaError> {
+        match action {
+            SleepAction::None => {}
+            SleepAction::WakePhy => {
+                sink.on_phy_rx_enable(true);
+            }
+            SleepAction::EnterSleep { next_wake_tsf_us } => {
+                sink.on_phy_rx_enable(false);
+                sink.arm_tbtt_timer_us(next_wake_tsf_us);
+            }
+            SleepAction::SendNullDataPm { pm } => {
+                if let Some(bssid) = self.bssid() {
+                    let seq = self.next_seq();
+                    let len =
+                        build_null_data_keepalive(&mut self.tx_buf, bssid, self.sta_mac, seq, pm)?;
+                    if sink
+                        .send_mpdu(
+                            &self.tx_buf[..len],
+                            self.rate_ctrl.mgmt_rate(),
+                            true,
+                            now_ms,
+                        )
+                        .is_ok()
+                        && pm
+                    {
+                        let tsf = sink.read_tsf_us();
+                        let next = self.ps.on_null_data_pm1_acked(tsf);
+                        self.execute_sleep_action(next, now_ms, sink)?;
+                    }
+                }
+            }
+            SleepAction::SendPsPoll => {
+                if let Some(bssid) = self.bssid() {
+                    if self.aid != 0 {
+                        let len = build_ps_poll(&mut self.tx_buf, bssid, self.sta_mac, self.aid)?;
+                        let _ = sink.send_mpdu(
+                            &self.tx_buf[..len],
+                            self.rate_ctrl.mgmt_rate(),
+                            false,
+                            now_ms,
+                        );
+                    }
+                }
+            }
+            SleepAction::SendUapsdTrigger { tid } => {
+                if let Some(bssid) = self.bssid() {
+                    let seq = self.next_seq();
+                    let len =
+                        build_qos_null_data(&mut self.tx_buf, bssid, self.sta_mac, seq, tid, true)?;
+                    let _ = sink.send_mpdu(
+                        &self.tx_buf[..len],
+                        self.rate_ctrl.mgmt_rate(),
+                        true,
+                        now_ms,
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     fn apply_connect_config(&mut self, config: StaConnectConfig) -> Result<(), StaError> {
@@ -1416,7 +1522,13 @@ impl StaMacCore {
                     self.handle_disconnection(now_ms, sink)?;
                     return Ok(());
                 }
-                if now_ms.saturating_sub(self.last_tx_or_rx_ms) >= KEEPALIVE_INTERVAL_MS {
+                let ps_action = self
+                    .ps
+                    .poll_tick(now_ms, sink.read_tsf_us(), sink.is_tbtt_due());
+                self.execute_sleep_action(ps_action, now_ms, sink)?;
+                if now_ms.saturating_sub(self.last_tx_or_rx_ms) >= KEEPALIVE_INTERVAL_MS
+                    && self.ps.is_rf_awake()
+                {
                     if let Some(bssid) = self.bssid() {
                         let seq = self.next_seq();
                         let len = build_null_data_keepalive(
@@ -1669,6 +1781,20 @@ impl StaMacCore {
             return Err(StaError::NotConnected);
         }
         let bssid = self.bssid().ok_or(StaError::NotConnected)?;
+        let (wake_phy, send_pm0) = self.ps.on_tx_wakeup(now_ms);
+        if wake_phy {
+            sink.on_phy_rx_enable(true);
+        }
+        if send_pm0 {
+            let seq = self.next_seq();
+            let len = build_null_data_keepalive(&mut self.tx_buf, bssid, self.sta_mac, seq, false)?;
+            let _ = sink.send_mpdu(
+                &self.tx_buf[..len],
+                self.rate_ctrl.mgmt_rate(),
+                true,
+                now_ms,
+            );
+        }
         if self.active_key_mgmt == WPA_KEY_MGMT_NONE {
             let seq = self.next_tid_seq(tid);
             return Ok((bssid, 0, seq));
@@ -2183,25 +2309,30 @@ impl StaMacCore {
                         if parsed.addr2 == bssid {
                             self.last_beacon_ms = now_ms.max(1);
                             if self.state == StaState::Connected
-                                && self.ps_mode != PowerSaveMode::None
+                                && self.ps.mode() != PowerSaveMode::None
                                 && self.aid != 0
                                 && raw_mpdu.len() > 36
                             {
-                                if let Some((_, _, true)) = parse_tim_ie(&raw_mpdu[36..], self.aid)
-                                {
-                                    if let Ok(len) = build_ps_poll(
-                                        &mut self.tx_buf,
-                                        bssid,
-                                        self.sta_mac,
-                                        self.aid,
-                                    ) {
-                                        let _ = sink.send_mpdu(
-                                            &self.tx_buf[..len],
-                                            self.rate_ctrl.mgmt_rate(),
-                                            false,
-                                            now_ms,
-                                        );
-                                    }
+                                let beacon_tsf_us = u64::from_le_bytes([
+                                    raw_mpdu[24],
+                                    raw_mpdu[25],
+                                    raw_mpdu[26],
+                                    raw_mpdu[27],
+                                    raw_mpdu[28],
+                                    raw_mpdu[29],
+                                    raw_mpdu[30],
+                                    raw_mpdu[31],
+                                ]);
+                                let beacon_interval_tu =
+                                    u16::from_le_bytes([raw_mpdu[32], raw_mpdu[33]]);
+                                if let Some(tim) = parse_tim_ie(&raw_mpdu[36..], self.aid) {
+                                    let action = self.ps.on_beacon_tim(
+                                        tim,
+                                        beacon_tsf_us,
+                                        beacon_interval_tu,
+                                        now_ms,
+                                    );
+                                    self.execute_sleep_action(action, now_ms, sink)?;
                                 }
                             }
                         }
@@ -2433,6 +2564,7 @@ impl StaMacCore {
                                 sink.on_associated_bssid(cand.bssid)?;
                                 if self.active_key_mgmt == WPA_KEY_MGMT_NONE {
                                     self.state = StaState::Connected;
+                                    self.ps.note_activity(now_ms);
                                     self.last_connected_channel = Some(cand.channel);
                                     self.backoff_ms = 0;
                                 } else {
@@ -3056,7 +3188,12 @@ impl StaMacCore {
                 eth_out[6..12].copy_from_slice(&sa);
                 eth_out[12..14].copy_from_slice(&ethertype);
                 eth_out[14..total_eth_len].copy_from_slice(body);
-                if let Some(tid) = ccmp.and_then(|c| c.qos_tid) {
+                let qos_tid = ccmp.and_then(|c| c.qos_tid);
+                let ps_action =
+                    self.ps
+                        .on_rx_data(is_group, parsed.more_data, now_ms, sink.read_tsf_us());
+                self.execute_sleep_action(ps_action, now_ms, sink)?;
+                if let Some(tid) = qos_tid {
                     if self.rx_ba.is_active() && tid == self.rx_ba.tid() {
                         return match self.rx_ba.insert_or_deliver(
                             tid,

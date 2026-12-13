@@ -148,6 +148,8 @@ pub struct ParsedFrame<'a> {
     pub to_ds: bool,
     /// Frame originated from the distribution system.
     pub from_ds: bool,
+    /// Frame has the More Data bit set (FC bit 13, `0x2000`).
+    pub more_data: bool,
     /// Frame has the Protected Frame bit set (CCMP/WEP/TKIP).
     pub is_protected: bool,
     /// Receiver Address (Addr1).
@@ -349,6 +351,7 @@ pub fn parse_80211_header(raw_mpdu: &[u8]) -> Result<ParsedFrame<'_>, FrameError
     let subtype = ((fc >> 4) & 0x0F) as u8;
     let to_ds = (fc & 0x0100) != 0;
     let from_ds = (fc & 0x0200) != 0;
+    let more_data = (fc & 0x2000) != 0;
     let is_protected = (fc & 0x4000) != 0;
 
     let frame_type = match type_val {
@@ -380,6 +383,7 @@ pub fn parse_80211_header(raw_mpdu: &[u8]) -> Result<ParsedFrame<'_>, FrameError
             subtype,
             to_ds,
             from_ds,
+            more_data,
             is_protected,
             addr1,
             addr2,
@@ -428,6 +432,7 @@ pub fn parse_80211_header(raw_mpdu: &[u8]) -> Result<ParsedFrame<'_>, FrameError
         subtype,
         to_ds,
         from_ds,
+        more_data,
         is_protected,
         addr1,
         addr2,
@@ -1303,6 +1308,33 @@ pub fn build_null_data_keepalive(
     Ok(TOTAL_LEN)
 }
 
+/// Builds a QoS Null-Data frame (26 bytes, excluding FCS) for WMM-PS `U-APSD` triggers.
+pub fn build_qos_null_data(
+    buf: &mut [u8],
+    bssid: [u8; 6],
+    sta_mac: [u8; 6],
+    seq: u16,
+    tid: u8,
+    pwr_mgmt: bool,
+) -> Result<usize, FrameError> {
+    const TOTAL_LEN: usize = 26;
+    if buf.len() < TOTAL_LEN {
+        return Err(FrameError::BufferTooSmall);
+    }
+    // Data (Type=2) / QoS Null (Subtype=12) -> 0xC8, ToDS=1 | optional Power Management.
+    buf[0] = 0xC8;
+    buf[1] = 0x01 | if pwr_mgmt { 0x10 } else { 0x00 };
+    buf[2] = 0x00;
+    buf[3] = 0x00;
+    buf[4..10].copy_from_slice(&bssid);
+    buf[10..16].copy_from_slice(&sta_mac);
+    buf[16..22].copy_from_slice(&bssid);
+    buf[22..24].copy_from_slice(&((seq & 0x0FFF) << 4).to_le_bytes());
+    buf[24] = tid & 0x07;
+    buf[25] = 0x00;
+    Ok(TOTAL_LEN)
+}
+
 /// Wi-Fi station power save mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerSaveMode {
@@ -1314,11 +1346,23 @@ pub enum PowerSaveMode {
     Maximum,
 }
 
+/// Parsed fields from an IEEE 802.11 Traffic Indication Map (TIM) IE (Tag 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimStatus {
+    /// Number of beacons until the next DTIM (`0` means this beacon is a DTIM).
+    pub dtim_count: u8,
+    /// Number of beacon intervals between successive DTIMs (`>= 1`).
+    pub dtim_period: u8,
+    /// `true` if group-addressed (broadcast/multicast) traffic is buffered at the AP.
+    pub bcast_buffered: bool,
+    /// `true` if unicast traffic is buffered for the queried AID.
+    pub unicast_buffered: bool,
+}
+
 /// Parses the IEEE 802.11 Traffic Indication Map (TIM) IE (Element ID 5) from `ies`.
 ///
-/// Returns `(dtim_count, dtim_period, unicast_buffered_for_aid)` if a valid TIM IE
-/// (minimum payload length 4 bytes) is present.
-pub fn parse_tim_ie(ies: &[u8], aid: u16) -> Option<(u8, u8, bool)> {
+/// Returns [`TimStatus`] if a valid TIM IE (minimum payload length 4 bytes) is present.
+pub fn parse_tim_ie(ies: &[u8], aid: u16) -> Option<TimStatus> {
     const IE_TIM: u8 = 5;
     let mut pos = 0usize;
     while pos + 2 <= ies.len() {
@@ -1336,6 +1380,7 @@ pub fn parse_tim_ie(ies: &[u8], aid: u16) -> Option<(u8, u8, bool)> {
             let dtim_count = payload[0];
             let dtim_period = payload[1];
             let bitmap_ctrl = payload[2];
+            let bcast_buffered = (bitmap_ctrl & 0x01) != 0;
             let pvb = &payload[3..];
 
             let unicast_buffered = if aid == 0 || aid > 2007 {
@@ -1350,7 +1395,12 @@ pub fn parse_tim_ie(ies: &[u8], aid: u16) -> Option<(u8, u8, bool)> {
                     false
                 }
             };
-            return Some((dtim_count, dtim_period, unicast_buffered));
+            return Some(TimStatus {
+                dtim_count,
+                dtim_period,
+                bcast_buffered,
+                unicast_buffered,
+            });
         }
         pos = end;
     }
@@ -4338,12 +4388,60 @@ mod tests {
             0x00, 0x03, b'a', b'p', b'1', // SSID IE
             0x05, 0x05, 1, 3, 0x02, 0x01, 0x04, // TIM IE
         ];
-        assert_eq!(parse_tim_ie(&ies, 16), Some((1, 3, true)));
-        assert_eq!(parse_tim_ie(&ies, 26), Some((1, 3, true)));
-        assert_eq!(parse_tim_ie(&ies, 17), Some((1, 3, false)));
-        assert_eq!(parse_tim_ie(&ies, 1), Some((1, 3, false)));
-        assert_eq!(parse_tim_ie(&ies, 0), Some((1, 3, false)));
-        assert_eq!(parse_tim_ie(&ies, 2008), Some((1, 3, false)));
+        assert_eq!(
+            parse_tim_ie(&ies, 16),
+            Some(TimStatus {
+                dtim_count: 1,
+                dtim_period: 3,
+                bcast_buffered: false,
+                unicast_buffered: true,
+            })
+        );
+        assert_eq!(
+            parse_tim_ie(&ies, 26),
+            Some(TimStatus {
+                dtim_count: 1,
+                dtim_period: 3,
+                bcast_buffered: false,
+                unicast_buffered: true,
+            })
+        );
+        assert_eq!(
+            parse_tim_ie(&ies, 17),
+            Some(TimStatus {
+                dtim_count: 1,
+                dtim_period: 3,
+                bcast_buffered: false,
+                unicast_buffered: false,
+            })
+        );
+        assert_eq!(
+            parse_tim_ie(&ies, 1),
+            Some(TimStatus {
+                dtim_count: 1,
+                dtim_period: 3,
+                bcast_buffered: false,
+                unicast_buffered: false,
+            })
+        );
+        assert_eq!(
+            parse_tim_ie(&ies, 0),
+            Some(TimStatus {
+                dtim_count: 1,
+                dtim_period: 3,
+                bcast_buffered: false,
+                unicast_buffered: false,
+            })
+        );
+        assert_eq!(
+            parse_tim_ie(&ies, 2008),
+            Some(TimStatus {
+                dtim_count: 1,
+                dtim_period: 3,
+                bcast_buffered: false,
+                unicast_buffered: false,
+            })
+        );
 
         // Truncated TIM IE returns None.
         let bad_tim = [0x05, 0x03, 0, 1, 0];
