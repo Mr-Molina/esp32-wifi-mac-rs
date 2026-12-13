@@ -158,18 +158,22 @@ impl ChipLmacHal for Esp32C2Chip {
 
     #[inline]
     fn is_valid_mmio_write_addr(addr: u32) -> bool {
-        // Exclude APB_CTRL clock/reset window (`0x6002_6000..=0x6002_60FF`) from
-        // generic MMIO writes (M-016 parity with Esp32Chip) and exclude RO status regs.
+        // Restrict APB_CTRL writes (`0x6002_6000..=0x6002_60FF`) strictly to the
+        // two Wi-Fi clock/reset registers needed by `enable_wifi_clocks_and_reset`,
+        // and exclude RO status registers.
         let is_ro = addr == Self::REG_MAP.mac_timer_us
             || addr == Self::REG_MAP.tsf_lo
             || addr == Self::REG_MAP.tsf_hi
             || addr == Self::REG_MAP.int_status
             || addr == Self::REG_MAP.coex_wifi_status;
+        let is_wifi_clk_or_rst =
+            addr == APB_CTRL_WIFI_CLK_EN_REG || addr == APB_CTRL_WIFI_RST_EN_REG;
         (addr & 0x3) == 0
             && !is_ro
             && ((0x6004_7000..=0x6004_8FFF).contains(&addr)
                 || (0x6004_D000..=0x6004_DFFF).contains(&addr)
-                || (0x6004_C400..=0x6004_C4FF).contains(&addr))
+                || (0x6004_C400..=0x6004_C4FF).contains(&addr)
+                || is_wifi_clk_or_rst)
     }
 }
 
@@ -224,13 +228,16 @@ mod tests {
         assert!(Esp32C2Chip::is_valid_mmio_read_addr(
             APB_CTRL_WIFI_CLK_EN_REG
         ));
-        assert!(!Esp32C2Chip::is_valid_mmio_write_addr(0x6002_6000));
-        assert!(!Esp32C2Chip::is_valid_mmio_write_addr(
+        assert!(Esp32C2Chip::is_valid_mmio_write_addr(
             APB_CTRL_WIFI_CLK_EN_REG
         ));
-        assert!(!Esp32C2Chip::is_valid_mmio_write_addr(
+        assert!(Esp32C2Chip::is_valid_mmio_write_addr(
             APB_CTRL_WIFI_RST_EN_REG
         ));
+        assert!(!Esp32C2Chip::is_valid_mmio_write_addr(0x6002_6000));
+        assert!(!Esp32C2Chip::is_valid_mmio_write_addr(0x6002_60FC));
+        assert!(!Esp32C2Chip::is_valid_mmio_write_addr(map.mac_timer_us));
+        assert!(!Esp32C2Chip::is_valid_mmio_write_addr(map.int_status));
         assert!(Esp32C2Chip::is_valid_mmio_write_addr(map.rx_ctrl));
     }
 }

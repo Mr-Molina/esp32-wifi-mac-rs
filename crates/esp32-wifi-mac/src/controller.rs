@@ -983,7 +983,18 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> WifiController<C, B> {
         let was_in_flight = tx.tx_slot.is_in_flight();
         #[cfg(feature = "esp-now")]
         if self.espnow.has_pending_tx() {
-            match tx.lmac.poll_tx_once() {
+            let status = match tx.lmac.poll_tx_once() {
+                crate::lmac_mmio::TxPollStatus::Pending if irq.tx_timeout => {
+                    let abort_err = tx.lmac.abort_tx_timeout();
+                    if abort_err == LmacError::TxDrainFailed {
+                        crate::lmac_mmio::TxPollStatus::Error(LmacError::TxDrainFailed)
+                    } else {
+                        crate::lmac_mmio::TxPollStatus::Timeout
+                    }
+                }
+                other => other,
+            };
+            match status {
                 crate::lmac_mmio::TxPollStatus::Completed => {
                     // JUSTIFICATION: LMAC confirmed ESP-NOW TX finished.
                     // SAFETY: Hardware TX DMA is quiescent (`TX_ACTIVE == 0`).
@@ -994,7 +1005,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> WifiController<C, B> {
                 }
                 crate::lmac_mmio::TxPollStatus::Error(LmacError::TxDrainFailed) => {
                     // Leave `tx_slot.in_flight = true` until `reclaim_tx_slot_if_drained`
-                    // confirms `TX_ACTIVE == 0`; complete ESP-NOW as failed.
+                    // confirms `TX_ACTIVE == 0`; drain ESP-NOW retries to `Done` (`Fail`).
                     while !matches!(
                         self.espnow.on_tx_complete(false),
                         crate::espnow::EspNowTxCompleteAction::Done
@@ -1041,22 +1052,17 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> WifiController<C, B> {
                                 TxCrypto::SoftwareBypass,
                             )
                         };
+                        if matches!(retry_res, Err(SlotTxError::Lmac(LmacError::TxDrainFailed))) {
+                            while !matches!(
+                                self.espnow.on_tx_complete(false),
+                                crate::espnow::EspNowTxCompleteAction::Done
+                            ) {}
+                            break;
+                        }
                         next_action = self.espnow.on_tx_complete(retry_res.is_ok());
                     }
                 }
-                crate::lmac_mmio::TxPollStatus::Pending => {
-                    if irq.tx_timeout {
-                        let abort_err = tx.lmac.abort_tx_timeout();
-                        if abort_err != LmacError::TxDrainFailed {
-                            // JUSTIFICATION: `abort_tx_timeout` confirmed `TX_ACTIVE == 0`.
-                            // SAFETY: Hardware TX DMA is quiescent.
-                            unsafe {
-                                tx.tx_slot.mark_completed();
-                            }
-                        }
-                        let _ = self.espnow.on_tx_complete(false);
-                    }
-                }
+                crate::lmac_mmio::TxPollStatus::Pending => {}
             }
         }
         if tx.tx_pending_idle() {
@@ -3274,6 +3280,15 @@ mod tests {
     #[cfg(feature = "esp-now")]
     #[test]
     fn test_espnow_poll_timeout_drain_failed_preserves_tx_slot_in_flight() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static FAIL_COUNT: AtomicUsize = AtomicUsize::new(0);
+        fn on_send(_mac: [u8; 6], status: crate::espnow::EspNowSendStatus) {
+            if status == crate::espnow::EspNowSendStatus::Fail {
+                FAIL_COUNT.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        FAIL_COUNT.store(0, Ordering::Relaxed);
+
         let _guard = crate::phy_bridge::test_sync::lock_host_phy();
         crate::phy_bridge::host_mock_reset();
         crate::phy_bridge::host_mock_set_phy_enabled(true);
@@ -3286,6 +3301,7 @@ mod tests {
         let ctrl = WifiController::init_in_place(&mut ctrl, bus);
         // SAFETY: `ctrl` lives on the heap and never moves during this test.
         unsafe { ctrl.init(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55])) }.expect("init");
+        ctrl.espnow_register_send_cb(Some(on_send));
 
         let peer_mac = [0x02, 0xDE, 0xAD, 0xBE, 0xEF, 0x01];
         let dummy_mpdu = [0xD0u8; 32];
@@ -3303,11 +3319,61 @@ mod tests {
             .set_reg(regs::INT_STATUS_REG, regs::INT_TX_TIMEOUT);
 
         ctrl.poll(50).expect("poll");
-        // Hardware TX DMA did not drain (`TxDrainFailed`), so `tx_slot` MUST stay in_flight.
+        // Hardware TX DMA did not drain (`TxDrainFailed`), so `tx_slot` MUST stay in_flight,
+        // while `espnow` MUST clear `has_pending_tx()` and invoke `send_cb(Fail)`.
         assert!(ctrl.tx_slot().is_in_flight());
+        assert!(!ctrl.espnow.has_pending_tx());
+        assert_eq!(FAIL_COUNT.load(Ordering::Relaxed), 1);
 
         // Clear stuck TX_ACTIVE before shutdown so cleanup drains cleanly.
         ctrl.lmac_mut().bus_mut().set_reg(regs::MAC_CLK_RST_REG, 0);
+        ctrl.shutdown();
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    #[cfg(feature = "esp-now")]
+    #[test]
+    fn test_espnow_poll_timeout_drained_retries_and_clears_pending() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static TIMEOUT_RETRY_OK: AtomicUsize = AtomicUsize::new(0);
+        fn on_send(_mac: [u8; 6], status: crate::espnow::EspNowSendStatus) {
+            if status == crate::espnow::EspNowSendStatus::Success {
+                TIMEOUT_RETRY_OK.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        TIMEOUT_RETRY_OK.store(0, Ordering::Relaxed);
+
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        // `auto_tx_done = true` only fires when `TX_PLCP0_TRIGGER_BITS` are set,
+        // so the initial untriggered `poll_tx_once()` returns `Pending` and enters
+        // `Pending if irq.tx_timeout`, while the synchronous retry triggers TX and succeeds.
+        bus.auto_tx_done = true;
+        let mut ctrl = Box::<WifiController<crate::hal::Esp32Chip, MockWifiMmioBus>>::new_uninit();
+        let ctrl = WifiController::init_in_place(&mut ctrl, bus);
+        // SAFETY: `ctrl` lives on the heap and never moves during this test.
+        unsafe { ctrl.init(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55])) }.expect("init");
+        ctrl.espnow_register_send_cb(Some(on_send));
+
+        let peer_mac = [0x02, 0xDE, 0xAD, 0xBE, 0xEF, 0x03];
+        let dummy_mpdu = [0xD0u8; 32];
+        ctrl.espnow
+            .stage_pending_tx(peer_mac, WifiPhyRate::Rate6m, true, &dummy_mpdu);
+        // SAFETY: `ctrl` stays pinned in heap storage.
+        let _ = unsafe { ctrl.tx.get_mut().tx_slot.tx_prepare(&dummy_mpdu) }.expect("prepare");
+        ctrl.lmac_mut()
+            .bus_mut()
+            .set_reg(regs::INT_STATUS_REG, regs::INT_TX_TIMEOUT);
+
+        ctrl.poll(50).expect("poll");
+        assert!(!ctrl.tx_slot().is_in_flight());
+        assert!(!ctrl.espnow.has_pending_tx());
+        assert_eq!(TIMEOUT_RETRY_OK.load(Ordering::Relaxed), 1);
+
         ctrl.shutdown();
         crate::phy_bridge::host_mock_reset();
     }

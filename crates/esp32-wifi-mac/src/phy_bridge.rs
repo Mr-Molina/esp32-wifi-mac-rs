@@ -367,11 +367,13 @@ fn park_current_core_in_iram() {
         }
     }
     let core = current_core_id();
-    CORE_STALLED[core].store(true, Ordering::Release);
-    while DPORT_STALL_REQUESTED.load(Ordering::Acquire) {
-        core::hint::spin_loop();
+    if DPORT_STALL_REQUESTED.load(Ordering::Acquire) {
+        CORE_STALLED[core].store(true, Ordering::Release);
+        while DPORT_STALL_REQUESTED.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        CORE_STALLED[core].store(false, Ordering::Release);
     }
-    CORE_STALLED[core].store(false, Ordering::Release);
     #[cfg(target_arch = "xtensa")]
     {
         // JUSTIFICATION: Restores prior Xtensa interrupt mask after unparking.
@@ -2055,6 +2057,11 @@ mod tests {
         stop_core1.store(true, Ordering::Release);
         core1.join().expect("core 1 must not deadlock");
         assert!(mmio_iters.load(Ordering::Relaxed) > 0);
+
+        // Spurious/late stall ISR when `DPORT_STALL_REQUESTED == false` must be a no-op.
+        DPORT_STALL_REQUESTED.store(false, Ordering::Release);
+        park_current_core_in_iram();
+        assert!(!CORE_STALLED[0].load(Ordering::Acquire));
 
         host_mock_reset_dport_stall_state();
         host_mock_reset();
