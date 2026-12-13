@@ -2230,6 +2230,39 @@ pub fn build_dynamic_tim_ie(
     total_len
 }
 
+/// Appends an optional raw IE slice to `out` at `pos` if it fits, returning the updated length.
+#[inline]
+pub fn append_vendor_ie(out: &mut [u8], pos: usize, ie: Option<&[u8]>) -> usize {
+    if let Some(bytes) = ie {
+        if let Some(end) = pos.checked_add(bytes.len()) {
+            if end <= out.len() {
+                out[pos..end].copy_from_slice(bytes);
+                return end;
+            }
+        }
+    }
+    pos
+}
+
+/// Scans TLV information elements in `ies`, invoking `f` for each Vendor Specific IE (`0xDD`).
+pub fn scan_vendor_ies(ies: &[u8], mut f: impl FnMut(&[u8])) {
+    let mut pos = 0usize;
+    while pos + 2 <= ies.len() {
+        let tag = ies[pos];
+        let len = usize::from(ies[pos + 1]);
+        let Some(end) = pos.checked_add(2 + len) else {
+            break;
+        };
+        if end > ies.len() {
+            break;
+        }
+        if tag == 0xDD {
+            f(&ies[pos..end]);
+        }
+        pos = end;
+    }
+}
+
 /// Builds an Open SoftAP 802.11 Beacon management frame (Subtype 8) with a dynamic TIM IE.
 #[allow(clippy::too_many_arguments)]
 pub fn build_beacon_with_tim(

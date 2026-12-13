@@ -2536,6 +2536,65 @@ impl<B: WifiMmioBus> LmacHal<B> {
         }
         res
     }
+
+    /// Programs hardware sniffer/promiscuous, FCS-error pass-through, and
+    /// control-subtype filter registers (`hal_sniffer_enable`/`disable` and
+    /// `hal_sniffer_rx_set_promis` from `libpp.a`).
+    pub fn set_sniffer_mode(&mut self, enable: bool, fcs_fail: bool, ctrl_mask: u32) {
+        let sniffer_val = self.bus.read_reg(regs::MAC_RX_SNIFFER_CTRL_REG);
+        let next_sniffer = if enable {
+            (sniffer_val | regs::SNIFFER_CTRL_ENABLE_BIT | regs::SNIFFER_CTRL_SET_MASK)
+                & !regs::SNIFFER_CTRL_CLEAR_MASK
+        } else {
+            (sniffer_val & !(regs::SNIFFER_CTRL_ENABLE_BIT | regs::SNIFFER_CTRL_SET_MASK))
+                | regs::SNIFFER_CTRL_CLEAR_MASK
+        };
+        self.bus
+            .write_reg(regs::MAC_RX_SNIFFER_CTRL_REG, next_sniffer);
+
+        let pol = self.bus.read_reg(regs::RX_POLICY_BASE_REG);
+        let next_pol = if enable {
+            pol | regs::RX_POLICY_PROMISC_BYPASS
+        } else {
+            pol & !regs::RX_POLICY_PROMISC_BYPASS
+        };
+        self.bus.write_reg(regs::RX_POLICY_BASE_REG, next_pol);
+
+        let int_en = self.bus.read_reg(regs::INT_ENABLE_REG);
+        let next_int_en = if enable && fcs_fail {
+            int_en | regs::SNIFFER_FCS_ERR_ENABLE_BIT
+        } else {
+            int_en & !regs::SNIFFER_FCS_ERR_ENABLE_BIT
+        };
+        self.bus.write_reg(regs::INT_ENABLE_REG, next_int_en);
+
+        let r3104 = self.bus.read_reg(regs::MAC_RX_REG_3104) & 0xFFFF;
+        self.bus.write_reg(
+            regs::MAC_RX_REG_3104,
+            if enable { r3104 | ctrl_mask } else { r3104 },
+        );
+
+        let r30f8 = self.bus.read_reg(regs::MAC_RX_REG_30F8);
+        self.bus.write_reg(
+            regs::MAC_RX_REG_30F8,
+            if enable {
+                r30f8 | ctrl_mask
+            } else {
+                (r30f8 & !ctrl_mask) | 0x0500_0000
+            },
+        );
+
+        let r30fc = self.bus.read_reg(regs::MAC_RX_REG_30FC);
+        self.bus.write_reg(
+            regs::MAC_RX_REG_30FC,
+            if enable {
+                r30fc | ctrl_mask
+            } else {
+                (r30fc & !ctrl_mask) | 0x0500_0000
+            },
+        );
+        self.bus.mem_barrier();
+    }
 }
 
 #[cfg(test)]

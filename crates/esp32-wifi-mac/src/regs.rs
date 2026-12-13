@@ -235,6 +235,16 @@ pub const RX_POLICY_SLOT_COUNT: usize = 4;
 pub const RX_POLICY_BIT_BSSID_CHECK: u32 = 1 << 1;
 /// Promiscuous bypass mask for RX policy (`0x110`).
 pub const RX_POLICY_PROMISC_BYPASS: u32 = 0x110;
+/// Sniffer mode hardware control register (`0x3FF7_30E4`, `rx_policy_reg(3)`).
+pub const MAC_RX_SNIFFER_CTRL_REG: u32 = 0x3FF7_30E4;
+/// Sniffer hardware enable bit (`1 << 15`).
+pub const SNIFFER_CTRL_ENABLE_BIT: u32 = 1 << 15;
+/// Sniffer bits `0..=3` cleared on enable, restored on disable.
+pub const SNIFFER_CTRL_CLEAR_MASK: u32 = 0x0F;
+/// Sniffer bits `5..=7` set on enable, cleared on disable.
+pub const SNIFFER_CTRL_SET_MASK: u32 = 0xE0;
+/// FCS-error pass-through enable bit (`1 << 2`) in `0x3FF7_3C40`.
+pub const SNIFFER_FCS_ERR_ENABLE_BIT: u32 = 1 << 2;
 
 /// Checked MMIO address for RX policy slot register (`slot < 4`).
 #[inline]

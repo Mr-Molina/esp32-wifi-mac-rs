@@ -538,6 +538,7 @@ pub struct ApMacCore {
     dtim_count: u8,
     dtim_bcast_queue: PsClientQueue,
     csa_state: crate::roam_11kvr::CsaState,
+    custom_vendor_ie: crate::sniffer::VendorIeSlot,
 }
 
 impl Drop for ApMacCore {
@@ -639,6 +640,7 @@ impl ApMacCore {
                 dtim_count: _,
                 dtim_bcast_queue: _,
                 csa_state: _,
+                custom_vendor_ie: _,
             } = s;
         };
         // JUSTIFICATION: Initializing `ApMacCore` directly inside a
@@ -686,6 +688,8 @@ impl ApMacCore {
             core::ptr::addr_of_mut!((*ptr).dtim_count).write(0);
             PsClientQueue::init_in_place(core::ptr::addr_of_mut!((*ptr).dtim_bcast_queue));
             core::ptr::addr_of_mut!((*ptr).csa_state).write(crate::roam_11kvr::CsaState::default());
+            core::ptr::addr_of_mut!((*ptr).custom_vendor_ie)
+                .write(crate::sniffer::VendorIeSlot::new());
             Ok(slot.assume_init_mut())
         }
     }
@@ -735,6 +739,7 @@ impl ApMacCore {
             dtim_count: 0,
             dtim_bcast_queue: PsClientQueue::new(),
             csa_state: crate::roam_11kvr::CsaState::default(),
+            custom_vendor_ie: crate::sniffer::VendorIeSlot::new(),
         })
     }
 
@@ -1005,6 +1010,12 @@ impl ApMacCore {
                             csa.count,
                         );
                     }
+                    len = crate::frames_80211::append_vendor_ie(
+                        &mut buf,
+                        len,
+                        self.custom_vendor_ie
+                            .get_for(crate::sniffer::VendorIeFrameMask::BEACON),
+                    );
                     match sink.send_mpdu(&buf[..len], WifiPhyRate::Rate1mL, false) {
                         Ok(()) => {
                             self.stats.beacons_ok = self.stats.beacons_ok.saturating_add(1);
@@ -1040,6 +1051,11 @@ impl ApMacCore {
             }
         }
         self.last_beacon_ms = Some(now_ms);
+    }
+
+    /// Updates the custom Vendor Specific IE slot appended to Beacons and Probe Responses.
+    pub fn set_vendor_ie(&mut self, slot: crate::sniffer::VendorIeSlot) {
+        self.custom_vendor_ie = slot;
     }
 
     /// Schedules an 802.11h Channel Switch Announcement across `count` SoftAP beacons.
@@ -1658,6 +1674,12 @@ impl ApMacCore {
                             csa.count,
                         );
                     }
+                    len = crate::frames_80211::append_vendor_ie(
+                        &mut buf,
+                        len,
+                        self.custom_vendor_ie
+                            .get_for(crate::sniffer::VendorIeFrameMask::PROBE_RESP),
+                    );
                     match sink.send_mpdu(&buf[..len], WifiPhyRate::Rate1mL, false) {
                         Ok(()) => {
                             self.stats.probe_resp_ok = self.stats.probe_resp_ok.saturating_add(1);

@@ -24,6 +24,7 @@ pub mod rate_ctrl;
 pub mod regs;
 pub mod roam_11kvr;
 pub mod smoltcp_phy;
+pub mod sniffer;
 pub mod sta_fsm;
 
 pub use crate::ampdu_tx::ampdu_delimiter_crc8;
@@ -118,10 +119,15 @@ pub use crate::regs::WifiPhyRate;
 
 pub use crate::smoltcp_phy::DiscoveredNetwork;
 pub use crate::smoltcp_phy::DriverError;
+
 pub use crate::smoltcp_phy::Esp32StaWifiDriver;
 pub use crate::smoltcp_phy::StaRxToken;
 pub use crate::smoltcp_phy::StaTxToken;
 pub use crate::smoltcp_phy::MAX_DISCOVERED_NETWORKS;
+pub use crate::sniffer::{
+    PromiscuousCallback, PromiscuousCtrlFilter, PromiscuousFilter, VendorIeCallback,
+    VendorIeFrameMask,
+};
 
 pub use crate::sta_fsm::ScanCandidate;
 pub use crate::sta_fsm::StaAuthThreshold;

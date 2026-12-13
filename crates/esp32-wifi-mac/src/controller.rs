@@ -261,6 +261,13 @@ pub struct WifiController<B: WifiMmioBus = HardwareWifiMmioBus> {
     coex: CoexArbiter,
     #[cfg(feature = "esp-now")]
     espnow: crate::espnow::EspNowManager,
+    promiscuous_enabled: bool,
+    promiscuous_filter: crate::sniffer::PromiscuousFilter,
+    promiscuous_ctrl_filter: crate::sniffer::PromiscuousCtrlFilter,
+    promiscuous_cb: Option<crate::sniffer::PromiscuousCallback>,
+    vendor_ie: crate::sniffer::VendorIeSlot,
+    vendor_ie_cb: Option<crate::sniffer::VendorIeCallback>,
+    raw_tx_seq: [u16; 2],
     _pin: PhantomPinned,
 }
 
@@ -281,6 +288,13 @@ impl<B: WifiMmioBus> WifiController<B> {
                 coex: _,
                 #[cfg(feature = "esp-now")]
                     espnow: _,
+                promiscuous_enabled: _,
+                promiscuous_filter: _,
+                promiscuous_ctrl_filter: _,
+                promiscuous_cb: _,
+                vendor_ie: _,
+                vendor_ie_cb: _,
+                raw_tx_seq: _,
                 _pin: _,
             } = s;
         };
@@ -307,6 +321,15 @@ impl<B: WifiMmioBus> WifiController<B> {
             core::ptr::addr_of_mut!((*ptr).coex).write(CoexArbiter::new(CoexPreference::Balance));
             #[cfg(feature = "esp-now")]
             core::ptr::addr_of_mut!((*ptr).espnow).write(crate::espnow::EspNowManager::new());
+            core::ptr::addr_of_mut!((*ptr).promiscuous_enabled).write(false);
+            core::ptr::addr_of_mut!((*ptr).promiscuous_filter)
+                .write(crate::sniffer::PromiscuousFilter::NONE);
+            core::ptr::addr_of_mut!((*ptr).promiscuous_ctrl_filter)
+                .write(crate::sniffer::PromiscuousCtrlFilter::ALL);
+            core::ptr::addr_of_mut!((*ptr).promiscuous_cb).write(None);
+            core::ptr::addr_of_mut!((*ptr).vendor_ie).write(crate::sniffer::VendorIeSlot::new());
+            core::ptr::addr_of_mut!((*ptr).vendor_ie_cb).write(None);
+            core::ptr::addr_of_mut!((*ptr).raw_tx_seq).write([0u16; 2]);
             core::ptr::addr_of_mut!((*ptr)._pin).write(PhantomPinned);
             slot.assume_init_mut()
         }
@@ -325,6 +348,13 @@ impl<B: WifiMmioBus> WifiController<B> {
             coex: CoexArbiter::new(CoexPreference::Balance),
             #[cfg(feature = "esp-now")]
             espnow: crate::espnow::EspNowManager::new(),
+            promiscuous_enabled: false,
+            promiscuous_filter: crate::sniffer::PromiscuousFilter::NONE,
+            promiscuous_ctrl_filter: crate::sniffer::PromiscuousCtrlFilter::ALL,
+            promiscuous_cb: None,
+            vendor_ie: crate::sniffer::VendorIeSlot::new(),
+            vendor_ie_cb: None,
+            raw_tx_seq: [0u16; 2],
             _pin: PhantomPinned,
         }
     }
@@ -508,6 +538,9 @@ impl<B: WifiMmioBus> WifiController<B> {
         tx.clear_ap();
         ApMacCore::init_in_place(&mut tx.ap, cfg)?;
         tx.ap_active = true;
+        if let (_, _, Some(ap)) = tx.ap_sink_and_core() {
+            ap.set_vendor_ie(self.vendor_ie);
+        }
         tx.sta_active = false;
         crate::irq::WIFI_IRQ_NOTIFY.wake_vif_link(VifId::Ap);
         Ok(())
@@ -532,6 +565,9 @@ impl<B: WifiMmioBus> WifiController<B> {
         tx.clear_ap();
         ApMacCore::init_in_place(&mut tx.ap, config)?;
         tx.ap_active = true;
+        if let (_, _, Some(ap)) = tx.ap_sink_and_core() {
+            ap.set_vendor_ie(self.vendor_ie);
+        }
         tx.sta_active = true;
         tx.now_ms = now_ms;
         crate::irq::WIFI_IRQ_NOTIFY.wake_vif_link(VifId::Ap);
@@ -970,6 +1006,16 @@ impl<B: WifiMmioBus> WifiController<B> {
                 sig_len.saturating_sub(4)
             };
             let mut rx_accepted = false;
+            Self::notify_sniffer_and_vendor_ie(
+                self.promiscuous_enabled,
+                self.promiscuous_filter,
+                self.promiscuous_ctrl_filter,
+                self.promiscuous_cb,
+                self.vendor_ie_cb,
+                &ctrl,
+                mpdu,
+                payload_no_fcs_len,
+            );
             if is_valid_rx_mpdu(&ctrl, mpdu, payload_no_fcs_len) {
                 let mpdu_no_fcs = &mpdu[..payload_no_fcs_len];
                 #[cfg(feature = "esp-now")]
@@ -1104,16 +1150,27 @@ impl<B: WifiMmioBus> WifiController<B> {
 
     /// Injects a mock MPDU into the controller receive pipeline for testing.
     pub fn push_mock_rx_mpdu(&mut self, mpdu: &[u8], rssi: i8) -> Result<(), DriverError> {
-        let tx = self.tx.get_mut();
-        if !tx.initialized {
-            return Err(DriverError::NotInitialized);
-        }
-        let now_ms = tx.now_ms;
         let rx_state = if mpdu.len() >= 2 && (mpdu[1] & 0x40) != 0 {
             0xF5
         } else {
             0
         };
+        self.push_mock_rx_mpdu_with_state(mpdu, rssi, rx_state)
+    }
+
+    /// Injects a mock MPDU with an explicit `WifiRxCtrl::rx_state` for testing
+    /// promiscuous FCS-fail pass-through and hardware error paths.
+    pub fn push_mock_rx_mpdu_with_state(
+        &mut self,
+        mpdu: &[u8],
+        rssi: i8,
+        rx_state: u8,
+    ) -> Result<(), DriverError> {
+        let tx = self.tx.get_mut();
+        if !tx.initialized {
+            return Err(DriverError::NotInitialized);
+        }
+        let now_ms = tx.now_ms;
         let ctrl = WifiRxCtrl {
             rssi,
             rate: 0,
@@ -1131,6 +1188,19 @@ impl<B: WifiMmioBus> WifiController<B> {
             sig_len: (mpdu.len() + 4) as u16,
             rx_state,
         };
+        Self::notify_sniffer_and_vendor_ie(
+            self.promiscuous_enabled,
+            self.promiscuous_filter,
+            self.promiscuous_ctrl_filter,
+            self.promiscuous_cb,
+            self.vendor_ie_cb,
+            &ctrl,
+            mpdu,
+            mpdu.len(),
+        );
+        if rx_state != 0 && rx_state != 0xF5 {
+            return Ok(());
+        }
         let prev_err = tx.last_sta_error.take();
         let prev_sta_connected = tx.sta.is_connected();
         let mut no_spill = None;
@@ -1964,6 +2034,191 @@ impl<B: WifiMmioBus> WifiController<B> {
             Some(StaTxToken { tx: &self.tx })
         } else {
             None
+        }
+    }
+
+    /// Enables or disables promiscuous 802.11 sniffer mode with `filter` and RX `cb`.
+    pub fn set_promiscuous(
+        &mut self,
+        enable: bool,
+        filter: crate::sniffer::PromiscuousFilter,
+        cb: Option<crate::sniffer::PromiscuousCallback>,
+    ) {
+        self.promiscuous_enabled = enable;
+        self.promiscuous_filter = if enable {
+            filter
+        } else {
+            crate::sniffer::PromiscuousFilter::NONE
+        };
+        self.promiscuous_cb = if enable { cb } else { None };
+        let fcs_fail = enable && filter.contains(crate::sniffer::PromiscuousFilter::FCSFAIL);
+        let ctrl_mask = if enable && filter.contains(crate::sniffer::PromiscuousFilter::CTRL) {
+            self.promiscuous_ctrl_filter.bits()
+        } else {
+            0
+        };
+        self.tx
+            .get_mut()
+            .lmac
+            .set_sniffer_mode(enable, fcs_fail, ctrl_mask);
+    }
+
+    /// Sets the 802.11 Control frame subtype filter used when
+    /// [`crate::sniffer::PromiscuousFilter::CTRL`] is active.
+    pub fn set_promiscuous_ctrl_filter(
+        &mut self,
+        ctrl_filter: crate::sniffer::PromiscuousCtrlFilter,
+    ) {
+        self.promiscuous_ctrl_filter = ctrl_filter;
+        if self.promiscuous_enabled {
+            let fcs_fail = self
+                .promiscuous_filter
+                .contains(crate::sniffer::PromiscuousFilter::FCSFAIL);
+            let ctrl_mask = if self
+                .promiscuous_filter
+                .contains(crate::sniffer::PromiscuousFilter::CTRL)
+            {
+                ctrl_filter.bits()
+            } else {
+                0
+            };
+            self.tx
+                .get_mut()
+                .lmac
+                .set_sniffer_mode(true, fcs_fail, ctrl_mask);
+        }
+    }
+
+    /// Transmits a raw 802.11 MPDU on `vif` at `rate`, optionally injecting the
+    /// per-VIF system sequence number into bytes `22..24` when `en_sys_seq` is `true`.
+    pub fn send_raw_80211_tx(
+        &mut self,
+        vif: VifId,
+        mpdu: &[u8],
+        rate: WifiPhyRate,
+        en_sys_seq: bool,
+    ) -> Result<(), DriverError> {
+        let tx = self.tx.get_mut();
+        if !tx.initialized {
+            return Err(DriverError::NotInitialized);
+        }
+        if mpdu.is_empty() || mpdu.len() > 1600 {
+            return Err(DriverError::Lmac(LmacError::InvalidPayloadLength));
+        }
+        if !tx.tx_pending_idle() || tx.tx_slot.is_in_flight() {
+            return Err(DriverError::Lmac(LmacError::TxBusy));
+        }
+        let vif_idx = match vif {
+            VifId::Sta => 0,
+            VifId::Ap => 1,
+        };
+        let frame_slice: &[u8] = if en_sys_seq && mpdu.len() >= 24 {
+            let seq = self.raw_tx_seq[vif_idx];
+            self.raw_tx_seq[vif_idx] = seq.wrapping_add(1) & 0x0FFF;
+            let buf = tx.sta.tx_buf_mut();
+            if mpdu.len() > buf.len() {
+                return Err(DriverError::Lmac(LmacError::InvalidPayloadLength));
+            }
+            buf[..mpdu.len()].copy_from_slice(mpdu);
+            let frag = buf[22] & 0x0F;
+            let seq_ctrl = (seq << 4) | u16::from(frag);
+            buf[22..24].copy_from_slice(&seq_ctrl.to_le_bytes());
+            &buf[..mpdu.len()]
+        } else {
+            mpdu
+        };
+        // JUSTIFICATION: `WifiController::init` / `init_pinned` guarantees
+        // `tx.tx_slot` remains pinned in place until `shutdown()`.
+        // SAFETY: `tx.tx_slot` is never moved while TX DMA is in flight.
+        unsafe {
+            send_mpdu_on_slot_with_crypto(
+                &mut tx.lmac,
+                &mut tx.tx_slot,
+                frame_slice,
+                rate,
+                false,
+                TxCrypto::SoftwareBypass,
+            )
+        }
+        .map_err(|e| match e {
+            SlotTxError::Lmac(le) => DriverError::Lmac(le),
+            SlotTxError::Ring(re) => DriverError::Ring(re),
+        })
+    }
+
+    /// Configures a custom Vendor Specific IE (`0xDD`) for outgoing management
+    /// frames matching `frame_mask`. Pass an empty `ie_bytes` slice to clear.
+    pub fn set_vendor_ie(
+        &mut self,
+        frame_mask: crate::sniffer::VendorIeFrameMask,
+        ie_bytes: &[u8],
+    ) -> Result<(), DriverError> {
+        if ie_bytes.is_empty() {
+            self.vendor_ie = crate::sniffer::VendorIeSlot::new();
+        } else {
+            if ie_bytes.len() < 2
+                || ie_bytes.len() > crate::sniffer::MAX_VENDOR_IE_LEN
+                || ie_bytes[0] != 0xDD
+                || usize::from(ie_bytes[1]) + 2 != ie_bytes.len()
+            {
+                return Err(DriverError::Lmac(LmacError::InvalidParam));
+            }
+            self.vendor_ie.mask = frame_mask;
+            self.vendor_ie.len = ie_bytes.len() as u8;
+            self.vendor_ie.bytes[..ie_bytes.len()].copy_from_slice(ie_bytes);
+        }
+        if let (_, _, Some(ap)) = self.tx.get_mut().ap_sink_and_core() {
+            ap.set_vendor_ie(self.vendor_ie);
+        }
+        Ok(())
+    }
+
+    /// Registers an RX callback invoked for Vendor Specific IEs (`0xDD`) in
+    /// received management frames.
+    pub fn set_vendor_ie_callback(&mut self, cb: Option<crate::sniffer::VendorIeCallback>) {
+        self.vendor_ie_cb = cb;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn notify_sniffer_and_vendor_ie(
+        promisc_enabled: bool,
+        promisc_filter: crate::sniffer::PromiscuousFilter,
+        promisc_ctrl_filter: crate::sniffer::PromiscuousCtrlFilter,
+        promisc_cb: Option<crate::sniffer::PromiscuousCallback>,
+        vendor_ie_cb: Option<crate::sniffer::VendorIeCallback>,
+        ctrl: &WifiRxCtrl,
+        mpdu: &[u8],
+        payload_no_fcs_len: usize,
+    ) {
+        if promisc_enabled {
+            if let Some(cb) = promisc_cb {
+                if crate::sniffer::matches_promiscuous_filter(
+                    promisc_filter,
+                    promisc_ctrl_filter,
+                    ctrl,
+                    mpdu,
+                ) {
+                    cb(mpdu, ctrl);
+                }
+            }
+        }
+        if let Some(cb) = vendor_ie_cb {
+            if ctrl.rx_state == 0 && payload_no_fcs_len >= 24 && (mpdu[0] & 0x0C) == 0 {
+                let subtype = (mpdu[0] >> 4) & 0x0F;
+                let (ftype, ie_off) = match subtype {
+                    8 => (crate::sniffer::VendorIeFrameMask::BEACON, 36usize),
+                    5 => (crate::sniffer::VendorIeFrameMask::PROBE_RESP, 36usize),
+                    4 => (crate::sniffer::VendorIeFrameMask::PROBE_REQ, 24usize),
+                    0 => (crate::sniffer::VendorIeFrameMask::ASSOC_REQ, 28usize),
+                    1 => (crate::sniffer::VendorIeFrameMask::ASSOC_RESP, 30usize),
+                    _ => (crate::sniffer::VendorIeFrameMask::NONE, 0usize),
+                };
+                if ftype != crate::sniffer::VendorIeFrameMask::NONE && payload_no_fcs_len > ie_off {
+                    crate::frames_80211::scan_vendor_ies(&mpdu[ie_off..payload_no_fcs_len], |ie| {
+                        cb(ftype, ie, ctrl.rssi)
+                    });
+                }
+            }
         }
     }
 
