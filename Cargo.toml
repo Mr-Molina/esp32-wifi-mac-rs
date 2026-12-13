@@ -6,6 +6,7 @@ members = [
     "crates/esp32-rf-clock",
     "crates/esp-wifi-sys-esp32-seam",
     "crates/esp32-wifi-mac",
+    "crates/esp32-wifi-mesh",
 ]
 
 [workspace.package]
