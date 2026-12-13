@@ -434,9 +434,14 @@ pub struct WifiTxDmaDesc {
 }
 
 impl WifiTxDmaDesc {
-    /// Combined control bits: Owner (bit 31) and EOF (bit 30). SOSF
-    /// (bit 29) stays clear, as in single-buffer vendor TX.
-    pub const CTRL_FLAGS: u32 = 0xC000_0000;
+    /// Hardware DMA ownership bit (bit 31).
+    pub const OWNER_HW_BIT: u32 = 0x8000_0000;
+    /// End-of-frame descriptor flag (bit 30).
+    pub const EOF_BIT: u32 = 0x4000_0000;
+    /// Start-of-subframe descriptor flag (bit 29) for chained TX descriptors.
+    pub const SOSF_BIT: u32 = 0x2000_0000;
+    /// Combined control bits for single-buffer TX: Owner (bit 31) and EOF (bit 30).
+    pub const CTRL_FLAGS: u32 = Self::OWNER_HW_BIT | Self::EOF_BIT;
 
     /// Creates an empty TX descriptor owned by software.
     #[must_use]
@@ -493,6 +498,20 @@ impl WifiTxDmaDesc {
     /// a half-initialized descriptor.
     #[inline]
     pub fn prepare(&mut self, buf_addr: u32, cap: u16, len: u16) -> Result<(), DmaRingError> {
+        self.prepare_with_flags(buf_addr, cap, len, Self::CTRL_FLAGS, 0)
+    }
+
+    /// Prepares the TX descriptor with explicit `ctrl` flags (`OWNER_HW`,
+    /// `EOF`, `SOSF`) and `next_desc` link for scatter-gather DMA chains.
+    #[inline]
+    pub fn prepare_with_flags(
+        &mut self,
+        buf_addr: u32,
+        cap: u16,
+        len: u16,
+        flags: u32,
+        next_desc: u32,
+    ) -> Result<(), DmaRingError> {
         let cap_usize = usize::from(cap);
         let len_usize = usize::from(len);
         if cap_usize == 0 || len_usize == 0 {
@@ -507,14 +526,19 @@ impl WifiTxDmaDesc {
         if (buf_addr & 0x3) != 0 {
             return Err(DmaRingError::InvalidAlignment);
         }
+        if next_desc != 0 && (next_desc & 0x3) != 0 {
+            return Err(DmaRingError::InvalidAlignment);
+        }
         #[cfg(target_arch = "xtensa")]
-        if !crate::regs::is_valid_xtensa_dma_addr(buf_addr) {
+        if !crate::regs::is_valid_xtensa_dma_addr(buf_addr)
+            || (next_desc != 0 && !crate::regs::is_valid_xtensa_dma_addr(next_desc))
+        {
             return Err(DmaRingError::InvalidDmaAddress);
         }
 
         let len_bits = u32::from(len) << 12;
         let cap_bits = u32::from(cap);
-        let ctrl_word = Self::CTRL_FLAGS | len_bits | cap_bits;
+        let ctrl_word = flags | len_bits | cap_bits;
 
         // JUSTIFICATION: Hardware TX DMA reads `buf_ptr` and `next_desc`
         // immediately upon seeing `OWNER_HW` in `ctrl`; volatile writes ordered
@@ -522,7 +546,7 @@ impl WifiTxDmaDesc {
         // SAFETY: Fields belong to uniquely borrowed `self`, 4-byte aligned.
         unsafe {
             ptr::write_volatile(ptr::addr_of_mut!(self.buf_ptr), buf_addr);
-            ptr::write_volatile(ptr::addr_of_mut!(self.next_desc), 0);
+            ptr::write_volatile(ptr::addr_of_mut!(self.next_desc), next_desc);
         }
         dma_release_barrier();
         // JUSTIFICATION: Final volatile publish of TX descriptor control word
@@ -1423,6 +1447,222 @@ impl<const BUF_LEN: usize> WifiTxSlot<BUF_LEN> {
 }
 
 impl<const BUF_LEN: usize> Default for WifiTxSlot<BUF_LEN> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Multi-slot hardware TX DMA ring (`SLOTS = 5` WMM EDCA/Mgmt queues,
+/// `DESC_PER_SLOT = 2` chained `lldesc_t` descriptors for header + payload).
+#[repr(C, align(4))]
+pub struct WifiTxRing<const SLOTS: usize = 5, const DESC_PER_SLOT: usize = 2> {
+    descs: [UnsafeCell<[WifiTxDmaDesc; DESC_PER_SLOT]>; SLOTS],
+    hdr_bufs: [UnsafeCell<DmaBuffer<64>>; SLOTS],
+    payload_bufs: [UnsafeCell<DmaBuffer<1600>>; SLOTS],
+    in_flight: [bool; SLOTS],
+    _pin: PhantomPinned,
+}
+
+impl<const SLOTS: usize, const DESC_PER_SLOT: usize> WifiTxRing<SLOTS, DESC_PER_SLOT> {
+    /// Creates an idle multi-slot TX DMA ring.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            descs: [const { UnsafeCell::new([const { WifiTxDmaDesc::new() }; DESC_PER_SLOT]) };
+                SLOTS],
+            hdr_bufs: [const { UnsafeCell::new(DmaBuffer::new()) }; SLOTS],
+            payload_bufs: [const { UnsafeCell::new(DmaBuffer::new()) }; SLOTS],
+            in_flight: [false; SLOTS],
+            _pin: PhantomPinned,
+        }
+    }
+
+    #[inline]
+    fn slot_desc_is_owner_hw(&self, slot_idx: usize) -> bool {
+        let base = self.descs[slot_idx].get().cast::<WifiTxDmaDesc>();
+        for i in 0..DESC_PER_SLOT {
+            // JUSTIFICATION: Hardware clears descriptor `ctrl` asynchronously.
+            // SAFETY: `base.add(i)` is within the `DESC_PER_SLOT`-element array.
+            let ctrl = unsafe { ptr::read_volatile(ptr::addr_of!((*base.add(i)).ctrl)) };
+            if (ctrl & WifiTxDmaDesc::OWNER_HW_BIT) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Prepares a 2-descriptor scatter-gather TX chain (`SOSF=1, EOF=0 ->
+    /// next_desc -> SOSF=0, EOF=1`) for `slot`, avoiding header+payload copy
+    /// concatenation.
+    ///
+    /// # Safety
+    ///
+    /// Caller MUST guarantee that `self` remains pinned at a fixed memory
+    /// address while the transmission is in flight on `slot`.
+    // JUSTIFICATION: Hardware TX DMA reads physical descriptor/buffer addresses
+    // asynchronously until `TX_DONE` or abort drain.
+    pub unsafe fn prepare_chained(
+        &mut self,
+        slot: crate::regs::HwTxSlot,
+        hdr: &[u8],
+        payload: &[u8],
+    ) -> Result<u32, DmaRingError> {
+        let idx = slot.index();
+        if idx >= SLOTS || DESC_PER_SLOT < 2 {
+            return Err(DmaRingError::InvalidRingSize);
+        }
+        if hdr.is_empty() || payload.is_empty() {
+            return Err(DmaRingError::BufferTooShort);
+        }
+        if hdr.len() > 64 {
+            return Err(DmaRingError::BufferTooLarge);
+        }
+        let Some(payload_fcs_len) = payload.len().checked_add(4) else {
+            return Err(DmaRingError::BufferTooLarge);
+        };
+        if payload_fcs_len > 1600 {
+            return Err(DmaRingError::BufferTooLarge);
+        }
+
+        if self.in_flight[idx] {
+            if self.slot_desc_is_owner_hw(idx) {
+                return Err(DmaRingError::TxBusy);
+            }
+            dma_acquire_barrier();
+            self.in_flight[idx] = false;
+        } else if self.slot_desc_is_owner_hw(idx) {
+            return Err(DmaRingError::TxBusy);
+        }
+
+        let hdr_addr = validate_dma_ptr(self.hdr_bufs[idx].get() as usize)?;
+        let payload_addr = validate_dma_ptr(self.payload_bufs[idx].get() as usize)?;
+        let desc0_ptr = self.descs[idx].get().cast::<WifiTxDmaDesc>();
+        // JUSTIFICATION: `DESC_PER_SLOT >= 2` is checked above.
+        // SAFETY: `desc0_ptr.add(1)` is within `[WifiTxDmaDesc; DESC_PER_SLOT]`.
+        let desc1_ptr = unsafe { desc0_ptr.add(1) };
+        let desc0_addr = validate_dma_ptr(desc0_ptr as usize)?;
+        let desc1_addr = validate_dma_ptr(desc1_ptr as usize)?;
+
+        // JUSTIFICATION: Exclusive SW ownership is verified above (`OWNER==0`).
+        // SAFETY: `hdr.len() <= 64` and `payload.len() + 4 <= 1600`.
+        unsafe {
+            let hdr_dst = self.hdr_bufs[idx].get().cast::<u8>();
+            ptr::copy_nonoverlapping(hdr.as_ptr(), hdr_dst, hdr.len());
+            let pay_dst = self.payload_bufs[idx].get().cast::<u8>();
+            ptr::copy_nonoverlapping(payload.as_ptr(), pay_dst, payload.len());
+            ptr::write_bytes(pay_dst.add(payload.len()), 0, 4);
+        }
+
+        let hdr_len_u16 = u16::try_from(hdr.len()).map_err(|_| DmaRingError::BufferTooLarge)?;
+        let payload_len_u16 =
+            u16::try_from(payload_fcs_len).map_err(|_| DmaRingError::BufferTooLarge)?;
+
+        // Arm tail descriptor first (`SOSF=0, EOF=1, OWNER_HW=1, next_desc=0`),
+        // then head descriptor (`SOSF=1, EOF=0, OWNER_HW=1, next_desc=desc1_addr`).
+        // JUSTIFICATION: Slot descriptors are SW-owned (`OWNER_HW == 0`).
+        // SAFETY: `desc1_ptr` and `desc0_ptr` are valid, aligned, and uniquely owned.
+        unsafe {
+            (*desc1_ptr).prepare_with_flags(
+                payload_addr,
+                payload_len_u16,
+                payload_len_u16,
+                WifiTxDmaDesc::OWNER_HW_BIT | WifiTxDmaDesc::EOF_BIT,
+                0,
+            )?;
+            (*desc0_ptr).prepare_with_flags(
+                hdr_addr,
+                hdr_len_u16,
+                hdr_len_u16,
+                WifiTxDmaDesc::OWNER_HW_BIT | WifiTxDmaDesc::SOSF_BIT,
+                desc1_addr,
+            )?;
+        }
+
+        self.in_flight[idx] = true;
+        Ok(desc0_addr)
+    }
+
+    /// Returns `true` if `slot` is idle and ready for another transmission.
+    #[inline]
+    pub fn is_slot_ready(&mut self, slot: crate::regs::HwTxSlot) -> bool {
+        let idx = slot.index();
+        if idx >= SLOTS {
+            return false;
+        }
+        if self.in_flight[idx] && !self.slot_desc_is_owner_hw(idx) {
+            dma_acquire_barrier();
+            self.in_flight[idx] = false;
+        }
+        !self.in_flight[idx]
+    }
+
+    /// Reclaims `slot` after hardware `TX_DONE` or abort drain.
+    ///
+    /// # Safety
+    ///
+    /// Caller MUST have verified hardware TX DMA is no longer accessing `slot`.
+    // JUSTIFICATION: Reclaiming TX slot ownership requires hardware quiescence.
+    pub unsafe fn mark_slot_completed(&mut self, slot: crate::regs::HwTxSlot) {
+        let idx = slot.index();
+        if idx >= SLOTS {
+            return;
+        }
+        let base = self.descs[idx].get().cast::<WifiTxDmaDesc>();
+        for i in 0..DESC_PER_SLOT {
+            // JUSTIFICATION: Clear `OWNER_HW` on completed chain descriptors.
+            // SAFETY: `base.add(i)` is within `[WifiTxDmaDesc; DESC_PER_SLOT]`.
+            unsafe {
+                let dptr = base.add(i);
+                let ctrl = ptr::read_volatile(ptr::addr_of!((*dptr).ctrl));
+                ptr::write_volatile(
+                    ptr::addr_of_mut!((*dptr).ctrl),
+                    ctrl & !WifiTxDmaDesc::OWNER_HW_BIT,
+                );
+            }
+        }
+        dma_acquire_barrier();
+        self.in_flight[idx] = false;
+    }
+
+    /// Returns volatile by-value snapshots of the first two descriptors of `slot`.
+    #[must_use]
+    pub fn slot_descs(&self, slot: crate::regs::HwTxSlot) -> (WifiTxDmaDesc, WifiTxDmaDesc) {
+        let idx = slot.index();
+        let base = self.descs[idx].get().cast::<WifiTxDmaDesc>();
+        // JUSTIFICATION: Volatile field-wise read avoids `&WifiTxDmaDesc` over DMA.
+        // SAFETY: `base` and `base.add(1)` are valid for `DESC_PER_SLOT >= 2`.
+        unsafe {
+            let d0 = base;
+            let d1 = base.add(1);
+            (
+                WifiTxDmaDesc {
+                    ctrl: ptr::read_volatile(ptr::addr_of!((*d0).ctrl)),
+                    buf_ptr: ptr::read_volatile(ptr::addr_of!((*d0).buf_ptr)),
+                    next_desc: ptr::read_volatile(ptr::addr_of!((*d0).next_desc)),
+                },
+                WifiTxDmaDesc {
+                    ctrl: ptr::read_volatile(ptr::addr_of!((*d1).ctrl)),
+                    buf_ptr: ptr::read_volatile(ptr::addr_of!((*d1).buf_ptr)),
+                    next_desc: ptr::read_volatile(ptr::addr_of!((*d1).next_desc)),
+                },
+            )
+        }
+    }
+
+    /// Returns the physical 32-bit addresses `(desc0, desc1)` of `slot`.
+    #[must_use]
+    pub fn slot_desc_addrs(&self, slot: crate::regs::HwTxSlot) -> (u32, u32) {
+        let idx = slot.index();
+        let base = self.descs[idx].get().cast::<WifiTxDmaDesc>();
+        // JUSTIFICATION: Pointer arithmetic within `[WifiTxDmaDesc; DESC_PER_SLOT]`.
+        // SAFETY: `DESC_PER_SLOT >= 2`.
+        let d1 = unsafe { base.add(1) };
+        (base as usize as u32, d1 as usize as u32)
+    }
+}
+
+impl<const SLOTS: usize, const DESC_PER_SLOT: usize> Default for WifiTxRing<SLOTS, DESC_PER_SLOT> {
     #[inline]
     fn default() -> Self {
         Self::new()
