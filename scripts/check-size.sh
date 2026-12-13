@@ -67,35 +67,106 @@ fi
 
 if [ -n "$OBJDUMP_BIN" ]; then
     echo "=== Xtensa IRAM ISR ELF Section & Relocation Audit ==="
-    IRAM_DISASM="$("$OBJDUMP_BIN" -dr -j .iram1.text "$RLIB")"
-    if [[ "$IRAM_DISASM" != *"wifi_mac_hard_isr"* ]]; then
-        echo "ERROR: wifi_mac_hard_isr not found in .iram1.text" >&2
-        exit 1
-    fi
+    python3 - "$RLIB" "$OBJDUMP_BIN" <<'PYEOF'
+import re
+import subprocess
+import sys
 
-    # Extract relocations inside wifi_mac_hard_isr up to the next symbol or EOF.
-    ISR_RELOCS="$(echo "$IRAM_DISASM" | awk '
-        /wifi_mac_hard_isr>:/ { in_isr = 1; next }
-        /^[0-9a-f]+ <.*>:/ && in_isr { exit }
-        in_isr && /R_XTENSA_/ { print }
-    ')"
+rlib, objdump_bin = sys.argv[1], sys.argv[2]
 
-    BAD_ISR_RELOCS="$(echo "$ISR_RELOCS" | grep -E '\.text([^.]|$)|panicking|len_mismatch_fail|slice_index' || true)"
-    if [ -n "$BAD_ISR_RELOCS" ]; then
-        echo "ERROR: wifi_mac_hard_isr has forbidden Flash (.text) relocations:" >&2
-        echo "$BAD_ISR_RELOCS" >&2
-        exit 1
-    fi
+sym_out = subprocess.check_output([objdump_bin, "-t", rlib], text=True)
+reloc_out = subprocess.check_output([objdump_bin, "-r", rlib], text=True)
 
-    LIT_RELOCS="$("$OBJDUMP_BIN" -dr -j .iram1.text.literal "$RLIB" 2>/dev/null | grep "R_XTENSA_" || true)"
-    BAD_LIT_RELOCS="$(echo "$LIT_RELOCS" | grep -E '\.text([^.]|$)|panicking|len_mismatch_fail|slice_index' || true)"
-    if [ -n "$BAD_LIT_RELOCS" ]; then
-        echo "ERROR: .iram1.text.literal has forbidden Flash (.text) relocations:" >&2
-        echo "$BAD_LIT_RELOCS" >&2
-        exit 1
-    fi
+ALLOWED_PREFIXES = (
+    ".iram",
+    ".dram",
+    ".data",
+    ".bss",
+    ".noinit",
+    ".rtc",
+)
+ALLOWED_SPECIAL = {"*COM*", "*ABS*"}
+FORBIDDEN_SUBSTRINGS = ("panicking", "len_mismatch_fail", "slice_index")
 
-    echo "OK: wifi_mac_hard_isr is in .iram1.text with zero .text Flash relocations."
+
+def is_allowed_section(sec: str) -> bool:
+    if sec in ALLOWED_SPECIAL:
+        return True
+    return any(sec.startswith(p) for p in ALLOWED_PREFIXES)
+
+
+def is_forbidden_section(sec: str) -> bool:
+    return sec == ".text" or sec.startswith(".text.") or sec == ".rodata" or sec.startswith(".rodata.")
+
+
+# Build archive-wide symbol -> defining sections map (ignoring *UND* if defined elsewhere).
+defined_sections: dict[str, set[str]] = {}
+iram_symbols: set[str] = set()
+sym_line_re = re.compile(
+    r"^[0-9a-fA-F]+\s+[lgwu!CWIidDfFO\s]{7}\s+(\S+)\s+[0-9a-fA-F]+\s+(?:\S+\s+)?(\S+)$"
+)
+for line in sym_out.splitlines():
+    m = sym_line_re.match(line)
+    if not m:
+        continue
+    sec, name = m.group(1), m.group(2)
+    if sec != "*UND*":
+        defined_sections.setdefault(name, set()).add(sec)
+        if sec == ".iram1.text" or sec.startswith(".iram1.text."):
+            iram_symbols.add(name)
+
+if not any("wifi_mac_hard_isr" in s for s in iram_symbols):
+    print("ERROR: wifi_mac_hard_isr not found in .iram1.text", file=sys.stderr)
+    sys.exit(1)
+
+# Audit every relocation across all .iram1.text and .iram1.text.* sections (including .iram1.text.literal).
+cur_sec = ""
+violations: list[str] = []
+sec_hdr_re = re.compile(r"^RELOCATION RECORDS FOR \[([^\]]+)\]:")
+reloc_re = re.compile(r"^[0-9a-fA-F]+\s+(R_XTENSA_\S+)\s+(\S+)")
+
+for line in reloc_out.splitlines():
+    hm = sec_hdr_re.match(line)
+    if hm:
+        cur_sec = hm.group(1)
+        continue
+    if not (cur_sec == ".iram1.text" or cur_sec.startswith(".iram1.text.")):
+        continue
+    rm = reloc_re.match(line)
+    if not rm:
+        continue
+    rtype, raw_val = rm.group(1), rm.group(2)
+    if rtype == "R_XTENSA_NONE":
+        continue
+    target = re.split(r"[+-]", raw_val, maxsplit=1)[0]
+
+    if any(bad in target for bad in FORBIDDEN_SUBSTRINGS):
+        violations.append(f"[{cur_sec}] {rtype} -> {raw_val} (forbidden panic/bounds symbol)")
+        continue
+    if is_forbidden_section(target):
+        violations.append(f"[{cur_sec}] {rtype} -> {raw_val} (forbidden Flash section)")
+        continue
+    if is_allowed_section(target):
+        continue
+
+    secs = defined_sections.get(target)
+    if not secs:
+        violations.append(f"[{cur_sec}] {rtype} -> {raw_val} (undefined or external non-IRAM symbol)")
+        continue
+    bad_secs = [s for s in sorted(secs) if is_forbidden_section(s) or not is_allowed_section(s)]
+    if bad_secs:
+        violations.append(
+            f"[{cur_sec}] {rtype} -> {raw_val} (defined in non-IRAM/DRAM section(s): {', '.join(bad_secs)})"
+        )
+
+if violations:
+    print("ERROR: IRAM sections contain forbidden Flash/non-IRAM relocations:", file=sys.stderr)
+    for v in violations:
+        print(f"  {v}", file=sys.stderr)
+    sys.exit(1)
+
+print("OK: all .iram1.text* relocations resolve exclusively to IRAM/DRAM symbols.")
+PYEOF
 else
     if [ "$STRICT_BUDGET" -eq 1 ]; then
         echo "ERROR: xtensa-esp32-elf-objdump not found under --strict-budget" >&2

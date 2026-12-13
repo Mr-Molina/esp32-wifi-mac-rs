@@ -55,24 +55,46 @@ pub fn parse_eapol(frame: &[u8]) -> Result<EapolFrame<'_>, EapError> {
     let version = frame[0];
     let packet_type = EapolPacketType::try_from(frame[1])?;
     let body_len = u16::from_be_bytes([frame[2], frame[3]]) as usize;
-    if frame.len() < 4 + body_len {
+    let end = 4usize
+        .checked_add(body_len)
+        .ok_or(EapError::MalformedPacket)?;
+    if frame.len() < end {
         return Err(EapError::MalformedPacket);
     }
     Ok(EapolFrame {
         version,
         packet_type,
-        body: &frame[4..4 + body_len],
+        body: &frame[4..end],
     })
 }
 
-/// Build an EAPOL frame.
-pub fn build_eapol(version: u8, packet_type: EapolPacketType, body: &[u8]) -> Vec<u8> {
-    let body_len = u16::try_from(body.len()).unwrap_or(u16::MAX);
-    let mut out = Vec::with_capacity(4 + body.len());
+/// Build an EAPOL frame, returning an error if `body.len()` exceeds `u16::MAX`.
+pub fn try_build_eapol(
+    version: u8,
+    packet_type: EapolPacketType,
+    body: &[u8],
+) -> Result<Vec<u8>, EapError> {
+    let body_len = u16::try_from(body.len()).map_err(|_| EapError::MalformedPacket)?;
+    let alloc_len = 4usize
+        .checked_add(usize::from(body_len))
+        .ok_or(EapError::MalformedPacket)?;
+    let mut out = Vec::with_capacity(alloc_len);
     out.push(version);
     out.push(packet_type as u8);
     out.extend_from_slice(&body_len.to_be_bytes());
-    out.extend_from_slice(&body[..body_len as usize]);
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+/// Build an EAPOL frame, bounding allocation and payload length to `u16::MAX`.
+pub fn build_eapol(version: u8, packet_type: EapolPacketType, body: &[u8]) -> Vec<u8> {
+    let body_len = u16::try_from(body.len()).unwrap_or(u16::MAX);
+    let capped_len = usize::from(body_len);
+    let mut out = Vec::with_capacity(4 + capped_len);
+    out.push(version);
+    out.push(packet_type as u8);
+    out.extend_from_slice(&body_len.to_be_bytes());
+    out.extend_from_slice(&body[..capped_len]);
     out
 }
 
@@ -193,20 +215,44 @@ pub fn parse_eap(raw: &[u8]) -> Result<EapPacket<'_>, EapError> {
     }
 }
 
-/// Build an EAP packet.
-pub fn build_eap(code: EapCode, identifier: u8, eap_type: Option<EapType>, data: &[u8]) -> Vec<u8> {
-    let type_len = usize::from(eap_type.is_some());
-    let total_len = 4 + type_len + data.len();
-    let len_u16 = u16::try_from(total_len).unwrap_or(u16::MAX);
-    let mut out = Vec::with_capacity(total_len);
+/// Build an EAP packet, returning an error if total wire length exceeds `u16::MAX`.
+pub fn try_build_eap(
+    code: EapCode,
+    identifier: u8,
+    eap_type: Option<EapType>,
+    data: &[u8],
+) -> Result<Vec<u8>, EapError> {
+    let hdr_len = 4usize + usize::from(eap_type.is_some());
+    let total_len = hdr_len
+        .checked_add(data.len())
+        .ok_or(EapError::MalformedPacket)?;
+    let len_u16 = u16::try_from(total_len).map_err(|_| EapError::MalformedPacket)?;
+    let mut out = Vec::with_capacity(usize::from(len_u16));
     out.push(code as u8);
     out.push(identifier);
     out.extend_from_slice(&len_u16.to_be_bytes());
     if let Some(ty) = eap_type {
         out.push(u8::from(ty));
     }
-    let max_data = (len_u16 as usize).saturating_sub(4 + type_len);
-    out.extend_from_slice(&data[..data.len().min(max_data)]);
+    out.extend_from_slice(data);
+    Ok(out)
+}
+
+/// Build an EAP packet, bounding allocation and payload length to `u16::MAX`.
+pub fn build_eap(code: EapCode, identifier: u8, eap_type: Option<EapType>, data: &[u8]) -> Vec<u8> {
+    let hdr_len = 4usize + usize::from(eap_type.is_some());
+    let max_data = usize::from(u16::MAX) - hdr_len;
+    let data_len = data.len().min(max_data);
+    let total_len = hdr_len + data_len;
+    let len_u16 = total_len as u16;
+    let mut out = Vec::with_capacity(usize::from(len_u16));
+    out.push(code as u8);
+    out.push(identifier);
+    out.extend_from_slice(&len_u16.to_be_bytes());
+    if let Some(ty) = eap_type {
+        out.push(u8::from(ty));
+    }
+    out.extend_from_slice(&data[..data_len]);
     out
 }
 
@@ -228,4 +274,35 @@ pub fn build_eap_nak(identifier: u8, desired_type: EapType) -> Vec<u8> {
         Some(EapType::Nak),
         &[u8::from(desired_type)],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn try_build_rejects_oversized_payloads() {
+        let oversized = vec![0xAAu8; usize::from(u16::MAX) + 1];
+        assert_eq!(
+            try_build_eapol(EAPOL_VERSION_1, EapolPacketType::EapPacket, &oversized),
+            Err(EapError::MalformedPacket)
+        );
+        assert_eq!(
+            try_build_eap(EapCode::Response, 1, Some(EapType::Identity), &oversized),
+            Err(EapError::MalformedPacket)
+        );
+    }
+
+    #[test]
+    fn build_caps_capacity_without_over_allocation() {
+        let oversized = vec![0xBBu8; usize::from(u16::MAX) + 64];
+        let eapol = build_eapol(EAPOL_VERSION_1, EapolPacketType::EapPacket, &oversized);
+        assert_eq!(eapol.len(), 4 + usize::from(u16::MAX));
+        assert!(eapol.capacity() < oversized.len());
+
+        let eap = build_eap(EapCode::Response, 2, Some(EapType::Identity), &oversized);
+        assert_eq!(eap.len(), usize::from(u16::MAX));
+        assert!(eap.capacity() < oversized.len());
+    }
 }

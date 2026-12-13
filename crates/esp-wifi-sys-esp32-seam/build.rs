@@ -315,12 +315,59 @@ fn locate_upstream_dir() -> Result<PathBuf, Box<dyn Error>> {
     .into())
 }
 
+/// Fixes bindgen's missing sign extension on signed 8-bit `rssi` and
+/// `noise_floor` bitfields in `wifi_pkt_rx_ctrl_t` and `esp_wifi_rxctrl_t`.
+fn patch_signed_rxctrl_bitfields(src: &str) -> Result<String, Box<dyn Error>> {
+    let replacements = [
+        (
+            "unsafe { ::core::mem::transmute(self._bitfield_1.get(0usize, 8u8) as u32) }",
+            "(self._bitfield_1.get(0usize, 8u8) as i8) as crate::c_types::c_int",
+            2_usize,
+        ),
+        (
+            "unsafe { ::core::mem::transmute(self._bitfield_1.get(64usize, 8u8) as u32) }",
+            "(self._bitfield_1.get(64usize, 8u8) as i8) as crate::c_types::c_int",
+            1_usize,
+        ),
+        (
+            "unsafe { ::core::mem::transmute(self._bitfield_3.get(72usize, 8u8) as u32) }",
+            "(self._bitfield_3.get(72usize, 8u8) as i8) as crate::c_types::c_int",
+            1_usize,
+        ),
+    ];
+
+    let mut patched = src.to_owned();
+    for (needle, replacement, expected_count) in replacements {
+        let count = patched.matches(needle).count();
+        if count != expected_count {
+            return Err(format!(
+                "expected {expected_count} occurrences of `{needle}` in include.rs, found {count}"
+            )
+            .into());
+        }
+        patched = patched.replace(needle, replacement);
+    }
+    Ok(patched)
+}
+
 fn copy_upstream_sources(upstream_dir: &Path, out_dir: &Path) -> Result<(), Box<dyn Error>> {
     for (file_name, expected_sha256) in UPSTREAM_SRC_FILES {
         let src = upstream_dir.join("src").join(file_name);
         let dst = out_dir.join(file_name);
         println!("cargo:rerun-if-changed={}", src.display());
         copy_verified_file(&src, &dst, expected_sha256)?;
+        if file_name == "include.rs" {
+            let text = fs::read_to_string(&dst).map_err(|err| {
+                format!("failed to read copied include.rs {}: {err}", dst.display())
+            })?;
+            let patched = patch_signed_rxctrl_bitfields(&text)?;
+            fs::write(&dst, patched).map_err(|err| {
+                format!(
+                    "failed to write patched include.rs {}: {err}",
+                    dst.display()
+                )
+            })?;
+        }
     }
     Ok(())
 }

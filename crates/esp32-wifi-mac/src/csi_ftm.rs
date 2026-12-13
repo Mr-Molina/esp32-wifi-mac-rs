@@ -309,8 +309,15 @@ pub struct FtmMeasurement {
     pub rssi: i8,
 }
 
+/// 48-bit 0.1 ns (100 ps) IEEE 802.11mc TOD/TOA counter wraparound period in picoseconds.
+const FTM_TS_48_PERIOD_PS: i128 = (1i128 << 48) * 100;
+const FTM_TS_48_HALF_PERIOD_PS: i128 = FTM_TS_48_PERIOD_PS / 2;
+
 impl FtmMeasurement {
     /// Computes RTT in picoseconds `rtt_ps = (t4 - t1) - (t3 - t2)` and one-way distance in cm.
+    ///
+    /// Adjusts for 48-bit 0.1 ns TOD/TOA counter wraparound and clamps out-of-range
+    /// RTT deltas to `i64::MIN..=i64::MAX` so `rtt_ps` and `distance_cm` stay consistent.
     #[must_use]
     pub const fn compute(
         dialog_token: u8,
@@ -320,18 +327,37 @@ impl FtmMeasurement {
         t4_ps: u64,
         rssi: i8,
     ) -> Self {
-        let resp_delta = (t4_ps as i128) - (t1_ps as i128);
-        let init_delta = (t3_ps as i128) - (t2_ps as i128);
+        let mut resp_delta = (t4_ps as i128) - (t1_ps as i128);
+        if (t1_ps as i128) < FTM_TS_48_PERIOD_PS
+            && (t4_ps as i128) < FTM_TS_48_PERIOD_PS
+            && resp_delta < -FTM_TS_48_HALF_PERIOD_PS
+        {
+            resp_delta += FTM_TS_48_PERIOD_PS;
+        }
+        let mut init_delta = (t3_ps as i128) - (t2_ps as i128);
+        if (t2_ps as i128) < FTM_TS_48_PERIOD_PS
+            && (t3_ps as i128) < FTM_TS_48_PERIOD_PS
+            && init_delta < -FTM_TS_48_HALF_PERIOD_PS
+        {
+            init_delta += FTM_TS_48_PERIOD_PS;
+        }
         let rtt_i128 = resp_delta - init_delta;
+        let rtt_clamped = if rtt_i128 > i64::MAX as i128 {
+            i64::MAX as i128
+        } else if rtt_i128 < i64::MIN as i128 {
+            i64::MIN as i128
+        } else {
+            rtt_i128
+        };
         // c / 2 ≈ 0.0149896229 cm/ps
-        let dist_cm = (rtt_i128 * 14_989_623) / 1_000_000_000;
+        let dist_cm = (rtt_clamped * 14_989_623) / 1_000_000_000;
         Self {
             dialog_token,
             t1_ps,
             t2_ps,
             t3_ps,
             t4_ps,
-            rtt_ps: rtt_i128 as i64,
+            rtt_ps: rtt_clamped as i64,
             distance_cm: dist_cm as i64,
             rssi,
         }
@@ -439,7 +465,7 @@ impl FtmSession {
         trigger: bool,
         out: &mut [u8],
     ) -> Result<usize, CsiFtmError> {
-        if self.role != FtmRole::Initiator {
+        if self.role != FtmRole::Initiator || self.state != FtmState::BurstActive {
             return Err(CsiFtmError::InvalidState);
         }
         if out.len() < 3 {
@@ -473,7 +499,7 @@ impl FtmSession {
         raw_t4_ps: u64,
         out: &mut [u8],
     ) -> Result<(u8, usize), CsiFtmError> {
-        if self.role != FtmRole::Responder {
+        if self.role != FtmRole::Responder || self.state != FtmState::Listening {
             return Err(CsiFtmError::InvalidState);
         }
         if out.len() < FTM_FRAME_MIN_LEN {
@@ -507,7 +533,7 @@ impl FtmSession {
         tx_ack_t3_ps: u64,
         rssi: i8,
     ) -> Result<Option<FtmMeasurement>, CsiFtmError> {
-        if self.role != FtmRole::Initiator {
+        if self.role != FtmRole::Initiator || self.state != FtmState::BurstActive {
             return Err(CsiFtmError::InvalidState);
         }
         if action_body.len() < FTM_FRAME_MIN_LEN {
@@ -546,6 +572,10 @@ impl FtmSession {
             self.pending_t3_ps = tx_ack_t3_ps;
             self.pending_rssi = rssi;
         } else {
+            self.pending_dialog_token = 0;
+            self.pending_t2_ps = 0;
+            self.pending_t3_ps = 0;
+            self.pending_rssi = 0;
             self.state = FtmState::Completed(if self.measurement_count > 0 {
                 FtmStatus::Success
             } else {
@@ -590,6 +620,10 @@ impl FtmSession {
 
     /// Ends the FTM session.
     pub fn end(&mut self, status: FtmStatus) {
+        self.pending_dialog_token = 0;
+        self.pending_t2_ps = 0;
+        self.pending_t3_ps = 0;
+        self.pending_rssi = 0;
         self.state = FtmState::Completed(status);
     }
 }
@@ -687,5 +721,68 @@ mod tests {
         assert_eq!(res2.rtt_ps, 20_000);
         assert_eq!(init.mean_rtt_ps(), Some(20_000));
         assert!(init.mean_distance_cm().is_some());
+    }
+
+    #[test]
+    fn ftm_compute_clamps_overflow_and_handles_48bit_wraparound() {
+        // Large timestamp delta exceeding i64::MAX must clamp rather than wrap to -1.
+        let m_max = FtmMeasurement::compute(1, 0, 0, 0, u64::MAX, -40);
+        assert_eq!(m_max.rtt_ps, i64::MAX);
+        assert!(m_max.distance_cm > 0);
+
+        let m_min = FtmMeasurement::compute(1, u64::MAX, 0, 0, 0, -40);
+        assert_eq!(m_min.rtt_ps, i64::MIN);
+        assert!(m_min.distance_cm < 0);
+
+        // 48-bit 0.1 ns TOD/TOA wraparound: t1 just before 2^48 * 100 ps, t4 wrapped past 0.
+        let period = ((1u64 << 48) * 100) as u64;
+        let t1 = period - 100_000;
+        let t4 = 120_000; // resp_delta = 220_000 ps
+        let m_wrap = FtmMeasurement::compute(2, t1, 1_050_000, 1_250_000, t4, -45);
+        assert_eq!(m_wrap.rtt_ps, 20_000);
+    }
+
+    #[test]
+    fn ftm_session_enforces_state_and_clears_pending_on_completion_or_end() {
+        let mut resp = FtmSession::new(FtmRole::Responder, FtmConfig::default());
+        let mut init = FtmSession::new(FtmRole::Initiator, FtmConfig::default());
+
+        let mut ftm1 = [0u8; 32];
+        let (tok1, len1) = resp.build_ftm_frame(0, 0, 0, &mut ftm1).expect("ftm1");
+        assert!(init
+            .handle_initiator_rx(&ftm1[..len1], 1_050_000, 1_250_000, -40)
+            .expect("rx1")
+            .is_none());
+
+        // Final FTM frame with dialog_token == 0 completes the burst.
+        let mut ftm_done = [0u8; 32];
+        let (_, len2) = resp
+            .build_ftm_frame(tok1, 1_000_000, 1_220_000, &mut ftm_done)
+            .expect("ftm2");
+        ftm_done[2] = 0; // dialog_token == 0 terminates burst
+        assert!(init
+            .handle_initiator_rx(&ftm_done[..len2], 0, 0, -40)
+            .expect("rx final")
+            .is_some());
+        assert_eq!(init.state(), FtmState::Completed(FtmStatus::Success));
+        assert_eq!(init.measurements().len(), 1);
+
+        // Replayed FTM frames and request building after completion must fail with InvalidState.
+        assert_eq!(
+            init.handle_initiator_rx(&ftm_done[..len2], 0, 0, -40),
+            Err(CsiFtmError::InvalidState)
+        );
+        let mut req = [0u8; 8];
+        assert_eq!(
+            init.build_initial_ftm_request(true, &mut req),
+            Err(CsiFtmError::InvalidState)
+        );
+
+        // Ended responder refuses to build further FTM frames.
+        resp.end(FtmStatus::UserTerm);
+        assert_eq!(
+            resp.build_ftm_frame(0, 0, 0, &mut ftm1),
+            Err(CsiFtmError::InvalidState)
+        );
     }
 }

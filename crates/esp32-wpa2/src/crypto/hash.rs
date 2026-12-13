@@ -598,6 +598,14 @@ struct HashBuf128 {
     total: u128,
 }
 
+impl Drop for HashBuf128 {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.buf);
+        self.len = 0;
+        self.total = 0;
+    }
+}
+
 impl HashBuf128 {
     const fn new() -> Self {
         Self {
@@ -608,45 +616,42 @@ impl HashBuf128 {
     }
 
     fn update(&mut self, mut d: &[u8], mut f: impl FnMut(&[u8; 128])) {
-        self.total += d.len() as u128;
+        self.total = self.total.wrapping_add(d.len() as u128);
         if self.len > 0 {
             let n = d.len().min(128 - self.len);
             self.buf[self.len..self.len + n].copy_from_slice(&d[..n]);
             self.len += n;
             d = &d[n..];
             if self.len == 128 {
-                let blk = self.buf;
-                f(&blk);
+                f(&self.buf);
                 self.len = 0;
             }
         }
+        let mut blk = [0u8; 128];
         while d.len() >= 128 {
-            let mut blk = [0u8; 128];
             blk.copy_from_slice(&d[..128]);
             f(&blk);
             d = &d[128..];
         }
+        zeroize_bytes(&mut blk);
         if !d.is_empty() {
             self.buf[..d.len()].copy_from_slice(d);
             self.len = d.len();
         }
     }
 
-    fn finish(&mut self, mut f: impl FnMut(&[u8; 128])) {
+    fn finish(mut self, mut f: impl FnMut(&[u8; 128])) {
         self.buf[self.len] = 0x80;
         self.len += 1;
         if self.len > 112 {
             self.buf[self.len..].fill(0);
-            let blk = self.buf;
-            f(&blk);
+            f(&self.buf);
             self.len = 0;
         }
         self.buf[self.len..112].fill(0);
-        let bits = self.total * 8;
+        let bits = self.total.wrapping_mul(8);
         self.buf[112..128].copy_from_slice(&bits.to_be_bytes());
-        let blk = self.buf;
-        f(&blk);
-        zeroize_bytes(&mut self.buf);
+        f(&self.buf);
     }
 }
 
@@ -675,8 +680,9 @@ pub fn sha384(data: &[u8]) -> [u8; 48] {
 pub fn hmac_sha384_vector(key: &[u8], slices: &[&[u8]]) -> [u8; 48] {
     let mut k = [0u8; 128];
     if key.len() > 128 {
-        let h = sha384(key);
+        let mut h = sha384(key);
         k[..48].copy_from_slice(&h);
+        zeroize_bytes(&mut h);
     } else {
         k[..key.len()].copy_from_slice(key);
     }

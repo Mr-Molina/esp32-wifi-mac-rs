@@ -123,6 +123,7 @@ pub struct PendingKeyInstall {
     pub igtk_idx: u16,
     pub igtk_pn: [u8; 6],
     pub igtk: [u8; 32],
+    pub igtk_len: usize,
     pub has_igtk: bool,
     pub notify_auth_done: bool,
 }
@@ -142,6 +143,7 @@ impl PendingKeyInstall {
             igtk_idx: 0,
             igtk_pn: [0u8; 6],
             igtk: [0u8; 32],
+            igtk_len: 0,
             has_igtk: false,
             notify_auth_done: false,
         }
@@ -171,6 +173,7 @@ impl core::fmt::Debug for PendingKeyInstall {
             .field("igtk_idx", &self.igtk_idx)
             .field("igtk_pn", &self.igtk_pn)
             .field("igtk", &"[REDACTED]")
+            .field("igtk_len", &self.igtk_len)
             .field("has_igtk", &self.has_igtk)
             .field("notify_auth_done", &self.notify_auth_done)
             .finish()
@@ -188,6 +191,7 @@ impl PartialEq for PendingKeyInstall {
             && self.gtk_rsc == other.gtk_rsc
             && self.igtk_idx == other.igtk_idx
             && self.igtk_pn == other.igtk_pn
+            && self.igtk_len == other.igtk_len
             && self.has_igtk == other.has_igtk
             && self.notify_auth_done == other.notify_auth_done
             && (ct_eq(&self.ptk_key, &other.ptk_key)
@@ -272,6 +276,7 @@ pub struct WpaStaStateMachine {
     installed_gtk_idx: u8,
     igtk_installed: bool,
     installed_igtk: [u8; 32],
+    installed_igtk_len: usize,
     installed_igtk_idx: u16,
     replay_counter: [u8; 8],
     replay_set: bool,
@@ -314,6 +319,7 @@ impl WpaStaStateMachine {
             installed_gtk_idx: 0,
             igtk_installed: false,
             installed_igtk: [0u8; 32],
+            installed_igtk_len: 0,
             installed_igtk_idx: 0,
             replay_counter: [0u8; 8],
             replay_set: false,
@@ -337,6 +343,7 @@ impl WpaStaStateMachine {
         self.installed_gtk_idx = 0;
         self.gtk_installed = false;
         zeroize_bytes(&mut self.installed_igtk);
+        self.installed_igtk_len = 0;
         self.installed_igtk_idx = 0;
         self.igtk_installed = false;
         zeroize_bytes(&mut self.replay_counter);
@@ -369,10 +376,10 @@ impl WpaStaStateMachine {
         self.has_pmk = false;
     }
 
-    /// Returns the installed 16-byte IGTK if an IGTK has been installed.
-    pub fn igtk(&self) -> Option<&[u8; 16]> {
-        if self.igtk_installed {
-            self.installed_igtk[..16].try_into().ok()
+    /// Returns the installed IGTK slice (16 or 32 bytes) if an IGTK has been installed.
+    pub fn igtk(&self) -> Option<&[u8]> {
+        if self.igtk_installed && self.installed_igtk_len <= self.installed_igtk.len() {
+            Some(&self.installed_igtk[..self.installed_igtk_len])
         } else {
             None
         }
@@ -394,6 +401,7 @@ impl WpaStaStateMachine {
         }
         zeroize_bytes(&mut self.installed_igtk);
         self.installed_igtk[..igtk.len()].copy_from_slice(igtk);
+        self.installed_igtk_len = igtk.len();
         self.installed_igtk_idx = key_id;
         self.igtk_installed = true;
     }
@@ -875,9 +883,11 @@ impl WpaStaStateMachine {
         if pi.has_igtk
             && self.igtk_installed
             && self.installed_igtk_idx == pi.igtk_idx
-            && ct_eq(&self.installed_igtk, &pi.igtk)
+            && self.installed_igtk_len == pi.igtk_len
+            && ct_eq(&self.installed_igtk[..pi.igtk_len], &pi.igtk[..pi.igtk_len])
         {
             zeroize_bytes(&mut pi.igtk);
+            pi.igtk_len = 0;
             pi.has_igtk = false;
         }
     }
@@ -917,6 +927,7 @@ impl WpaStaStateMachine {
             }
             if pi.has_igtk {
                 self.installed_igtk.copy_from_slice(&pi.igtk);
+                self.installed_igtk_len = pi.igtk_len;
                 self.installed_igtk_idx = pi.igtk_idx;
                 self.igtk_installed = true;
             }
@@ -1132,6 +1143,7 @@ fn populate_gtk(
                 return Err(HandshakeError::BadParam);
             }
             pi.igtk[..exp_igtk_len].copy_from_slice(igtk);
+            pi.igtk_len = exp_igtk_len;
             pi.igtk_idx = pk.igtk_key_id;
             pi.igtk_pn = pk.igtk_ipn;
             pi.has_igtk = true;
@@ -2081,8 +2093,16 @@ mod tests {
 
         let igtk = [0x42u8; 16];
         sm.install_igtk(4, &igtk);
-        assert_eq!(sm.igtk(), Some(&igtk));
+        assert_eq!(sm.igtk(), Some(igtk.as_slice()));
         assert_eq!(sm.igtk_key_id(), Some(4));
+
+        // 32-byte IGTK (BIP-GMAC-256) must not be truncated to 16 bytes.
+        let igtk_256 = [0x9Au8; 32];
+        sm.install_igtk(5, &igtk_256);
+        assert_eq!(sm.igtk(), Some(igtk_256.as_slice()));
+        assert_eq!(sm.igtk_key_id(), Some(5));
+        sm.install_igtk(4, &igtk);
+        assert_eq!(sm.igtk(), Some(igtk.as_slice()));
 
         // Broadcast Deauth management frame (Type=0, Subtype=0xC -> 0xC0)
         let fc = [0xC0, 0x00];

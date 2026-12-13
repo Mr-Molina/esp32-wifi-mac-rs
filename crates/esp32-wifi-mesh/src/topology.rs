@@ -80,6 +80,7 @@ pub struct MeshTopology {
     parent_mac: Option<[u8; 6]>,
     root_addr: Option<[u8; 6]>,
     router_rssi: Option<i8>,
+    parent_router_rssi: Option<i8>,
     neighbors: [Option<NeighborCandidate>; MAX_NEIGHBORS],
     descendants: [Option<DescendantEntry>; MAX_DESCENDANTS],
 }
@@ -131,6 +132,7 @@ impl MeshTopology {
             parent_mac: None,
             root_addr: None,
             router_rssi: None,
+            parent_router_rssi: None,
             neighbors: [None; MAX_NEIGHBORS],
             descendants: [None; MAX_DESCENDANTS],
         })
@@ -200,7 +202,15 @@ impl MeshTopology {
             MeshError::InvalidMacAddress,
         )?;
         ensure(
+            is_valid_unicast_mac(candidate.root_addr),
+            MeshError::InvalidMacAddress,
+        )?;
+        ensure(
             candidate.layer >= 1 && candidate.layer <= MAX_MESH_LAYER,
+            MeshError::InvalidLayer,
+        )?;
+        ensure(
+            (1..=MAX_MESH_LAYER).contains(&candidate.max_layer),
             MeshError::InvalidLayer,
         )?;
         ensure(
@@ -328,7 +338,7 @@ impl MeshTopology {
         if candidate.bssid == self.self_mac {
             return Ok(true);
         }
-        if candidate.root_addr == self.self_mac && self.role != MeshRole::Root {
+        if candidate.root_addr == self.self_mac {
             return Ok(true);
         }
         let next_hop = self.lookup_next_hop(candidate.bssid)?;
@@ -414,6 +424,7 @@ impl MeshTopology {
             self.layer = 1;
             self.parent_mac = None;
             self.root_addr = Some(self.self_mac);
+            self.parent_router_rssi = None;
             return Ok(self.role);
         }
 
@@ -423,6 +434,7 @@ impl MeshTopology {
             self.layer = 0;
             self.parent_mac = None;
             self.root_addr = None;
+            self.parent_router_rssi = None;
             return Err(MeshError::NoParentAvailable);
         };
 
@@ -431,6 +443,7 @@ impl MeshTopology {
         self.layer = next_layer;
         self.parent_mac = Some(parent.bssid);
         self.root_addr = Some(parent.root_addr);
+        self.parent_router_rssi = Some(parent.router_rssi);
         self.state = NodeState::Connected;
         self.role = if next_layer == self.max_layer || self.capacity == 0 {
             MeshRole::Leaf
@@ -455,6 +468,7 @@ impl MeshTopology {
 
         self.parent_mac = None;
         self.root_addr = None;
+        self.parent_router_rssi = None;
         self.layer = 0;
         self.role = MeshRole::Idle;
         self.state = NodeState::Scanning;
@@ -469,7 +483,7 @@ impl MeshTopology {
         ensure(self.state == NodeState::Connected, MeshError::NotConnected)?;
         ensure(assoc_ap_count <= self.capacity, MeshError::InvalidCapacity)?;
         let root_addr = self.root_addr.ok_or(MeshError::NotConnected)?;
-        let root_rssi = self.router_rssi.unwrap_or(-60);
+        let root_rssi = self.router_rssi.or(self.parent_router_rssi).unwrap_or(-60);
 
         let ie = MeshIe {
             version: 1,
@@ -485,5 +499,66 @@ impl MeshTopology {
         };
         ie.validate()?;
         Ok(ie)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_candidate(bssid: [u8; 6], root_addr: [u8; 6], router_rssi: i8) -> NeighborCandidate {
+        NeighborCandidate {
+            bssid,
+            mesh_id: [0x42; 6],
+            layer: 1,
+            max_layer: 6,
+            rssi: -50,
+            router_rssi,
+            root_addr,
+            assoc_ap_count: 0,
+            capacity: 4,
+        }
+    }
+
+    #[test]
+    fn upsert_neighbor_validates_max_layer_and_root_addr() {
+        let self_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let mut topo = MeshTopology::new(self_mac, [0x42; 6], 6, 4).expect("valid");
+
+        let mut bad_layer = sample_candidate([0x02, 0, 0, 0, 0, 2], [0x02, 0, 0, 0, 0, 2], -45);
+        bad_layer.max_layer = 0;
+        assert_eq!(topo.upsert_neighbor(bad_layer), Err(MeshError::InvalidLayer));
+        bad_layer.max_layer = MAX_MESH_LAYER + 1;
+        assert_eq!(topo.upsert_neighbor(bad_layer), Err(MeshError::InvalidLayer));
+
+        let bad_root = sample_candidate([0x02, 0, 0, 0, 0, 2], [0u8; 6], -45);
+        assert_eq!(
+            topo.upsert_neighbor(bad_root),
+            Err(MeshError::InvalidMacAddress)
+        );
+    }
+
+    #[test]
+    fn root_rejects_descendant_advertising_self_as_root() {
+        let root_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let mut topo = MeshTopology::new(root_mac, [0x42; 6], 6, 4).expect("valid");
+        topo.set_router_rssi(Some(-40)).expect("rssi");
+        assert_eq!(topo.elect_root_or_attach().expect("root"), MeshRole::Root);
+
+        let desc = sample_candidate([0x02, 0, 0, 0, 0, 9], root_mac, -40);
+        assert!(topo.is_loop_candidate(&desc).expect("check"));
+    }
+
+    #[test]
+    fn build_ie_propagates_parent_router_rssi() {
+        let root_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let child_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+        let mut topo = MeshTopology::new(child_mac, [0x42; 6], 6, 4).expect("valid");
+        topo.upsert_neighbor(sample_candidate(root_mac, root_mac, -37))
+            .expect("neighbor");
+        assert_eq!(topo.elect_root_or_attach().expect("attach"), MeshRole::Node);
+
+        let ie = topo.build_ie(0).expect("ie");
+        assert_eq!(ie.root_rssi, -37);
     }
 }

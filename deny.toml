@@ -16,8 +16,10 @@ unsound = "all"
 ignore = [
     "RUSTSEC-2024-0436", # paste is unmaintained
     "RUSTSEC-2024-0449", # unsafe-libyaml is unmaintained (via serde_yaml / esp-config)
-    # Audited temporary ignores for upstream-gated heapless 0.8.0 (transitive via
-    # smoltcp 0.12.0). Remove once smoltcp drops heapless 0.8.
+    # Audited temporary ignores for upstream-gated heapless 0.8.0 (transitive-only
+    # via embassy-sync / esp-sync 0.3.0; zero workspace crates depend on heapless
+    # or invoke affected APIs, enforced by [bans].deny below). Remove once esp-sync
+    # drops heapless 0.8.
     "RUSTSEC-2026-0574", # heapless 0.8.0 FindMutView::pop unsound (upstream-gated)
     "RUSTSEC-2026-0575", # heapless 0.8.0 Spsc::peek Relaxed ordering (upstream-gated)
     "RUSTSEC-2026-0576", # heapless 0.8.0 IndexMap::truncate unsound (upstream-gated)
@@ -44,6 +46,9 @@ confidence-threshold = 0.8
 multiple-versions = "warn"
 wildcards = "warn"
 allow-wildcard-paths = true
+deny = [
+    { crate = "heapless@0.8.0", wrappers = ["embassy-sync"], reason = "Block direct workspace use of heapless 0.8.0 (RUSTSEC-2026-0574..0582); transitive-only via embassy-sync/esp-sync." },
+]
 
 [sources]
 unknown-registry = "deny"

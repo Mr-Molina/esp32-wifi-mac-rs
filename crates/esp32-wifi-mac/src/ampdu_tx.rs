@@ -41,33 +41,78 @@ pub const fn ampdu_delimiter_crc8(header: [u8; 2]) -> u8 {
     crc ^ 0xFF
 }
 
+/// Builds a 4-byte IEEE 802.11-2020 Clause 9.7.3 A-MPDU subframe delimiter,
+/// returning `None` if `mpdu_len > 0x0FFF`.
+#[must_use]
+pub const fn try_build_ampdu_delimiter(mpdu_len: usize) -> Option<[u8; 4]> {
+    if mpdu_len > 0x0FFF {
+        return None;
+    }
+    let len_field = (mpdu_len as u16) << 4;
+    let header = len_field.to_le_bytes();
+    let crc = ampdu_delimiter_crc8(header);
+    Some([header[0], header[1], crc, AMPDU_DELIMITER_SIGNATURE])
+}
+
 /// Builds a 4-byte IEEE 802.11-2020 Clause 9.7.3 A-MPDU subframe delimiter.
 ///
 /// Format:
 /// - Bytes `[0..2]`: EOF/Reserved `[3:0] = 0` | MPDU Length `[15:4]` (little-endian)
 /// - Byte `2`: CRC-8 over bytes `[0..2]`
 /// - Byte `3`: Delimiter signature `0x4E`
+///
+/// Lengths above the 12-bit ceiling (`0x0FFF`) saturate to `0x0FFF` rather than
+/// silently truncating to a zero-length null delimiter.
 #[must_use]
 pub const fn build_ampdu_delimiter(mpdu_len: usize) -> [u8; 4] {
-    let len_field = ((mpdu_len as u16) & 0x0FFF) << 4;
+    let clamped = if mpdu_len > 0x0FFF { 0x0FFF } else { mpdu_len };
+    let len_field = (clamped as u16) << 4;
     let header = len_field.to_le_bytes();
     let crc = ampdu_delimiter_crc8(header);
     [header[0], header[1], crc, AMPDU_DELIMITER_SIGNATURE]
 }
 
-/// Returns the 4-byte-aligned A-MPDU subframe length for an MPDU of `mpdu_len` bytes.
+/// Returns the 4-byte-aligned A-MPDU subframe length for an MPDU of `mpdu_len`
+/// bytes, or `None` if `mpdu_len > 0x0FFF`.
+#[must_use]
+pub const fn ampdu_subframe_padded_len_checked(mpdu_len: usize) -> Option<usize> {
+    if mpdu_len > 0x0FFF {
+        return None;
+    }
+    match mpdu_len.checked_add(7) {
+        Some(v) => Some(v & !3),
+        None => None,
+    }
+}
+
+/// Returns the 4-byte-aligned A-MPDU subframe length for an MPDU of `mpdu_len` bytes,
+/// saturating `mpdu_len` to the 12-bit delimiter limit (`0x0FFF`) to prevent overflow.
 #[must_use]
 pub const fn ampdu_subframe_padded_len(mpdu_len: usize) -> usize {
-    (4 + mpdu_len + 3) & !3
+    let clamped = if mpdu_len > 0x0FFF { 0x0FFF } else { mpdu_len };
+    (4 + clamped + 3) & !3
 }
 
 /// Pending MPDU held in a [`TxBaSession`] slot for aggregation or selective retry.
 #[derive(Clone, Copy, Debug)]
 struct TxBaPendingFrame {
+    occupied: bool,
     seq: u16,
     len: u16,
     retries: u8,
     data: [u8; TX_BA_MAX_MPDU],
+}
+
+impl TxBaPendingFrame {
+    const fn empty() -> Self {
+        Self {
+            occupied: false,
+            seq: 0,
+            len: 0,
+            retries: 0,
+            data: [0u8; TX_BA_MAX_MPDU],
+        }
+    }
 }
 
 /// Per-TID 802.11n TX BlockAck session and selective retry window.
@@ -77,8 +122,9 @@ pub struct TxBaSession<const WIN: usize = 8> {
     tid: u8,
     dialog_token: u8,
     win_start: u16,
+    next_seq: u16,
     win_size: u8,
-    slots: [Option<TxBaPendingFrame>; WIN],
+    slots: [TxBaPendingFrame; WIN],
 }
 
 impl<const WIN: usize> Default for TxBaSession<WIN> {
@@ -88,17 +134,24 @@ impl<const WIN: usize> Default for TxBaSession<WIN> {
 }
 
 impl<const WIN: usize> TxBaSession<WIN> {
+    const ASSERT_VALID_WIN: () = assert!(
+        WIN >= 1 && WIN <= 64 && (4096 % WIN == 0),
+        "TxBaSession WIN must be a power of two in 1..=64"
+    );
+
     /// Creates an inactive [`TxBaSession`].
     #[must_use]
     pub const fn new() -> Self {
+        let () = Self::ASSERT_VALID_WIN;
         Self {
             active: false,
             pending_addba: false,
             tid: 0,
             dialog_token: 0,
             win_start: 0,
+            next_seq: 0,
             win_size: WIN as u8,
-            slots: [None; WIN],
+            slots: [TxBaPendingFrame::empty(); WIN],
         }
     }
 
@@ -107,6 +160,7 @@ impl<const WIN: usize> TxBaSession<WIN> {
     /// # Safety
     /// `ptr` must be non-null, properly aligned, and point to writable memory for `Self`.
     pub unsafe fn init_in_place(ptr: *mut Self) {
+        let () = Self::ASSERT_VALID_WIN;
         // SAFETY: Caller guarantees `ptr` is valid for writes of `Self`.
         unsafe {
             core::ptr::addr_of_mut!((*ptr).active).write(false);
@@ -114,32 +168,51 @@ impl<const WIN: usize> TxBaSession<WIN> {
             core::ptr::addr_of_mut!((*ptr).tid).write(0);
             core::ptr::addr_of_mut!((*ptr).dialog_token).write(0);
             core::ptr::addr_of_mut!((*ptr).win_start).write(0);
+            core::ptr::addr_of_mut!((*ptr).next_seq).write(0);
             core::ptr::addr_of_mut!((*ptr).win_size).write(WIN as u8);
-            let slots_ptr =
-                core::ptr::addr_of_mut!((*ptr).slots).cast::<Option<TxBaPendingFrame>>();
+            let slots_ptr = core::ptr::addr_of_mut!((*ptr).slots).cast::<TxBaPendingFrame>();
             let mut i = 0;
             while i < WIN {
-                slots_ptr.add(i).write(None);
+                let slot_ptr = slots_ptr.add(i);
+                core::ptr::addr_of_mut!((*slot_ptr).occupied).write(false);
+                core::ptr::addr_of_mut!((*slot_ptr).seq).write(0);
+                core::ptr::addr_of_mut!((*slot_ptr).len).write(0);
+                core::ptr::addr_of_mut!((*slot_ptr).retries).write(0);
+                core::ptr::write_bytes(
+                    core::ptr::addr_of_mut!((*slot_ptr).data).cast::<u8>(),
+                    0,
+                    TX_BA_MAX_MPDU,
+                );
                 i += 1;
             }
         }
     }
 
+    fn clear_slots_in_place(&mut self) {
+        for slot in &mut self.slots {
+            slot.occupied = false;
+        }
+    }
+
     /// Starts an `ADDBA Request` negotiation for `tid`.
     pub fn start_negotiation(&mut self, tid: u8, dialog_token: u8, start_seq: u16) {
+        let () = Self::ASSERT_VALID_WIN;
+        let start12 = start_seq & 0x0FFF;
         self.active = false;
         self.pending_addba = true;
         self.tid = tid & 0x0F;
         self.dialog_token = dialog_token;
-        self.win_start = start_seq & 0x0FFF;
+        self.win_start = start12;
+        self.next_seq = start12;
         self.win_size = WIN as u8;
-        self.slots = [None; WIN];
+        self.clear_slots_in_place();
     }
 
     /// Processes an incoming `ADDBA Response` for the pending negotiation.
     ///
     /// Returns `true` if the session transitioned to active (`status == 0`).
     pub fn on_addba_resp(&mut self, dialog_token: u8, status: u16, ba_param_set: u16) -> bool {
+        let () = Self::ASSERT_VALID_WIN;
         if !self.pending_addba || dialog_token != self.dialog_token {
             return false;
         }
@@ -161,19 +234,23 @@ impl<const WIN: usize> TxBaSession<WIN> {
 
     /// Activates the TX BA session directly with `tid`, `start_seq`, and `win_size`.
     pub fn activate(&mut self, tid: u8, start_seq: u16, win_size: u8) {
+        let () = Self::ASSERT_VALID_WIN;
+        let start12 = start_seq & 0x0FFF;
         self.active = true;
         self.pending_addba = false;
         self.tid = tid & 0x0F;
-        self.win_start = start_seq & 0x0FFF;
+        self.win_start = start12;
+        self.next_seq = start12;
         self.win_size = win_size.clamp(1, WIN as u8);
-        self.slots = [None; WIN];
+        self.clear_slots_in_place();
     }
 
     /// Tears down the TX BA session (e.g. on `DELBA` or disconnect).
     pub fn stop(&mut self) {
         self.active = false;
         self.pending_addba = false;
-        self.slots = [None; WIN];
+        self.next_seq = self.win_start;
+        self.clear_slots_in_place();
     }
 
     /// Returns whether the TX BA session is active.
@@ -208,6 +285,7 @@ impl<const WIN: usize> TxBaSession<WIN> {
 
     /// Queues an MPDU with 12-bit sequence number `seq` into the TX BA window.
     pub fn queue_frame(&mut self, seq: u16, mpdu: &[u8]) -> Result<(), AmpduTxError> {
+        let () = Self::ASSERT_VALID_WIN;
         if !self.active {
             return Err(AmpduTxError::SessionInactive);
         }
@@ -220,17 +298,22 @@ impl<const WIN: usize> TxBaSession<WIN> {
             return Err(AmpduTxError::WindowFull);
         }
         let slot_idx = (seq12 as usize) % WIN;
-        if self.slots[slot_idx].is_some() {
+        let slot = &mut self.slots[slot_idx];
+        if slot.occupied {
             return Err(AmpduTxError::WindowFull);
         }
-        let mut frame = TxBaPendingFrame {
-            seq: seq12,
-            len: mpdu.len() as u16,
-            retries: 0,
-            data: [0u8; TX_BA_MAX_MPDU],
-        };
-        frame.data[..mpdu.len()].copy_from_slice(mpdu);
-        self.slots[slot_idx] = Some(frame);
+        slot.occupied = true;
+        slot.seq = seq12;
+        slot.len = mpdu.len() as u16;
+        slot.retries = 0;
+        slot.data[..mpdu.len()].copy_from_slice(mpdu);
+
+        let end_seq = (seq12.wrapping_add(1)) & 0x0FFF;
+        let new_span = end_seq.wrapping_sub(self.win_start) & 0x0FFF;
+        let cur_span = self.next_seq.wrapping_sub(self.win_start) & 0x0FFF;
+        if new_span > cur_span {
+            self.next_seq = end_seq;
+        }
         Ok(())
     }
 
@@ -238,6 +321,7 @@ impl<const WIN: usize> TxBaSession<WIN> {
     ///
     /// Returns `(total_bytes, subframe_count)`.
     pub fn build_ampdu(&self, out: &mut [u8]) -> Result<(usize, usize), AmpduTxError> {
+        let () = Self::ASSERT_VALID_WIN;
         if !self.active {
             return Err(AmpduTxError::SessionInactive);
         }
@@ -246,16 +330,19 @@ impl<const WIN: usize> TxBaSession<WIN> {
         for step in 0..u16::from(self.win_size) {
             let seq = (self.win_start.wrapping_add(step)) & 0x0FFF;
             let slot_idx = (seq as usize) % WIN;
-            if let Some(frame) = &self.slots[slot_idx] {
+            let frame = &self.slots[slot_idx];
+            if frame.occupied {
                 if frame.seq != seq {
                     continue;
                 }
                 let mpdu_len = frame.len as usize;
-                let subframe_len = ampdu_subframe_padded_len(mpdu_len);
-                if pos + subframe_len > out.len() {
+                let subframe_len = ampdu_subframe_padded_len_checked(mpdu_len)
+                    .ok_or(AmpduTxError::MpduTooLarge)?;
+                if pos.saturating_add(subframe_len) > out.len() {
                     return Err(AmpduTxError::BufferTooSmall);
                 }
-                let delim = build_ampdu_delimiter(mpdu_len);
+                let delim =
+                    try_build_ampdu_delimiter(mpdu_len).ok_or(AmpduTxError::MpduTooLarge)?;
                 out[pos..pos + 4].copy_from_slice(&delim);
                 out[pos + 4..pos + 4 + mpdu_len].copy_from_slice(&frame.data[..mpdu_len]);
                 for pad in &mut out[pos + 4 + mpdu_len..pos + subframe_len] {
@@ -270,20 +357,22 @@ impl<const WIN: usize> TxBaSession<WIN> {
 
     /// Processes a received compressed `BlockAck` bitmap starting at `start_seq`.
     ///
-    /// Acknowledged frames are cleared from the window; unacknowledged frames
-    /// have their IEEE 802.11 `FC Retry` bit (`0x08` in byte 1) set for
-    /// selective retransmission. Returns the number of newly acknowledged frames.
+    /// Frames behind `start_seq` or acknowledged in `bitmap` are retired from
+    /// the window; remaining unacknowledged frames have their IEEE 802.11
+    /// `FC Retry` bit (`0x08` in byte 1) set for selective retransmission.
+    /// Returns the number of newly acknowledged frames.
     pub fn process_block_ack(&mut self, start_seq: u16, bitmap: u64) -> usize {
+        let () = Self::ASSERT_VALID_WIN;
         if !self.active {
             return 0;
         }
         let start12 = start_seq & 0x0FFF;
         let mut acked = 0usize;
-        for slot in &mut self.slots {
-            if let Some(frame) = slot {
+        for frame in &mut self.slots {
+            if frame.occupied {
                 let diff = (frame.seq.wrapping_sub(start12)) & 0x0FFF;
-                if diff < 64 && ((bitmap >> diff) & 1) != 0 {
-                    *slot = None;
+                if diff >= 2048 || (diff < 64 && ((bitmap >> diff) & 1) != 0) {
+                    frame.occupied = false;
                     acked += 1;
                 } else {
                     frame.data[1] |= 0x08;
@@ -291,10 +380,10 @@ impl<const WIN: usize> TxBaSession<WIN> {
                 }
             }
         }
-        // Advance win_start past any cleared leading slots.
-        for _ in 0..WIN {
+        // Advance win_start across retired leading slots without crossing unqueued next_seq.
+        while self.win_start != self.next_seq {
             let slot_idx = (self.win_start as usize) % WIN;
-            if self.slots[slot_idx].is_none() {
+            if !self.slots[slot_idx].occupied {
                 self.win_start = (self.win_start + 1) & 0x0FFF;
             } else {
                 break;
@@ -307,6 +396,7 @@ impl<const WIN: usize> TxBaSession<WIN> {
     ///
     /// Returns `Some((seq, len))` if an unacknowledged frame exists at `index`.
     pub fn next_retry_frame(&self, index: usize, out: &mut [u8]) -> Option<(u16, usize)> {
+        let () = Self::ASSERT_VALID_WIN;
         if !self.active {
             return None;
         }
@@ -314,7 +404,8 @@ impl<const WIN: usize> TxBaSession<WIN> {
         for step in 0..u16::from(self.win_size) {
             let seq = (self.win_start.wrapping_add(step)) & 0x0FFF;
             let slot_idx = (seq as usize) % WIN;
-            if let Some(frame) = &self.slots[slot_idx] {
+            let frame = &self.slots[slot_idx];
+            if frame.occupied {
                 if frame.seq != seq {
                     continue;
                 }
@@ -335,7 +426,7 @@ impl<const WIN: usize> TxBaSession<WIN> {
     /// Returns the number of unacknowledged frames remaining in the window.
     #[must_use]
     pub fn pending_count(&self) -> usize {
-        self.slots.iter().filter(|s| s.is_some()).count()
+        self.slots.iter().filter(|s| s.occupied).count()
     }
 }
 
@@ -438,5 +529,67 @@ mod tests {
         assert!(session.is_active());
         assert_eq!(session.win_size(), 4);
         assert_eq!(session.win_start(), 42);
+    }
+
+    #[test]
+    fn test_process_block_ack_does_not_advance_past_unqueued_slots() {
+        let mut session = TxBaSession::<8>::new();
+        session.activate(0, 100, 8);
+
+        // BlockAck on an empty window must not advance win_start.
+        assert_eq!(session.process_block_ack(100, 0xFF), 0);
+        assert_eq!(session.win_start(), 100);
+
+        // Partial burst of 2 frames in WIN=8: win_start must stop at 102, not 108.
+        session
+            .queue_frame(100, &make_qos_data_mpdu(100, 1))
+            .expect("queue 100");
+        session
+            .queue_frame(101, &make_qos_data_mpdu(101, 2))
+            .expect("queue 101");
+        assert_eq!(session.process_block_ack(100, 0b11), 2);
+        assert_eq!(session.win_start(), 102);
+
+        // Subsequent frame at seq 102 must queue without WindowFull.
+        session
+            .queue_frame(102, &make_qos_data_mpdu(102, 3))
+            .expect("queue 102 after partial burst");
+        assert_eq!(session.pending_count(), 1);
+    }
+
+    #[test]
+    fn test_process_block_ack_retires_frames_behind_start_seq_including_wrap() {
+        let mut session = TxBaSession::<8>::new();
+        session.activate(0, 4094, 8);
+
+        for seq in [4094u16, 4095, 0, 1] {
+            session
+                .queue_frame(seq, &make_qos_data_mpdu(seq, seq as u8))
+                .expect("queue wrapped seq");
+        }
+        // Peer SSN advanced to 0, bitmap acks seq 1 (bit 1) while seq 0 (bit 0) is missing.
+        // Frames 4094 and 4095 are strictly behind start_seq=0 and must be retired.
+        let acked = session.process_block_ack(0, 0b10);
+        assert_eq!(acked, 3);
+        assert_eq!(session.win_start(), 0);
+        assert_eq!(session.pending_count(), 1);
+
+        let mut retry_buf = [0u8; 64];
+        let (retry_seq, _) = session
+            .next_retry_frame(0, &mut retry_buf)
+            .expect("seq 0 must remain for retry");
+        assert_eq!(retry_seq, 0);
+    }
+
+    #[test]
+    fn test_ampdu_delimiter_and_padded_len_bounds() {
+        assert!(try_build_ampdu_delimiter(4095).is_some());
+        assert!(try_build_ampdu_delimiter(4096).is_none());
+        assert_eq!(ampdu_subframe_padded_len_checked(4096), None);
+        assert_eq!(ampdu_subframe_padded_len(usize::MAX), 4100);
+        // Saturating delimiter does not wrap 4096 to a 0-length null delimiter.
+        let sat = build_ampdu_delimiter(4096);
+        let decoded = (u16::from_le_bytes([sat[0], sat[1]]) >> 4) & 0x0FFF;
+        assert_eq!(decoded, 0x0FFF);
     }
 }

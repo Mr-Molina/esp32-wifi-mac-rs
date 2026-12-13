@@ -239,6 +239,9 @@ impl MeshRouter {
         }
 
         if let Some(child_hop) = topology.lookup_next_hop(frame.header.mesh_dst)? {
+            if frame.header.ttl <= 1 {
+                return Ok(RouteAction::Drop(DropReason::TtlExpired));
+            }
             frame.header.ttl -= 1;
             frame.header.src_mac = self_mac;
             frame.header.dst_mac = child_hop;
@@ -248,6 +251,9 @@ impl MeshRouter {
         }
 
         if let Some(parent_hop) = topology.parent_mac() {
+            if frame.header.ttl <= 1 {
+                return Ok(RouteAction::Drop(DropReason::TtlExpired));
+            }
             frame.header.ttl -= 1;
             frame.header.src_mac = self_mac;
             frame.header.dst_mac = parent_hop;
@@ -274,6 +280,9 @@ impl MeshRouter {
         }
 
         if let Some(parent_hop) = topology.parent_mac() {
+            if frame.header.ttl <= 1 {
+                return Ok(RouteAction::Drop(DropReason::TtlExpired));
+            }
             frame.header.ttl -= 1;
             frame.header.src_mac = topology.self_mac();
             frame.header.dst_mac = parent_hop;
@@ -301,6 +310,9 @@ impl MeshRouter {
         }
 
         if let Some(child_hop) = topology.lookup_next_hop(frame.header.mesh_dst)? {
+            if frame.header.ttl <= 1 {
+                return Ok(RouteAction::Drop(DropReason::TtlExpired));
+            }
             frame.header.ttl -= 1;
             frame.header.src_mac = self_mac;
             frame.header.dst_mac = child_hop;
@@ -310,5 +322,61 @@ impl MeshRouter {
         }
 
         Ok(RouteAction::Drop(DropReason::NoRoute))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::topology::NeighborCandidate;
+
+    #[test]
+    fn ttl_one_drops_instead_of_producing_unencodable_frame() {
+        let root_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let node_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+        let child_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x03];
+        let mesh_id = [0x11; 6];
+
+        let mut topo = MeshTopology::new(node_mac, mesh_id, 6, 4).expect("valid topology");
+        topo.upsert_neighbor(NeighborCandidate {
+            bssid: root_mac,
+            mesh_id,
+            layer: 1,
+            max_layer: 6,
+            rssi: -45,
+            router_rssi: -50,
+            root_addr: root_mac,
+            assoc_ap_count: 0,
+            capacity: 4,
+        })
+        .expect("neighbor");
+        topo.elect_root_or_attach().expect("attach");
+        topo.add_descendant(child_mac, child_mac)
+            .expect("descendant");
+
+        let router = MeshRouter::new();
+        for (direction, mesh_dst) in [
+            (MeshDirection::P2P, child_mac),
+            (MeshDirection::P2P, root_mac),
+            (MeshDirection::ToDS, root_mac),
+            (MeshDirection::FromDS, child_mac),
+        ] {
+            let hdr = MeshFrameHeader {
+                direction,
+                src_mac: root_mac,
+                dst_mac: node_mac,
+                mesh_src: root_mac,
+                mesh_dst,
+                ttl: 1,
+                seq: 1,
+            };
+            let mut frame = MeshFrame::new(hdr, b"hi").expect("frame");
+            let action = router.route_frame(&topo, &mut frame).expect("route");
+            assert_eq!(action, RouteAction::Drop(DropReason::TtlExpired));
+            assert_eq!(frame.header.ttl, 1);
+            let mut encoded = [0u8; MESH_FRAME_HDR_LEN];
+            assert!(frame.header.encode(&mut encoded).is_ok());
+            assert_eq!(frame.payload().expect("payload"), b"hi");
+        }
     }
 }

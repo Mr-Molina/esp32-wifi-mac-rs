@@ -1,6 +1,9 @@
 //! 802.11d Country IE, 802.11h CSA, 802.11k RRM, 802.11v BTM, 802.11r FT,
 //! `ScanConfig`, and background RSSI-threshold roaming.
 
+use esp32_wpa2::crypto::aes::omac1_aes_128_vector;
+use esp32_wpa2::crypto::hash::ct_eq;
+
 use crate::frames_80211::{build_mgmt_frame, FrameError};
 use crate::sta_fsm::CountryCode;
 
@@ -210,8 +213,13 @@ pub fn parse_csa_action(body: &[u8]) -> Option<CsaInfo> {
     }
     match (body[0], body[1]) {
         (0, 4) => {
-            if body.len() >= 7 && body[2] == 37 && body[3] >= 3 {
-                parse_csa_ie(&body[4..4 + body[3] as usize])
+            if body.len() >= 7 && body[2] == 37 {
+                let ie_len = body[3] as usize;
+                if ie_len >= 3 {
+                    body.get(4..4 + ie_len).and_then(parse_csa_ie)
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -313,12 +321,13 @@ pub fn build_neighbor_report_req(
     body[2] = dialog_token;
     let mut body_len = 3;
     if let Some(s) = ssid {
-        if s.len() <= 32 {
-            body[3] = 0; // SSID subelement
-            body[4] = s.len() as u8;
-            body[5..5 + s.len()].copy_from_slice(s);
-            body_len = 5 + s.len();
+        if s.len() > 32 {
+            return Err(FrameError::InvalidPayload);
         }
+        body[3] = 0; // SSID subelement
+        body[4] = s.len() as u8;
+        body[5..5 + s.len()].copy_from_slice(s);
+        body_len = 5 + s.len();
     }
     build_mgmt_frame(out, 0x0D, bssid, sta_mac, bssid, &body[..body_len], seq)
 }
@@ -463,9 +472,13 @@ pub fn parse_mdie(payload: &[u8]) -> Option<([u8; 2], u8)> {
     Some(([payload[0], payload[1]], payload[2]))
 }
 
-/// Writes an 802.11r Fast BSS Transition IE (Tag 55) into `out` and returns total IE length.
-pub fn build_ftie(
+/// Writes an 802.11r Fast BSS Transition IE (Tag 55) with explicit MIC Control
+/// and MIC fields into `out` and returns total IE length (`0` on invalid input
+/// or undersized `out`).
+pub fn build_ftie_with_mic(
     out: &mut [u8],
+    mic_control: u16,
+    mic: &[u8; 16],
     anonce: &[u8; 32],
     snonce: &[u8; 32],
     r1kh_id: Option<&[u8; 6]>,
@@ -476,9 +489,10 @@ pub fn build_ftie(
         sub_len += 8;
     }
     if let Some(r0) = r0kh_id {
-        if r0.len() <= 48 {
-            sub_len += 2 + r0.len();
+        if r0.is_empty() || r0.len() > 48 {
+            return 0;
         }
+        sub_len += 2 + r0.len();
     }
     let body_len = 82 + sub_len;
     if out.len() < 2 + body_len {
@@ -486,7 +500,8 @@ pub fn build_ftie(
     }
     out[0] = 55;
     out[1] = body_len as u8;
-    out[2..20].fill(0); // MIC Control (2) + MIC (16)
+    out[2..4].copy_from_slice(&mic_control.to_le_bytes());
+    out[4..20].copy_from_slice(mic);
     out[20..52].copy_from_slice(anonce);
     out[52..84].copy_from_slice(snonce);
     let mut pos = 84;
@@ -497,19 +512,77 @@ pub fn build_ftie(
         pos += 8;
     }
     if let Some(r0) = r0kh_id {
-        if r0.len() <= 48 {
-            out[pos] = 3; // R0KH-ID subelement
-            out[pos + 1] = r0.len() as u8;
-            out[pos + 2..pos + 2 + r0.len()].copy_from_slice(r0);
-            pos += 2 + r0.len();
-        }
+        out[pos] = 3; // R0KH-ID subelement
+        out[pos + 1] = r0.len() as u8;
+        out[pos + 2..pos + 2 + r0.len()].copy_from_slice(r0);
+        pos += 2 + r0.len();
     }
     pos
+}
+
+/// Writes an 802.11r Fast BSS Transition IE (Tag 55) with zeroed MIC Control
+/// and MIC fields into `out` and returns total IE length.
+pub fn build_ftie(
+    out: &mut [u8],
+    anonce: &[u8; 32],
+    snonce: &[u8; 32],
+    r1kh_id: Option<&[u8; 6]>,
+    r0kh_id: Option<&[u8]>,
+) -> usize {
+    build_ftie_with_mic(out, 0, &[0u8; 16], anonce, snonce, r1kh_id, r0kh_id)
+}
+
+/// Inputs for IEEE 802.11-2020 §13.2.4 FTIE AES-128-CMAC MIC calculation/verification.
+#[derive(Debug, Clone, Copy)]
+pub struct FtieMicInputs<'a> {
+    pub sta_addr: [u8; 6],
+    pub ap_addr: [u8; 6],
+    pub transaction_seq: u8,
+    pub rsne: &'a [u8],
+    pub mdie: &'a [u8],
+    pub ftie: &'a [u8],
+    pub ric: &'a [u8],
+}
+
+/// Computes the 16-byte AES-128-CMAC FTIE MIC per IEEE 802.11-2020 §13.2.4.
+///
+/// The MIC bytes (`ftie[4..20]`) are treated as zero during computation so the
+/// caller may pass either an unpopulated or populated FTIE slice.
+#[must_use]
+pub fn compute_ftie_mic(kck: &[u8; 16], inputs: &FtieMicInputs<'_>) -> Option<[u8; 16]> {
+    if inputs.ftie.len() < 84 || inputs.ftie[0] != 55 {
+        return None;
+    }
+    let tx_seq = [inputs.transaction_seq];
+    let zero_mic = [0u8; 16];
+    let slices: [&[u8]; 9] = [
+        &inputs.sta_addr,
+        &inputs.ap_addr,
+        &tx_seq,
+        inputs.rsne,
+        inputs.mdie,
+        &inputs.ftie[..4],
+        &zero_mic,
+        &inputs.ftie[20..],
+        inputs.ric,
+    ];
+    Some(omac1_aes_128_vector(kck, &slices))
+}
+
+/// Verifies the 16-byte AES-128-CMAC MIC inside `inputs.ftie` in constant time.
+#[must_use]
+pub fn verify_ftie_mic(kck: &[u8; 16], inputs: &FtieMicInputs<'_>) -> bool {
+    let Some(expected) = compute_ftie_mic(kck, inputs) else {
+        return false;
+    };
+    ct_eq(&expected, &inputs.ftie[4..20])
 }
 
 /// Parsed 802.11r FTIE (Tag 55) fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FtieData<'a> {
+    pub mic_control: u16,
+    pub mic: [u8; 16],
     pub anonce: [u8; 32],
     pub snonce: [u8; 32],
     pub r1kh_id: Option<[u8; 6]>,
@@ -522,6 +595,9 @@ pub fn parse_ftie(payload: &[u8]) -> Option<FtieData<'_>> {
     if payload.len() < 82 {
         return None;
     }
+    let mic_control = u16::from_le_bytes([payload[0], payload[1]]);
+    let mut mic = [0u8; 16];
+    mic.copy_from_slice(&payload[2..18]);
     let mut anonce = [0u8; 32];
     let mut snonce = [0u8; 32];
     anonce.copy_from_slice(&payload[18..50]);
@@ -546,6 +622,8 @@ pub fn parse_ftie(payload: &[u8]) -> Option<FtieData<'_>> {
         sub = &sub[2 + len..];
     }
     Some(FtieData {
+        mic_control,
+        mic,
         anonce,
         snonce,
         r1kh_id,
@@ -566,6 +644,9 @@ pub fn build_ft_auth_req(
     snonce: &[u8; 32],
     r0kh_id: &[u8],
 ) -> Result<usize, FrameError> {
+    if r0kh_id.is_empty() || r0kh_id.len() > 48 {
+        return Err(FrameError::InvalidPayload);
+    }
     let mut body = [0u8; 256];
     body[0..2].copy_from_slice(&2u16.to_le_bytes()); // Auth alg = 2 (FT)
     body[2..4].copy_from_slice(&1u16.to_le_bytes()); // Seq = 1
@@ -576,8 +657,16 @@ pub fn build_ft_auth_req(
     }
     body[pos..pos + rsn_ie.len()].copy_from_slice(rsn_ie);
     pos += rsn_ie.len();
-    pos += build_mdie(&mut body[pos..], mdid, ft_capab);
-    pos += build_ftie(&mut body[pos..], &[0u8; 32], snonce, None, Some(r0kh_id));
+    let mdie_len = build_mdie(&mut body[pos..], mdid, ft_capab);
+    if mdie_len == 0 {
+        return Err(FrameError::BufferTooSmall);
+    }
+    pos += mdie_len;
+    let ftie_len = build_ftie(&mut body[pos..], &[0u8; 32], snonce, None, Some(r0kh_id));
+    if ftie_len == 0 {
+        return Err(FrameError::BufferTooSmall);
+    }
+    pos += ftie_len;
     build_mgmt_frame(
         out,
         0x0B,
@@ -729,10 +818,23 @@ pub fn build_reassoc_req(
         pos += rsn_ie.len();
     }
     if let Some((mdid, ft_capab)) = mdie {
-        pos += build_mdie(&mut body[pos..], mdid, ft_capab);
+        let written = build_mdie(&mut body[pos..], mdid, ft_capab);
+        if written == 0 {
+            return Err(FrameError::BufferTooSmall);
+        }
+        pos += written;
     }
     if let Some((anonce, snonce, r1kh, r0kh)) = ftie {
-        pos += build_ftie(&mut body[pos..], anonce, snonce, r1kh, r0kh);
+        if let Some(r0) = r0kh {
+            if r0.is_empty() || r0.len() > 48 {
+                return Err(FrameError::InvalidPayload);
+            }
+        }
+        let written = build_ftie(&mut body[pos..], anonce, snonce, r1kh, r0kh);
+        if written == 0 {
+            return Err(FrameError::BufferTooSmall);
+        }
+        pos += written;
     }
     build_mgmt_frame(
         out,
@@ -858,5 +960,165 @@ mod tests {
         assert!(!roam.should_roam(-70, -50));
         assert!(!roam.should_roam(-80, -75));
         assert!(roam.should_roam(-80, -70));
+    }
+
+    #[test]
+    fn test_parse_csa_action_rejects_oversized_ie_len_without_panic() {
+        // Malformed RF frame with ie_len = 255 exceeding 7-byte body must return None safely.
+        assert_eq!(parse_csa_action(&[0, 4, 37, 255, 0, 6, 1]), None);
+        assert_eq!(parse_csa_action(&[0, 4, 37, 4, 0, 6, 1]), None);
+        assert_eq!(
+            parse_csa_action(&[0, 4, 37, 3, 1, 6, 2]),
+            Some(CsaInfo {
+                mode: 1,
+                new_channel: 6,
+                count: 2,
+                op_class: None,
+            })
+        );
+    }
+
+    #[test]
+    fn test_ftie_mic_roundtrip_and_validation() {
+        let kck = [0x5Au8; 16];
+        let sta_addr = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let ap_addr = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+        let rsne = [48u8, 2, 0x01, 0x00];
+        let mut mdie = [0u8; 5];
+        assert_eq!(build_mdie(&mut mdie, [0x12, 0x34], 0x01), 5);
+
+        let anonce = [0x11u8; 32];
+        let snonce = [0x22u8; 32];
+        let mut ftie_buf = [0u8; 128];
+        let ftie_len = build_ftie_with_mic(
+            &mut ftie_buf,
+            0x0300,
+            &[0u8; 16],
+            &anonce,
+            &snonce,
+            Some(&ap_addr),
+            Some(b"r0kh"),
+        );
+        assert!(ftie_len >= 84);
+
+        let mic = compute_ftie_mic(
+            &kck,
+            &FtieMicInputs {
+                sta_addr,
+                ap_addr,
+                transaction_seq: 5,
+                rsne: &rsne,
+                mdie: &mdie,
+                ftie: &ftie_buf[..ftie_len],
+                ric: &[],
+            },
+        )
+        .expect("compute FTIE MIC");
+        let ftie_len2 = build_ftie_with_mic(
+            &mut ftie_buf,
+            0x0300,
+            &mic,
+            &anonce,
+            &snonce,
+            Some(&ap_addr),
+            Some(b"r0kh"),
+        );
+        assert_eq!(ftie_len, ftie_len2);
+
+        let parsed = parse_ftie(&ftie_buf[2..ftie_len]).expect("parse FTIE");
+        assert_eq!(parsed.mic_control, 0x0300);
+        assert_eq!(parsed.mic, mic);
+
+        assert!(verify_ftie_mic(
+            &kck,
+            &FtieMicInputs {
+                sta_addr,
+                ap_addr,
+                transaction_seq: 5,
+                rsne: &rsne,
+                mdie: &mdie,
+                ftie: &ftie_buf[..ftie_len],
+                ric: &[],
+            }
+        ));
+
+        ftie_buf[4] ^= 0x01;
+        assert!(!verify_ftie_mic(
+            &kck,
+            &FtieMicInputs {
+                sta_addr,
+                ap_addr,
+                transaction_seq: 5,
+                rsne: &rsne,
+                mdie: &mdie,
+                ftie: &ftie_buf[..ftie_len],
+                ric: &[],
+            }
+        ));
+    }
+
+    #[test]
+    fn test_roam_builders_reject_overflow_and_invalid_lengths() {
+        let mut out = [0u8; 400];
+        let mac = [0x02; 6];
+
+        // Oversized SSID in build_neighbor_report_req must error instead of silent drop.
+        assert_eq!(
+            build_neighbor_report_req(&mut out, mac, mac, 1, Some(&[b'A'; 33]), 1),
+            Err(FrameError::InvalidPayload)
+        );
+
+        // Empty or >48-byte R0KH-ID in build_ft_auth_req must error.
+        assert_eq!(
+            build_ft_auth_req(&mut out, mac, mac, 1, &[], [1, 2], 1, &[0u8; 32], &[]),
+            Err(FrameError::InvalidPayload)
+        );
+        assert_eq!(
+            build_ft_auth_req(
+                &mut out,
+                mac,
+                mac,
+                1,
+                &[],
+                [1, 2],
+                1,
+                &[0u8; 32],
+                &[0xAB; 49]
+            ),
+            Err(FrameError::InvalidPayload)
+        );
+        // build_ftie returns 0 for empty or >48-byte R0KH-ID.
+        let mut ftie_buf = [0u8; 160];
+        assert_eq!(
+            build_ftie(&mut ftie_buf, &[0u8; 32], &[0u8; 32], None, Some(&[])),
+            0
+        );
+        assert_eq!(
+            build_ftie(
+                &mut ftie_buf,
+                &[0u8; 32],
+                &[0u8; 32],
+                None,
+                Some(&[1u8; 49])
+            ),
+            0
+        );
+
+        // build_reassoc_req must fail with BufferTooSmall if MDIE/FTIE do not fit.
+        let big_rsn = [0x30u8; 290];
+        assert_eq!(
+            build_reassoc_req(
+                &mut out,
+                mac,
+                mac,
+                mac,
+                b"Test",
+                &big_rsn,
+                Some(([1, 2], 1)),
+                Some((&[1u8; 32], &[2u8; 32], Some(&mac), Some(b"r0kh"))),
+                1,
+            ),
+            Err(FrameError::BufferTooSmall)
+        );
     }
 }

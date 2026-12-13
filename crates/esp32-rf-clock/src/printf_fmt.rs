@@ -433,8 +433,13 @@ unsafe fn emit_int(out: &mut FmtBuf, s: &FmtSpec, conv: u8, va: &mut XtensaVaLis
     emit_pad(out, s, pfx, prec_pad, body, s.prec.is_none());
 }
 
-#[cfg(feature = "sys-logs")]
-#[allow(unexpected_cfgs)]
+/// Formats an IEEE-754 `f64` argument using a bounded 48-byte fixed-point
+/// scratch buffer.
+///
+/// Intentional `#![no_std]` footprint simplification: `%e`/`%E`/`%g`/`%G`/
+/// `%a`/`%A` are formatted as fixed-point (`%f`/`%F`), magnitudes `>= 1.8e19`
+/// emit `ovf`, and precision outputs exceeding 48 bytes are bounds-checked and
+/// truncated without panicking.
 // SAFETY: `va` must hold a promoted IEEE-754 `f64` argument.
 unsafe fn emit_float_fixed(out: &mut FmtBuf, s: &FmtSpec, upper: bool, va: &mut XtensaVaList) {
     // SAFETY: Caller guarantees `va` holds an `f64` argument.
@@ -617,14 +622,8 @@ pub unsafe fn rust_vsnprintf(
                 b'd' | b'i' | b'u' | b'x' | b'X' | b'o' | b'p' => {
                     emit_int(&mut out, &spec, conv, va_ref);
                 }
-                #[allow(unexpected_cfgs)]
                 b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
-                    #[cfg(feature = "sys-logs")]
                     emit_float_fixed(&mut out, &spec, conv.is_ascii_uppercase(), va_ref);
-                    #[cfg(not(feature = "sys-logs"))]
-                    {
-                        let _ = va_arg_u64(va_ref);
-                    }
                 }
                 b'c' | b's' => emit_str_char(&mut out, &spec, conv == b's', va_ref),
                 // Safely consume `%n` pointer slot as a strict no-op (never
@@ -663,8 +662,9 @@ pub unsafe fn format_syslog_line(
     fmt: *const u8,
     va: *mut XtensaVaList,
 ) -> usize {
-    // SAFETY: `out` is valid for 79 bytes; `fmt`/`va` per caller contract.
-    let _ = unsafe { rust_vsnprintf(out.as_mut_ptr(), 79, fmt, va) };
+    // SAFETY: `out` is valid for 80 bytes (`cap = 79` payload + NUL at `out[79]`);
+    // `fmt`/`va` per caller contract.
+    let _ = unsafe { rust_vsnprintf(out.as_mut_ptr(), out.len(), fmt, va) };
     out[79] = 0;
     let mut len = 0usize;
     while len < 79 && out[len] != 0 {
@@ -743,10 +743,7 @@ mod tests {
         pack64(&mut s64.0, 10, (-1.2_f64).to_bits());
         // SAFETY: `r64` and `s64` hold paired 64-bit values matching format.
         let (b3, l3, _) = unsafe { run_fmt::<64, 6, 14>(b"%lld %llu %.4f %-6.2f\0", &r64, &s64) };
-        #[cfg(feature = "sys-logs")]
         assert_eq!(&b3[..l3], b"-123456789012345 9876543210987 12.3456 -1.20 ");
-        #[cfg(not(feature = "sys-logs"))]
-        assert_eq!(&b3[..l3], b"-123456789012345 9876543210987  ");
     }
 
     #[test]
@@ -807,7 +804,7 @@ mod tests {
         let sf2 = c"%082d\r\n".as_ptr().cast();
         // SAFETY: `sys` is 80 bytes and `%082d` tests 79-byte cap.
         let slen2 = unsafe { format_syslog_line(&mut sys, sf2, &mut vas2) };
-        assert_eq!((slen2, sys[78], sys[79]), (78, 0, 0));
+        assert_eq!((slen2, sys[78], sys[79]), (79, b'0', 0));
     }
 
     #[test]
@@ -901,10 +898,7 @@ mod tests {
         let fmt_f = b"%.1e %.0E %.2g %.1Lf %d\0";
         // SAFETY: Four `f64` slots followed by one `i32` slot match format.
         let (bf, lf, _) = unsafe { run_fmt::<64, 6, 16>(fmt_f, &rf, &sf) };
-        #[cfg(feature = "sys-logs")]
         assert_eq!(&bf[..lf], b"1.5 INF 2.25 3.5 77");
-        #[cfg(not(feature = "sys-logs"))]
-        assert_eq!(&bf[..lf], b"    77");
 
         // C99 `%zu`, `%td`, `%jd` consume 32/32/64-bit slots without desync.
         let mut rm = AlignedWords([0u32; 6]);

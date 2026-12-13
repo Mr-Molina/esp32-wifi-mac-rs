@@ -193,8 +193,9 @@ impl VendorIeSlot {
     /// Returns the stored Vendor IE slice if configured for `frame_type`.
     #[must_use]
     pub fn get_for(&self, frame_type: VendorIeFrameMask) -> Option<&[u8]> {
-        if self.len >= 2 && self.mask.contains(frame_type) {
-            Some(&self.bytes[..usize::from(self.len)])
+        let len = usize::from(self.len);
+        if len >= 2 && len <= self.bytes.len() && self.mask.contains(frame_type) {
+            Some(&self.bytes[..len])
         } else {
             None
         }
@@ -441,5 +442,19 @@ mod tests {
         ctrl.poll(400).expect("poll rx beacon");
         assert_eq!(VENDOR_IE_HITS.load(Ordering::SeqCst), 1);
         assert_eq!(VENDOR_IE_LAST_TAG.load(Ordering::SeqCst), 0x77);
+    }
+
+    #[test]
+    fn vendor_ie_slot_get_for_rejects_out_of_bounds_len() {
+        let mut slot = VendorIeSlot::new();
+        slot.mask = VendorIeFrameMask::BEACON;
+        slot.len = (MAX_VENDOR_IE_LEN as u8).saturating_add(10);
+        assert_eq!(slot.get_for(VendorIeFrameMask::BEACON), None);
+
+        slot.len = MAX_VENDOR_IE_LEN as u8;
+        assert_eq!(
+            slot.get_for(VendorIeFrameMask::BEACON).map(<[u8]>::len),
+            Some(MAX_VENDOR_IE_LEN)
+        );
     }
 }

@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 use esp32_wpa2::crypto::{ct_eq, sha1_vector};
 
-use crate::EapError;
+use crate::{zeroize_bytes, zeroize_u32, zeroize_u64, zeroize_vec, EapError};
 
 // ---------------------------------------------------------------------------
 // RFC 1320 MD4
@@ -15,7 +15,7 @@ pub fn md4(data: &[u8]) -> [u8; 16] {
     let mut state: [u32; 4] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476];
 
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(data.len() + 72);
+    let mut padded = Vec::with_capacity(data.len().saturating_add(72));
     padded.extend_from_slice(data);
     padded.push(0x80);
     while (padded.len() % 64) != 56 {
@@ -23,8 +23,8 @@ pub fn md4(data: &[u8]) -> [u8; 16] {
     }
     padded.extend_from_slice(&bit_len.to_le_bytes());
 
+    let mut x = [0u32; 16];
     for chunk in padded.as_chunks::<64>().0 {
-        let mut x = [0u32; 16];
         for (i, word) in x.iter_mut().enumerate() {
             let off = i * 4;
             *word =
@@ -91,6 +91,10 @@ pub fn md4(data: &[u8]) -> [u8; 16] {
     for (i, w) in state.iter().enumerate() {
         out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
     }
+
+    zeroize_u32(&mut x);
+    zeroize_u32(&mut state);
+    zeroize_vec(&mut padded);
     out
 }
 
@@ -186,26 +190,39 @@ fn expand_7_to_8_parity(key7: &[u8; 7]) -> [u8; 8] {
     k8[6] = ((key7[5] << 2) | (key7[6] >> 6)) & 0xFE;
     k8[7] = (key7[6] << 1) & 0xFE;
     for b in &mut k8 {
-        if (b.count_ones() & 1) == 0 {
-            *b |= 1;
-        }
+        // Branchless odd parity bit in LSB.
+        *b |= ((b.count_ones() & 1) as u8) ^ 1;
     }
     k8
 }
 
+/// Constant-time 64-entry S-box lookup that scans all entries without secret-dependent indexing.
+fn ct_sbox_lookup(sbox: &[u8; 64], target: u8) -> u32 {
+    let mut val = 0u8;
+    for (idx, &entry) in sbox.iter().enumerate() {
+        let diff = (idx as u8) ^ target;
+        let nonzero = (diff | diff.wrapping_neg()) >> 7;
+        let mask = nonzero.wrapping_sub(1);
+        val |= entry & mask;
+    }
+    u32::from(val)
+}
+
 /// RFC 2759 `DesEncrypt(Clear, Key, Cypher)` using a 7-byte key expanded with odd parity.
 pub fn des_encrypt_block(key7: &[u8; 7], clear: &[u8; 8]) -> [u8; 8] {
-    let key8 = expand_7_to_8_parity(key7);
-    let key64 = u64::from_be_bytes(key8);
-    let permuted = permute64(key64, &PC1);
-    let mut c = ((permuted >> 28) & 0x0FFF_FFFF) as u32;
-    let mut d = (permuted & 0x0FFF_FFFF) as u32;
+    let mut key8 = expand_7_to_8_parity(key7);
+    let mut key_words = [u64::from_be_bytes(key8), 0u64];
+    key_words[1] = permute64(key_words[0], &PC1);
+    let mut cd_halves = [
+        ((key_words[1] >> 28) & 0x0FFF_FFFF) as u32,
+        (key_words[1] & 0x0FFF_FFFF) as u32,
+    ];
 
     let mut subkeys = [0u64; 16];
     for (round, &shift) in SHIFTS.iter().enumerate() {
-        c = ((c << shift) | (c >> (28 - shift))) & 0x0FFF_FFFF;
-        d = ((d << shift) | (d >> (28 - shift))) & 0x0FFF_FFFF;
-        let cd = (u64::from(c) << 28) | u64::from(d);
+        cd_halves[0] = ((cd_halves[0] << shift) | (cd_halves[0] >> (28 - shift))) & 0x0FFF_FFFF;
+        cd_halves[1] = ((cd_halves[1] << shift) | (cd_halves[1] >> (28 - shift))) & 0x0FFF_FFFF;
+        let cd = (u64::from(cd_halves[0]) << 28) | u64::from(cd_halves[1]);
         // PC2 indexes 1..=56 inside a 56-bit value, so shift cd into top 56 bits of u64.
         subkeys[round] = permute64(cd << 8, &PC2);
     }
@@ -225,10 +242,10 @@ pub fn des_encrypt_block(key7: &[u8; 7], clear: &[u8; 8]) -> [u8; 8] {
         let xored = e ^ sk;
         let mut s_out = 0u32;
         for (box_idx, sbox) in SBOX.iter().enumerate() {
-            let six = ((xored >> (42 - box_idx * 6)) & 0x3F) as usize;
+            let six = ((xored >> (42 - box_idx * 6)) & 0x3F) as u8;
             let row = ((six & 0x20) >> 4) | (six & 0x01);
             let col = (six >> 1) & 0x0F;
-            let val = u32::from(sbox[row * 16 + col]);
+            let val = ct_sbox_lookup(sbox, (row << 4) | col);
             s_out |= val << (28 - box_idx * 4);
         }
         let mut f = 0u32;
@@ -242,7 +259,13 @@ pub fn des_encrypt_block(key7: &[u8; 7], clear: &[u8; 8]) -> [u8; 8] {
     }
 
     let pre_fp = (u64::from(r) << 32) | u64::from(l);
-    permute64(pre_fp, &FP).to_be_bytes()
+    let out = permute64(pre_fp, &FP).to_be_bytes();
+
+    zeroize_bytes(&mut key8);
+    zeroize_u64(&mut key_words);
+    zeroize_u32(&mut cd_halves);
+    zeroize_u64(&mut subkeys);
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -251,7 +274,7 @@ pub fn des_encrypt_block(key7: &[u8; 7], clear: &[u8; 8]) -> [u8; 8] {
 
 /// RFC 2759 `NtPasswordHash(Password)`: MD4 over UTF-16LE-encoded ASCII/UTF-8 password.
 pub fn nt_password_hash(password: &[u8]) -> [u8; 16] {
-    let mut utf16le = Vec::with_capacity(password.len() * 2);
+    let mut utf16le = Vec::with_capacity(password.len().saturating_mul(2));
     if let Ok(s) = core::str::from_utf8(password) {
         for unit in s.encode_utf16() {
             utf16le.extend_from_slice(&unit.to_le_bytes());
@@ -262,7 +285,9 @@ pub fn nt_password_hash(password: &[u8]) -> [u8; 16] {
             utf16le.push(0);
         }
     }
-    md4(&utf16le)
+    let out = md4(&utf16le);
+    zeroize_vec(&mut utf16le);
+    out
 }
 
 /// RFC 2759 `HashNtPasswordHash(PasswordHash)`.
@@ -276,9 +301,10 @@ pub fn challenge_hash(
     auth_challenge: &[u8; 16],
     username: &[u8],
 ) -> [u8; 8] {
-    let digest = sha1_vector(&[peer_challenge, auth_challenge, username]);
+    let mut digest = sha1_vector(&[peer_challenge, auth_challenge, username]);
     let mut out = [0u8; 8];
     out.copy_from_slice(&digest[..8]);
+    zeroize_bytes(&mut digest);
     out
 }
 
@@ -302,6 +328,11 @@ pub fn challenge_response(challenge: &[u8; 8], password_hash: &[u8; 16]) -> [u8;
     out[0..8].copy_from_slice(&r1);
     out[8..16].copy_from_slice(&r2);
     out[16..24].copy_from_slice(&r3);
+
+    zeroize_bytes(&mut z_hash);
+    zeroize_bytes(&mut k1);
+    zeroize_bytes(&mut k2);
+    zeroize_bytes(&mut k3);
     out
 }
 
@@ -313,8 +344,10 @@ pub fn generate_nt_response(
     password: &[u8],
 ) -> [u8; 24] {
     let chall = challenge_hash(peer_challenge, auth_challenge, username);
-    let pw_hash = nt_password_hash(password);
-    challenge_response(&chall, &pw_hash)
+    let mut pw_hash = nt_password_hash(password);
+    let out = challenge_response(&chall, &pw_hash);
+    zeroize_bytes(&mut pw_hash);
+    out
 }
 
 /// RFC 2759 `GenerateAuthenticatorResponse` -> `"S=<40 uppercase hex>"`.
@@ -329,11 +362,11 @@ pub fn generate_authenticator_response(
     const MAGIC2: [u8; 41] = *b"Pad to make it do more than one iteration";
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
-    let pw_hash = nt_password_hash(password);
-    let pw_hash_hash = nt_password_hash_hash(&pw_hash);
-    let digest1 = sha1_vector(&[&pw_hash_hash, nt_response, &MAGIC1]);
+    let mut pw_hash = nt_password_hash(password);
+    let mut pw_hash_hash = nt_password_hash_hash(&pw_hash);
+    let mut digest1 = sha1_vector(&[&pw_hash_hash, nt_response, &MAGIC1]);
     let chall = challenge_hash(peer_challenge, auth_challenge, username);
-    let digest2 = sha1_vector(&[&digest1, &chall, &MAGIC2]);
+    let mut digest2 = sha1_vector(&[&digest1, &chall, &MAGIC2]);
 
     let mut out = [0u8; 42];
     out[0] = b'S';
@@ -342,6 +375,11 @@ pub fn generate_authenticator_response(
         out[2 + i * 2] = HEX[(b >> 4) as usize];
         out[2 + i * 2 + 1] = HEX[(b & 0x0F) as usize];
     }
+
+    zeroize_bytes(&mut pw_hash);
+    zeroize_bytes(&mut pw_hash_hash);
+    zeroize_bytes(&mut digest1);
+    zeroize_bytes(&mut digest2);
     out
 }
 
@@ -354,22 +392,25 @@ pub fn verify_authenticator_response(
     auth_challenge: &[u8; 16],
     username: &[u8],
 ) -> bool {
-    let expected = generate_authenticator_response(
+    let mut expected = generate_authenticator_response(
         password,
         nt_response,
         peer_challenge,
         auth_challenge,
         username,
     );
-    ct_eq(received, &expected)
+    let ok = ct_eq(received, &expected);
+    zeroize_bytes(&mut expected);
+    ok
 }
 
 /// RFC 3079 Section 3.1 `GetMasterKey(PasswordHashHash, NTResponse)`.
 pub fn get_master_key(password_hash_hash: &[u8; 16], nt_response: &[u8; 24]) -> [u8; 16] {
     const MAGIC1: [u8; 27] = *b"This is the MPPE Master Key";
-    let digest = sha1_vector(&[password_hash_hash, nt_response, &MAGIC1]);
+    let mut digest = sha1_vector(&[password_hash_hash, nt_response, &MAGIC1]);
     let mut out = [0u8; 16];
     out.copy_from_slice(&digest[..16]);
+    zeroize_bytes(&mut digest);
     out
 }
 
@@ -394,9 +435,10 @@ pub fn get_asymetric_start_key(master_key: &[u8; 16], is_send: bool, is_server: 
         &MAGIC3
     };
 
-    let digest = sha1_vector(&[master_key, &SHSPAD1, magic, &SHSPAD2]);
+    let mut digest = sha1_vector(&[master_key, &SHSPAD1, magic, &SHSPAD2]);
     let mut out = [0u8; 16];
     out.copy_from_slice(&digest[..16]);
+    zeroize_bytes(&mut digest);
     out
 }
 
@@ -471,19 +513,22 @@ pub fn build_mschapv2_response(
     peer_challenge: &[u8; 16],
     nt_response: &[u8; 24],
     username: &[u8],
-) -> Vec<u8> {
-    let ms_length = 4 + 1 + 49 + username.len();
+) -> Result<Vec<u8>, EapError> {
+    let ms_length = 54usize
+        .checked_add(username.len())
+        .ok_or(EapError::MalformedPacket)?;
+    let ms_length_u16 = u16::try_from(ms_length).map_err(|_| EapError::MalformedPacket)?;
     let mut out = Vec::with_capacity(ms_length);
     out.push(MschapV2OpCode::Response as u8);
     out.push(ms_chap_v2_id);
-    out.extend_from_slice(&(u16::try_from(ms_length).unwrap_or(u16::MAX)).to_be_bytes());
+    out.extend_from_slice(&ms_length_u16.to_be_bytes());
     out.push(49); // Value-Size
     out.extend_from_slice(peer_challenge);
     out.extend_from_slice(&[0u8; 8]); // Reserved
     out.extend_from_slice(nt_response);
     out.push(0); // Flags
     out.extend_from_slice(username);
-    out
+    Ok(out)
 }
 
 /// Build an EAP-MSCHAPv2 Success Request (server side for loopback tests).
@@ -502,21 +547,25 @@ pub fn build_mschapv2_challenge_request(
     ms_chap_v2_id: u8,
     auth_challenge: &[u8; 16],
     server_name: &[u8],
-) -> Vec<u8> {
-    let ms_length = 4 + 1 + 16 + server_name.len();
+) -> Result<Vec<u8>, EapError> {
+    let ms_length = 21usize
+        .checked_add(server_name.len())
+        .ok_or(EapError::MalformedPacket)?;
+    let ms_length_u16 = u16::try_from(ms_length).map_err(|_| EapError::MalformedPacket)?;
     let mut out = Vec::with_capacity(ms_length);
     out.push(MschapV2OpCode::Challenge as u8);
     out.push(ms_chap_v2_id);
-    out.extend_from_slice(&(u16::try_from(ms_length).unwrap_or(u16::MAX)).to_be_bytes());
+    out.extend_from_slice(&ms_length_u16.to_be_bytes());
     out.push(16);
     out.extend_from_slice(auth_challenge);
     out.extend_from_slice(server_name);
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn rfc2759_section_9_2_test_vectors() {
@@ -578,5 +627,18 @@ mod tests {
             &auth_challenge,
             username
         ));
+    }
+
+    #[test]
+    fn builders_reject_lengths_exceeding_u16() {
+        let huge = vec![b'a'; usize::from(u16::MAX)];
+        assert_eq!(
+            build_mschapv2_response(1, &[0x11; 16], &[0x22; 24], &huge),
+            Err(EapError::MalformedPacket)
+        );
+        assert_eq!(
+            build_mschapv2_challenge_request(1, &[0x11; 16], &huge),
+            Err(EapError::MalformedPacket)
+        );
     }
 }

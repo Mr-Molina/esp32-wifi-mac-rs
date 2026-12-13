@@ -261,7 +261,9 @@ impl WifiPhyRate {
 #[must_use]
 pub fn estimate_tx_duration_us(mpdu_len: usize, rate: WifiPhyRate) -> u16 {
     let plcp = rate.to_plcp();
-    let payload_bits = (mpdu_len as u32).saturating_mul(8);
+    let payload_bits = u32::try_from(mpdu_len)
+        .unwrap_or(u32::MAX)
+        .saturating_mul(8);
 
     if plcp.is_ht {
         // HT20 mode: Preamble is 36 us (L-STF, L-LTF, L-SIG, HT-SIG, HT-STF, HT-LTF).
@@ -362,6 +364,25 @@ pub const fn rate_ie_byte_to_mask_bit(ie_byte: u8) -> u16 {
     }
 }
 
+#[inline]
+const fn fallback_ofdm_or_cck(ladder_mask: u16, allow_24m: bool) -> Option<WifiPhyRate> {
+    if allow_24m && (ladder_mask == 0 || (ladder_mask & (1 << 6)) != 0) {
+        Some(WifiPhyRate::Rate24m)
+    } else if ladder_mask == 0 || (ladder_mask & (1 << 4)) != 0 {
+        Some(WifiPhyRate::Rate6m)
+    } else if (ladder_mask & (1 << 3)) != 0 {
+        Some(WifiPhyRate::Rate11mS)
+    } else if (ladder_mask & (1 << 2)) != 0 {
+        Some(WifiPhyRate::Rate5m5L)
+    } else if (ladder_mask & (1 << 1)) != 0 {
+        Some(WifiPhyRate::Rate2mL)
+    } else if (ladder_mask & (1 << 0)) != 0 {
+        Some(WifiPhyRate::Rate1mL)
+    } else {
+        None
+    }
+}
+
 /// Returns the next Minstrel-HT multi-step fallback rate after `rate`
 /// (`HT SGI -> HT LGI -> lower MCS -> OFDM -> CCK`), constrained to
 /// `supported_mask` for OFDM rates when non-zero.
@@ -386,24 +407,14 @@ pub const fn next_data_fallback_rate(
         WifiPhyRate::Mcs0Sgi
         | WifiPhyRate::Mcs2Lgi
         | WifiPhyRate::Mcs1Lgi
-        | WifiPhyRate::Mcs0Lgi => {
-            if ladder_mask == 0 || (ladder_mask & (1 << 6)) != 0 {
-                Some(WifiPhyRate::Rate24m)
-            } else {
-                Some(WifiPhyRate::Rate6m)
-            }
-        }
+        | WifiPhyRate::Mcs0Lgi => fallback_ofdm_or_cck(ladder_mask, true),
         WifiPhyRate::Rate54m | WifiPhyRate::Rate48m | WifiPhyRate::Rate36m => {
-            if ladder_mask == 0 || (ladder_mask & (1 << 6)) != 0 {
-                Some(WifiPhyRate::Rate24m)
-            } else {
-                Some(WifiPhyRate::Rate6m)
-            }
+            fallback_ofdm_or_cck(ladder_mask, true)
         }
         WifiPhyRate::Rate24m
         | WifiPhyRate::Rate18m
         | WifiPhyRate::Rate12m
-        | WifiPhyRate::Rate9m => Some(WifiPhyRate::Rate6m),
+        | WifiPhyRate::Rate9m => fallback_ofdm_or_cck(ladder_mask, false),
         WifiPhyRate::Rate6m => Some(WifiPhyRate::Rate11mS),
         WifiPhyRate::Rate11mL => Some(WifiPhyRate::Rate11mS),
         WifiPhyRate::Rate11mS | WifiPhyRate::Rate5m5S | WifiPhyRate::Rate5m5L => {
@@ -1017,5 +1028,33 @@ mod tests {
         assert_eq!(r3, Some(WifiPhyRate::Rate24m));
         let r4 = next_data_fallback_rate(r3.expect("rate 24m"), 0x03FF);
         assert_eq!(r4, Some(WifiPhyRate::Rate6m));
+    }
+
+    #[test]
+    fn test_fallback_excludes_ofdm_when_unsupported_and_duration_saturates() {
+        // CCK-only mask (bits 0..=3 = 1, 2, 5.5, 11 Mbps; no OFDM bits 4..=9).
+        let cck_only = 0x000Fu16;
+        assert_eq!(
+            next_data_fallback_rate(WifiPhyRate::Mcs0Lgi, cck_only),
+            Some(WifiPhyRate::Rate11mS)
+        );
+        assert_eq!(
+            next_sta_data_fallback_rate_clamped(WifiPhyRate::Mcs0Lgi, cck_only),
+            Some(WifiPhyRate::Rate11mS)
+        );
+        assert_eq!(
+            next_data_fallback_rate(WifiPhyRate::Rate24m, 0x0003),
+            Some(WifiPhyRate::Rate2mL)
+        );
+
+        // Large mpdu_len must saturate cleanly to u16::MAX rather than truncating on 64-bit.
+        assert_eq!(
+            estimate_tx_duration_us(usize::MAX, WifiPhyRate::Rate6m),
+            u16::MAX
+        );
+        assert_eq!(
+            estimate_tx_duration_us(usize::MAX, WifiPhyRate::Mcs7Lgi),
+            u16::MAX
+        );
     }
 }

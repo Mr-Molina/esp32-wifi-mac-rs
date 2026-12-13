@@ -14,6 +14,15 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cache_dir="${repo_root}/.cache"
 mkdir -p "${cache_dir}"
 
+current_tmp=""
+cleanup_tmp() {
+  if [ -n "${current_tmp}" ] && [ -d "${current_tmp}" ]; then
+    rm -rf "${current_tmp}"
+  fi
+  current_tmp=""
+}
+trap cleanup_tmp EXIT
+
 fetch_one() {
   local name="$1"
   local sha256="$2"
@@ -26,7 +35,7 @@ fetch_one() {
 
   local tmp
   tmp="$(mktemp -d "${cache_dir}/.fetch.XXXXXX")"
-  trap 'rm -rf "${tmp}"' RETURN
+  current_tmp="${tmp}"
 
   echo "fetch-upstream: downloading ${name} ${VERSION}" >&2
   curl --proto '=https' --tlsv1.2 -sSfL --retry 5 -o "${tmp}/crate.tar.gz" "${url}"
@@ -37,13 +46,15 @@ fetch_one() {
     echo "fetch-upstream: checksum mismatch for ${url}" >&2
     echo "  expected ${sha256}" >&2
     echo "  actual   ${actual}" >&2
-    exit 1
+    cleanup_tmp
+    return 1
   fi
 
   # Verified; extract into a scratch dir, then move into place atomically.
   tar -xzf "${tmp}/crate.tar.gz" -C "${tmp}" --no-same-owner
   rm -rf "${dest}"
   mv "${tmp}/${name}-${VERSION}" "${dest}"
+  cleanup_tmp
   echo "fetch-upstream: ready at ${dest}" >&2
 }
 

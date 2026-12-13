@@ -16,6 +16,8 @@ set -euo pipefail
 
 ESP_TOOLCHAIN_VERSION=1.97.0.0   # `rustc +esp --version` ends in "(1.97.0.0)"
 ESPUP_VERSION=0.19.0
+CARGO_DENY_VERSION=0.22.3
+RUSTUP_INIT_SHA256=d890e2fef6fa991b19cde2e608199bc1dca4e37f41f884edf8849ff693048de6
 ESP_EXPORT_FILE="${ESP_EXPORT_FILE:-$HOME/export-esp.sh}"
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,9 +32,17 @@ stable() { (cd "$HOME" && RUSTUP_TOOLCHAIN=stable "$@"); }
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 if ! command -v rustup >/dev/null 2>&1; then
   log "installing rustup"
-  # Same script sh.rustup.rs serves, from the host rustup itself downloads from.
-  curl --proto '=https' --tlsv1.2 -sSf https://static.rust-lang.org/rustup/rustup-init.sh \
-    | sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
+  # Download to a temp file and verify pinned SHA-256 before executing.
+  rustup_tmp="$(mktemp)"
+  curl --proto '=https' --tlsv1.2 -sSf -o "${rustup_tmp}" https://static.rust-lang.org/rustup/rustup-init.sh
+  actual_sha256="$(sha256sum "${rustup_tmp}" | cut -d' ' -f1)"
+  if [ "${actual_sha256}" != "${RUSTUP_INIT_SHA256}" ]; then
+    rm -f "${rustup_tmp}"
+    log "ERROR: rustup-init.sh SHA-256 mismatch (expected ${RUSTUP_INIT_SHA256}, got ${actual_sha256})"
+    exit 1
+  fi
+  sh "${rustup_tmp}" -y --no-modify-path --profile minimal --default-toolchain stable
+  rm -f "${rustup_tmp}"
 fi
 installed="$(rustup component list --installed --toolchain stable 2>/dev/null || true)"
 for c in rustfmt clippy rust-analyzer; do
@@ -44,8 +54,8 @@ done
 
 # 2. cargo-deny --------------------------------------------------------------
 if ! command -v cargo-deny >/dev/null 2>&1; then
-  log "installing cargo-deny (one-time build, a few minutes)"
-  stable cargo install --locked cargo-deny
+  log "installing cargo-deny ${CARGO_DENY_VERSION} (one-time build, a few minutes)"
+  stable cargo install --locked cargo-deny --version "${CARGO_DENY_VERSION}"
 fi
 
 # 3. espup + pinned esp toolchain -------------------------------------------
@@ -73,10 +83,14 @@ fi
 
 # Environment ----------------------------------------------------------------
 if [ -n "${CLAUDE_ENV_FILE:-}" ]; then
-  {
-    echo "export PATH=\"${CARGO_HOME:-$HOME/.cargo}/bin:\$PATH\""
-    cat "${ESP_EXPORT_FILE}"
-  } >>"${CLAUDE_ENV_FILE}"
+  env_marker="# esp32-wifi-mac-rs setup-dev"
+  if [ ! -f "${CLAUDE_ENV_FILE}" ] || ! grep -qF "${env_marker}" "${CLAUDE_ENV_FILE}"; then
+    {
+      echo "${env_marker}"
+      printf 'export PATH=%q:"$PATH"\n' "${CARGO_HOME:-$HOME/.cargo}/bin"
+      cat "${ESP_EXPORT_FILE}"
+    } >>"${CLAUDE_ENV_FILE}"
+  fi
   log "environment exported to this Claude Code session"
 else
   log "done. In each new shell run:  source \"${ESP_EXPORT_FILE}\""

@@ -330,8 +330,10 @@ struct FragSlot {
     seq: u16,
     expected_frag: u8,
     is_protected: bool,
-    last_pn: Option<u64>,
-    key_id: Option<u8>,
+    has_pn: bool,
+    last_pn: u64,
+    has_key_id: bool,
+    key_id: u8,
     len: usize,
     buf: [u8; MAX_REASSEMBLED_LEN],
 }
@@ -345,18 +347,64 @@ impl FragSlot {
             seq: 0,
             expected_frag: 0,
             is_protected: false,
-            last_pn: None,
-            key_id: None,
+            has_pn: false,
+            last_pn: 0,
+            has_key_id: false,
+            key_id: 0,
             len: 0,
             buf: [0u8; MAX_REASSEMBLED_LEN],
+        }
+    }
+
+    const fn last_pn(&self) -> Option<u64> {
+        if self.has_pn {
+            Some(self.last_pn)
+        } else {
+            None
+        }
+    }
+
+    const fn key_id(&self) -> Option<u8> {
+        if self.has_key_id {
+            Some(self.key_id)
+        } else {
+            None
+        }
+    }
+
+    fn set_pn(&mut self, pn: Option<u64>) {
+        match pn {
+            Some(v) => {
+                self.has_pn = true;
+                self.last_pn = v;
+            }
+            None => {
+                self.has_pn = false;
+                self.last_pn = 0;
+            }
+        }
+    }
+
+    fn set_key_id(&mut self, key_id: Option<u8>) {
+        match key_id {
+            Some(v) => {
+                self.has_key_id = true;
+                self.key_id = v;
+            }
+            None => {
+                self.has_key_id = false;
+                self.key_id = 0;
+            }
         }
     }
 
     fn clear(&mut self) {
         self.active = false;
         self.len = 0;
-        self.last_pn = None;
-        self.key_id = None;
+        self.has_pn = false;
+        self.last_pn = 0;
+        self.has_key_id = false;
+        self.key_id = 0;
     }
 }
 
@@ -388,14 +436,32 @@ impl<const SLOTS: usize> FragReassembler<SLOTS> {
     /// # Safety
     /// `ptr` must be non-null, properly aligned, and valid for writes of `Self`.
     pub unsafe fn init_in_place(ptr: *mut Self) {
-        // SAFETY: Caller guarantees `ptr` is valid for writes of `Self`; zeroing
-        // produces a valid all-inactive `FragReassembler` (`active = false`,
-        // `None` discriminants / zeroed buffers).
+        // SAFETY: Caller guarantees `ptr` is valid for writes of `Self`. Every
+        // field of `FragSlot` is initialized explicitly via typed pointer writes
+        // and only the raw byte array `buf` is zeroed via `write_bytes`.
         unsafe {
-            core::ptr::write_bytes(ptr.cast::<u8>(), 0, core::mem::size_of::<Self>());
-        }
-        // SAFETY: `ptr` is valid for writes and `next_evict` is initialized.
-        unsafe {
+            let slots_ptr = core::ptr::addr_of_mut!((*ptr).slots).cast::<FragSlot>();
+            let mut i = 0;
+            while i < SLOTS {
+                let slot = slots_ptr.add(i);
+                core::ptr::addr_of_mut!((*slot).active).write(false);
+                core::ptr::addr_of_mut!((*slot).ta).write([0u8; 6]);
+                core::ptr::addr_of_mut!((*slot).tid_or_nonqos).write(0);
+                core::ptr::addr_of_mut!((*slot).seq).write(0);
+                core::ptr::addr_of_mut!((*slot).expected_frag).write(0);
+                core::ptr::addr_of_mut!((*slot).is_protected).write(false);
+                core::ptr::addr_of_mut!((*slot).has_pn).write(false);
+                core::ptr::addr_of_mut!((*slot).last_pn).write(0);
+                core::ptr::addr_of_mut!((*slot).has_key_id).write(false);
+                core::ptr::addr_of_mut!((*slot).key_id).write(0);
+                core::ptr::addr_of_mut!((*slot).len).write(0);
+                core::ptr::write_bytes(
+                    core::ptr::addr_of_mut!((*slot).buf).cast::<u8>(),
+                    0,
+                    MAX_REASSEMBLED_LEN,
+                );
+                i += 1;
+            }
             core::ptr::addr_of_mut!((*ptr).next_evict).write(0);
         }
     }
@@ -460,6 +526,9 @@ impl<const SLOTS: usize> FragReassembler<SLOTS> {
         }
 
         if frag_num == 0 {
+            if SLOTS == 0 {
+                return Err(FragError::BufferTooSmall);
+            }
             if payload.len() > MAX_REASSEMBLED_LEN {
                 return Err(FragError::BufferTooSmall);
             }
@@ -482,8 +551,8 @@ impl<const SLOTS: usize> FragReassembler<SLOTS> {
             slot.seq = seq;
             slot.expected_frag = 1;
             slot.is_protected = is_protected;
-            slot.last_pn = pn;
-            slot.key_id = key_id;
+            slot.set_pn(pn);
+            slot.set_key_id(key_id);
             slot.len = payload.len();
             slot.buf[..payload.len()].copy_from_slice(payload);
             return Ok(None);
@@ -503,13 +572,13 @@ impl<const SLOTS: usize> FragReassembler<SLOTS> {
             return Err(FragError::MixedProtection);
         }
         if is_protected {
-            if key_id != slot.key_id || key_id.is_none() {
+            if key_id != slot.key_id() || key_id.is_none() {
                 slot.clear();
                 return Err(FragError::KeyIdMismatch);
             }
-            match (slot.last_pn, pn) {
-                (Some(prev_pn), Some(cur_pn)) if cur_pn == prev_pn + 1 => {
-                    slot.last_pn = Some(cur_pn);
+            match (slot.last_pn(), pn) {
+                (Some(prev_pn), Some(cur_pn)) if prev_pn.checked_add(1) == Some(cur_pn) => {
+                    slot.set_pn(Some(cur_pn));
                 }
                 _ => {
                     slot.clear();
@@ -529,6 +598,10 @@ impl<const SLOTS: usize> FragReassembler<SLOTS> {
         slot.len = new_len;
 
         if more_frag {
+            if frag_num == 15 {
+                slot.clear();
+                return Err(FragError::TooManyFragments);
+            }
             slot.expected_frag += 1;
             return Ok(None);
         }
@@ -690,6 +763,75 @@ mod tests {
         });
         assert_eq!(err, Err(AmsduError::ForgedLlcSnapDa));
         assert_eq!(forged_yielded, 0);
+    }
+
+    #[test]
+    fn test_frag_init_in_place_pn_max_zero_slots_and_frag15_more_frag() {
+        let ta = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        let mut out = [0u8; 256];
+
+        // init_in_place initializes all fields cleanly without Option zero-UB.
+        let mut uninit = core::mem::MaybeUninit::<FragReassembler<2>>::uninit();
+        // SAFETY: `uninit.as_mut_ptr()` is aligned and valid for writes of `FragReassembler<2>`.
+        unsafe {
+            FragReassembler::init_in_place(uninit.as_mut_ptr());
+        }
+        // SAFETY: `init_in_place` initialized all fields of `FragReassembler<2>`.
+        let mut reasm = unsafe { uninit.assume_init() };
+        assert_eq!(reasm.active_slot_count(), 0);
+
+        // prev_pn == u64::MAX must reject wrapped PN 0 without overflow panic.
+        assert_eq!(
+            reasm.push_fragment(
+                ta,
+                0,
+                1,
+                0,
+                true,
+                true,
+                Some(u64::MAX),
+                Some(0),
+                b"abcd",
+                &mut out
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            reasm.push_fragment(
+                ta,
+                0,
+                1,
+                1,
+                false,
+                true,
+                Some(0),
+                Some(0),
+                b"efgh",
+                &mut out
+            ),
+            Err(FragError::NonConsecutivePn)
+        );
+        assert_eq!(reasm.active_slot_count(), 0);
+
+        // SLOTS == 0 must return BufferTooSmall instead of panicking with div-by-zero.
+        let mut zero_slots = FragReassembler::<0>::new();
+        assert_eq!(
+            zero_slots.push_fragment(ta, 0, 2, 0, true, false, None, None, b"hi", &mut out),
+            Err(FragError::BufferTooSmall)
+        );
+
+        // frag_num == 15 with more_frag == true must clear slot and return TooManyFragments.
+        for f in 0u8..15 {
+            assert_eq!(
+                reasm.push_fragment(ta, 0, 3, f, true, false, None, None, b"x", &mut out),
+                Ok(None)
+            );
+        }
+        assert_eq!(
+            reasm.push_fragment(ta, 0, 3, 15, true, false, None, None, b"x", &mut out),
+            Err(FragError::TooManyFragments)
+        );
+        assert_eq!(reasm.active_slot_count(), 0);
     }
 
     #[test]

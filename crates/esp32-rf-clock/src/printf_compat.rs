@@ -6,7 +6,6 @@
 use core::arch::global_asm;
 use core::hint;
 
-#[allow(unexpected_cfgs)]
 #[cfg(feature = "sys-logs")]
 use crate::printf_fmt::format_syslog_line;
 use crate::printf_fmt::{rust_vsnprintf, XtensaVaList};
@@ -15,8 +14,9 @@ use crate::printf_fmt::{rust_vsnprintf, XtensaVaList};
 #[no_mangle]
 pub static ESP_RADIO_TAG: [u8; 10] = *b"ESP_RADIO\0";
 
-/// Formats a bounded 79-byte syslog line from `fmt`/`va` and forwards it to
-/// `__esp_radio_printf` on Xtensa targets.
+/// Formats a bounded 79-byte syslog line from `fmt`/`va`, forwards it to
+/// `__esp_radio_printf` on Xtensa targets, and returns the formatted byte count
+/// (or `0` when `sys-logs` is disabled).
 ///
 /// # Safety
 /// `tag` (if non-null) and `fmt` must be valid, NUL-terminated C strings not
@@ -29,10 +29,11 @@ pub static ESP_RADIO_TAG: [u8; 10] = *b"ESP_RADIO\0";
 // termination within 80 bytes; caller guarantees `tag`, `fmt`, and `va`.
 #[no_mangle]
 #[allow(unexpected_cfgs)]
-pub unsafe extern "C" fn rust_syslog(tag: *const u8, fmt: *const u8, va: *mut XtensaVaList) {
+pub unsafe extern "C" fn rust_syslog(tag: *const u8, fmt: *const u8, va: *mut XtensaVaList) -> i32 {
     #[cfg(not(feature = "sys-logs"))]
     {
         let _ = (tag, fmt, va);
+        0
     }
 
     #[cfg(feature = "sys-logs")]
@@ -62,7 +63,9 @@ pub unsafe extern "C" fn rust_syslog(tag: *const u8, fmt: *const u8, va: *mut Xt
         }
 
         #[cfg(not(target_arch = "xtensa"))]
-        let _ = (len, tag);
+        let _ = tag;
+
+        i32::try_from(len).unwrap_or(i32::MAX)
     }
 }
 
@@ -232,6 +235,7 @@ global_asm!(
     "mov.n a12, a1",
     "l32r a8, .Lrtc_printf_fn",
     "callx8 a8",
+    "mov.n a2, a10",
     "retw.n",
     ".size rtc_printf, .-rtc_printf",
     ".popsection",
@@ -263,6 +267,7 @@ global_asm!(
     "mov.n a12, a1",
     "l32r a8, .Lcoexist_printf_fn",
     "callx8 a8",
+    "mov.n a2, a10",
     "retw.n",
     ".size coexist_printf, .-coexist_printf",
     ".popsection",
@@ -294,6 +299,7 @@ global_asm!(
     "mov.n a12, a1",
     "l32r a8, .Lnet80211_printf_fn",
     "callx8 a8",
+    "mov.n a2, a10",
     "retw.n",
     ".size net80211_printf, .-net80211_printf",
     ".popsection",
@@ -325,6 +331,7 @@ global_asm!(
     "mov.n a12, a1",
     "l32r a8, .Lphy_printf_fn",
     "callx8 a8",
+    "mov.n a2, a10",
     "retw.n",
     ".size phy_printf, .-phy_printf",
     ".popsection",
@@ -356,6 +363,7 @@ global_asm!(
     "mov.n a12, a1",
     "l32r a8, .Lpp_printf_fn",
     "callx8 a8",
+    "mov.n a2, a10",
     "retw.n",
     ".size pp_printf, .-pp_printf",
     ".popsection",
@@ -418,7 +426,8 @@ pub fn link_touch() -> usize {
     // across `--gc-sections` without invoking it.
     // SAFETY: Function pointer cast to `*const ()` and `usize` performs no
     // call or memory access.
-    let syslog_fn: unsafe extern "C" fn(*const u8, *const u8, *mut XtensaVaList) = rust_syslog;
+    let syslog_fn: unsafe extern "C" fn(*const u8, *const u8, *mut XtensaVaList) -> i32 =
+        rust_syslog;
     let syslog_addr = hint::black_box(syslog_fn as *const () as usize);
 
     // JUSTIFICATION: Takes the address of `rust_vsnprintf_abi` to retain its
@@ -553,14 +562,20 @@ mod tests {
         // under host test harnesses and Miri.
         // SAFETY: `ESP_RADIO_TAG` and format string are NUL-terminated and
         // `va` holds two `i32` slots (`7`, `9`).
-        unsafe {
-            rust_syslog(
+        let (n_valid, n_null) = unsafe {
+            let valid = rust_syslog(
                 ESP_RADIO_TAG.as_ptr(),
                 c"ch=%d rssi=%d \r\n".as_ptr().cast(),
                 &mut va,
             );
-            rust_syslog(ptr::null(), ptr::null(), ptr::null_mut());
-        }
+            let null = rust_syslog(ptr::null(), ptr::null(), ptr::null_mut());
+            (valid, null)
+        };
+        #[cfg(feature = "sys-logs")]
+        assert_eq!(n_valid, 11, "formatted syslog byte count mismatch");
+        #[cfg(not(feature = "sys-logs"))]
+        assert_eq!(n_valid, 0, "disabled sys-logs must return 0");
+        assert_eq!(n_null, 0, "null syslog inputs must return 0");
     }
 
     #[test]

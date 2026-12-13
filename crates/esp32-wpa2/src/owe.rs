@@ -62,8 +62,9 @@ impl OweState {
             _ => return Err(SaeError::InvalidPeerElement),
         };
         let peer_pt: EcPoint = p256_point_from_x(&peer_x, odd_y)?;
-        let shared = p256_scalar_mul(&self.priv_key, &peer_pt)?;
+        let mut shared = p256_scalar_mul(&self.priv_key, &peer_pt)?;
         let mut z = shared.x_bytes();
+        shared.zeroize();
 
         let (sta_x, ap_x) = if is_sta {
             (&self.pub_x, &peer_x)
@@ -71,11 +72,9 @@ impl OweState {
             (&peer_x, &self.pub_x)
         };
         let group_le = OWE_GROUP_P256.to_le_bytes();
+        let salt = build_owe_salt(sta_x, ap_x, &group_le);
         // RFC 8110 §4.4: prk = HKDF-Extract(salt = C || A || group_le, IKM = z)
-        let mut prk = hmac_sha256_vector(
-            &[sta_x.as_slice(), ap_x.as_slice(), &group_le].concat_fixed_80(),
-            &[&z],
-        );
+        let mut prk = hmac_sha256_vector(&salt, &[&z]);
         zeroize_bytes(&mut z);
 
         self.pmk = hmac_sha256_vector(&prk, &[b"OWE Key Generation", &[1u8]]);
@@ -87,18 +86,12 @@ impl OweState {
     }
 }
 
-trait ConcatSalt {
-    fn concat_fixed_80(&self) -> [u8; 66];
-}
-
-impl ConcatSalt for [&[u8]; 3] {
-    fn concat_fixed_80(&self) -> [u8; 66] {
-        let mut out = [0u8; 66];
-        out[0..32].copy_from_slice(self[0]);
-        out[32..64].copy_from_slice(self[1]);
-        out[64..66].copy_from_slice(self[2]);
-        out
-    }
+fn build_owe_salt(sta_x: &[u8; 32], ap_x: &[u8; 32], group_le: &[u8; 2]) -> [u8; 66] {
+    let mut out = [0u8; 66];
+    out[0..32].copy_from_slice(sta_x);
+    out[32..64].copy_from_slice(ap_x);
+    out[64..66].copy_from_slice(group_le);
+    out
 }
 
 impl Drop for OweState {

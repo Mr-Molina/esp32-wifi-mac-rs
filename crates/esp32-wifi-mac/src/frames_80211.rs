@@ -14,6 +14,7 @@ use esp32_wpa2::crypto::ccm::{
     ccmp_decrypt_mpdu, ccmp_decrypt_mpdu_with_key, ccmp_encrypt_mpdu, ccmp_encrypt_mpdu_split,
     ccmp_encrypt_mpdu_split_with_key,
 };
+use esp32_wpa2::crypto::hash::ct_eq;
 use esp32_wpa2::ie::{
     parse_owe_dh_ie, parse_wpa_or_rsn_ie, RSNXE_CAPA_SAE_H2E, WPA_CIPHER_CCMP, WPA_KEY_MGMT_FT_PSK,
     WPA_KEY_MGMT_FT_SAE, WPA_KEY_MGMT_IEEE8021X, WPA_KEY_MGMT_IEEE8021X_SHA256,
@@ -234,13 +235,30 @@ pub enum ActionKind {
 }
 
 /// Cryptographic temporal key reference for 802.11 transmission or reception.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct DataKey<'a> {
     /// 16-byte CCMP temporal key slice.
     pub key: &'a [u8; 16],
     /// Key index (0 for pairwise PTK, 1..=3 for group GTK).
     pub key_id: u8,
 }
+
+impl fmt::Debug for DataKey<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DataKey")
+            .field("key", &"[REDACTED]")
+            .field("key_id", &self.key_id)
+            .finish()
+    }
+}
+
+impl PartialEq for DataKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq(self.key, other.key) && self.key_id == other.key_id
+    }
+}
+
+impl Eq for DataKey<'_> {}
 
 /// Authenticated CCMP decryption metadata returned with a received Data MPDU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -477,8 +495,10 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
     let mut ht_40mhz = false;
     let mut ht_sgi_40 = false;
     let mut ht_sec_offset = crate::phy_bridge::HtSecondaryOffset::None;
+    let mut seen_ht_op = false;
     let mut lr_capable = false;
     let mut has_h2e = false;
+    let mut seen_rsnxe = false;
     let mut country_ie = None;
     let mut csa = None;
     let mut mdid = None;
@@ -559,20 +579,23 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
             }
             61 => {
                 // First-wins HT Operation primary channel (1..=14) and secondary offset.
-                if ht_channel.is_none() && len >= 1 && (1..=14).contains(&elem[2]) {
-                    ht_channel = Some(elem[2]);
-                }
-                if len >= 2 {
-                    let op_info_1 = elem[3];
-                    ht_sec_offset = match op_info_1 & 0x03 {
-                        1 => crate::phy_bridge::HtSecondaryOffset::Above,
-                        3 => crate::phy_bridge::HtSecondaryOffset::Below,
-                        _ => crate::phy_bridge::HtSecondaryOffset::None,
-                    };
-                    if (op_info_1 & 0x04) != 0
-                        && ht_sec_offset != crate::phy_bridge::HtSecondaryOffset::None
-                    {
-                        ht_40mhz = true;
+                if !seen_ht_op && len >= 1 {
+                    seen_ht_op = true;
+                    if (1..=14).contains(&elem[2]) {
+                        ht_channel = Some(elem[2]);
+                    }
+                    if len >= 2 {
+                        let op_info_1 = elem[3];
+                        ht_sec_offset = match op_info_1 & 0x03 {
+                            1 => crate::phy_bridge::HtSecondaryOffset::Above,
+                            3 => crate::phy_bridge::HtSecondaryOffset::Below,
+                            _ => crate::phy_bridge::HtSecondaryOffset::None,
+                        };
+                        if (op_info_1 & 0x04) != 0
+                            && ht_sec_offset != crate::phy_bridge::HtSecondaryOffset::None
+                        {
+                            ht_40mhz = true;
+                        }
                     }
                 }
             }
@@ -587,7 +610,8 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
                     }
                 }
             }
-            244 if len >= 1 => {
+            244 if !seen_rsnxe && len >= 1 => {
+                seen_rsnxe = true;
                 has_h2e = (elem[2] & RSNXE_CAPA_SAE_H2E) != 0;
             }
             _ => {}
@@ -759,14 +783,18 @@ pub fn parse_compressed_block_ack(mpdu: &[u8]) -> Result<(u8, u16, u64), FrameEr
         return Err(FrameError::MalformedHeader);
     }
     let fc0 = mpdu[0];
+    if (fc0 & 0x03) != 0 {
+        return Err(FrameError::MalformedHeader);
+    }
     let frame_type = (fc0 >> 2) & 0x03;
     let subtype = (fc0 >> 4) & 0x0F;
     if frame_type != 1 || subtype != 9 {
         return Err(FrameError::UnsupportedSubtype);
     }
     let ba_ctrl = u16::from_le_bytes([mpdu[16], mpdu[17]]);
-    // Compressed Bitmap = bit 2, Multi-TID = bit 1.
-    if (ba_ctrl & 0x0006) != 0x0004 {
+    // IEEE 802.11 §9.3.1.9: 4-bit BA Variant field (bits 1..=4) must be
+    // Compressed BlockAck (0b0010 -> 0x0004).
+    if (ba_ctrl & 0x001E) != 0x0004 {
         return Err(FrameError::UnsupportedSubtype);
     }
     let tid = ((ba_ctrl >> 12) & 0x0F) as u8;
@@ -785,12 +813,21 @@ pub fn parse_bar(mpdu: &[u8]) -> Result<(u8, u16), FrameError> {
         return Err(FrameError::MalformedHeader);
     }
     let fc0 = mpdu[0];
+    if (fc0 & 0x03) != 0 {
+        return Err(FrameError::MalformedHeader);
+    }
     let frame_type = (fc0 >> 2) & 0x03;
     let subtype = (fc0 >> 4) & 0x0F;
     if frame_type != 1 || subtype != 8 {
         return Err(FrameError::UnsupportedSubtype);
     }
     let bar_ctrl = u16::from_le_bytes([mpdu[16], mpdu[17]]);
+    // IEEE 802.11 §9.3.1.8: accept Basic BAR (0x0000) and Compressed BAR (0x0004);
+    // reject Multi-TID, GCR, and reserved BAR variants with incompatible layouts.
+    let bar_variant = bar_ctrl & 0x001E;
+    if bar_variant != 0x0000 && bar_variant != 0x0004 {
+        return Err(FrameError::UnsupportedSubtype);
+    }
     let tid = ((bar_ctrl >> 12) & 0x0F) as u8;
     let start_seq = u16::from_le_bytes([mpdu[18], mpdu[19]]) >> 4;
     Ok((tid, start_seq))
@@ -1133,6 +1170,21 @@ pub fn parse_sa_query(body: &[u8]) -> Option<(u8, [u8; 2])> {
     }
 }
 
+const fn map_ccmp_mpdu_err(err: CcmpMpduError) -> FrameError {
+    match err {
+        CcmpMpduError::BufferTooSmall => FrameError::BufferTooSmall,
+        CcmpMpduError::InvalidHeader | CcmpMpduError::EncryptedFlagMissing => {
+            FrameError::MalformedHeader
+        }
+        CcmpMpduError::UnsupportedFrame => FrameError::UnsupportedSubtype,
+        CcmpMpduError::MicMismatch => FrameError::InvalidCrcOrMic,
+        CcmpMpduError::InvalidPacketNumber => FrameError::InvalidPacketNumber,
+        CcmpMpduError::InvalidKeyId => FrameError::KeyIdMismatch,
+        CcmpMpduError::InvalidInputLength => FrameError::InvalidPayload,
+        _ => FrameError::CryptoError,
+    }
+}
+
 /// Encrypts a unicast 802.11 Management frame with CCMP-128.
 pub fn encrypt_protected_mgmt_ccmp(
     ptk: &[u8; 16],
@@ -1141,7 +1193,7 @@ pub fn encrypt_protected_mgmt_ccmp(
     plain_body: &[u8],
     out_mpdu: &mut [u8],
 ) -> Result<usize, FrameError> {
-    ccmp_encrypt_mpdu(ptk, 0, pn, hdr, plain_body, out_mpdu).map_err(|_| FrameError::BufferTooSmall)
+    ccmp_encrypt_mpdu(ptk, 0, pn, hdr, plain_body, out_mpdu).map_err(map_ccmp_mpdu_err)
 }
 
 /// Decrypts a CCMP-protected unicast 802.11 Management frame, returning `(body_len, pn)`.
@@ -1150,11 +1202,18 @@ pub fn decrypt_protected_mgmt_ccmp(
     mpdu: &[u8],
     out_body: &mut [u8],
 ) -> Result<(usize, u64), FrameError> {
-    if mpdu.len() < 24 || (mpdu[1] & 0x40) == 0 {
+    if mpdu.len() < 24 || (mpdu[1] & 0x40) == 0 || (mpdu[0] & 0x03) != 0 {
         return Err(FrameError::MalformedHeader);
     }
-    let (body_len, _key_id, pn) =
-        ccmp_decrypt_mpdu(ptk, mpdu, out_body).map_err(|_| FrameError::MalformedHeader)?;
+    if ((mpdu[0] >> 2) & 0x03) != 0 {
+        return Err(FrameError::UnsupportedSubtype);
+    }
+    let (body_len, key_id, pn) =
+        ccmp_decrypt_mpdu(ptk, mpdu, out_body).map_err(map_ccmp_mpdu_err)?;
+    if key_id != 0 {
+        volatile_zeroize(&mut out_body[..body_len]);
+        return Err(FrameError::KeyIdMismatch);
+    }
     Ok((body_len, pn))
 }
 
@@ -1422,6 +1481,9 @@ pub fn parse_tim_ie(ies: &[u8], aid: u16) -> Option<TimStatus> {
             let payload = &ies[pos + 2..end];
             let dtim_count = payload[0];
             let dtim_period = payload[1];
+            if dtim_period == 0 {
+                return None;
+            }
             let bitmap_ctrl = payload[2];
             let bcast_buffered = (bitmap_ctrl & 0x01) != 0;
             let pvb = &payload[3..];
@@ -2578,10 +2640,11 @@ pub fn build_open_auth_resp(
     Ok(TOTAL_LEN)
 }
 
-/// Parses an 802.11 Association Request payload with strict fixed-body and
-/// TLV validation.
-pub fn parse_assoc_req(payload: &[u8]) -> Result<AssocReqInfo<'_>, FrameError> {
-    if payload.len() < 4 {
+fn parse_assoc_req_with_ie_offset(
+    payload: &[u8],
+    ie_offset: usize,
+) -> Result<AssocReqInfo<'_>, FrameError> {
+    if payload.len() < ie_offset {
         return Err(FrameError::InvalidPayload);
     }
     let capability = u16::from_le_bytes([payload[0], payload[1]]);
@@ -2590,7 +2653,7 @@ pub fn parse_assoc_req(payload: &[u8]) -> Result<AssocReqInfo<'_>, FrameError> {
     let mut ssid: Option<&[u8]> = None;
     let mut owe_dh_pubkey: Option<&[u8]> = None;
     let mut rsn_ie: Option<&[u8]> = None;
-    let mut pos = 4usize;
+    let mut pos = ie_offset;
     while pos < payload.len() {
         if pos + 2 > payload.len() {
             return Err(FrameError::InvalidPayload);
@@ -2630,6 +2693,18 @@ pub fn parse_assoc_req(payload: &[u8]) -> Result<AssocReqInfo<'_>, FrameError> {
         owe_dh_pubkey,
         rsn_ie,
     })
+}
+
+/// Parses an 802.11 Association Request payload with strict fixed-body and
+/// TLV validation.
+pub fn parse_assoc_req(payload: &[u8]) -> Result<AssocReqInfo<'_>, FrameError> {
+    parse_assoc_req_with_ie_offset(payload, 4)
+}
+
+/// Parses an 802.11 Reassociation Request payload (10-byte fixed header
+/// followed by IEs including SSID, RSN IE, and optional RFC 8110 OWE DH IE).
+pub fn parse_reassoc_req(payload: &[u8]) -> Result<AssocReqInfo<'_>, FrameError> {
+    parse_assoc_req_with_ie_offset(payload, 10)
 }
 
 /// Parses any 802.11 Authentication frame returning `(auth_alg, auth_seq, status_code, trailing_body)`.
@@ -2762,6 +2837,9 @@ pub fn parse_assoc_resp_owe_dh(mpdu: &[u8]) -> Option<&[u8]> {
     None
 }
 
+const ASSOC_RESP_BASE_LEN: usize =
+    24 + 6 + AP_SUPPORTED_RATES_IE.len() + EXT_SUPPORTED_RATES_IE.len();
+
 /// Builds an Association Response frame with an optional trailing IE (e.g. RFC 8110 OWE DH IE).
 pub fn build_assoc_resp_with_ie(
     da: &[u8; 6],
@@ -2772,11 +2850,34 @@ pub fn build_assoc_resp_with_ie(
     trailing_ie: &[u8],
     out: &mut [u8],
 ) -> Result<usize, FrameError> {
-    let base_len = build_assoc_resp(da, bssid, aid, status_code, seq, out)?;
-    let total = base_len + trailing_ie.len();
+    let total = ASSOC_RESP_BASE_LEN
+        .checked_add(trailing_ie.len())
+        .ok_or(FrameError::BufferTooSmall)?;
     if out.len() < total {
         return Err(FrameError::BufferTooSmall);
     }
+    let base_len = build_assoc_resp(da, bssid, aid, status_code, seq, out)?;
+    out[base_len..total].copy_from_slice(trailing_ie);
+    Ok(total)
+}
+
+/// Builds a Reassociation Response frame with an optional trailing IE (e.g. RFC 8110 OWE DH IE).
+pub fn build_reassoc_resp_with_ie(
+    da: &[u8; 6],
+    bssid: &[u8; 6],
+    aid: u16,
+    status_code: u16,
+    seq: u16,
+    trailing_ie: &[u8],
+    out: &mut [u8],
+) -> Result<usize, FrameError> {
+    let total = ASSOC_RESP_BASE_LEN
+        .checked_add(trailing_ie.len())
+        .ok_or(FrameError::BufferTooSmall)?;
+    if out.len() < total {
+        return Err(FrameError::BufferTooSmall);
+    }
+    let base_len = build_reassoc_resp(da, bssid, aid, status_code, seq, out)?;
     out[base_len..total].copy_from_slice(trailing_ie);
     Ok(total)
 }
@@ -2795,8 +2896,7 @@ fn build_assoc_or_reassoc_resp(
     if status_code == 0 && !(1..=2007).contains(&aid) {
         return Err(FrameError::InvalidPayload);
     }
-    const TOTAL_LEN: usize = 24 + 6 + AP_SUPPORTED_RATES_IE.len() + EXT_SUPPORTED_RATES_IE.len();
-    if out.len() < TOTAL_LEN {
+    if out.len() < ASSOC_RESP_BASE_LEN {
         return Err(FrameError::BufferTooSmall);
     }
 
@@ -4669,5 +4769,180 @@ mod tests {
             info.ht_sec_offset,
             crate::phy_bridge::HtSecondaryOffset::Above
         );
+    }
+
+    #[test]
+    fn test_audit_frames_remediations() {
+        // LOGIC-247: DataKey Debug redacts key bytes and PartialEq compares accurately.
+        let k1 = [0xABu8; 16];
+        let k2 = [0xCDu8; 16];
+        let dk1 = DataKey {
+            key: &k1,
+            key_id: 0,
+        };
+        let dk1_copy = DataKey {
+            key: &k1,
+            key_id: 0,
+        };
+        let dk2 = DataKey {
+            key: &k2,
+            key_id: 0,
+        };
+        assert_eq!(dk1, dk1_copy);
+        assert_ne!(dk1, dk2);
+        struct FmtBuf {
+            buf: [u8; 128],
+            len: usize,
+        }
+        impl fmt::Write for FmtBuf {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                let bytes = s.as_bytes();
+                let n = bytes.len().min(self.buf.len() - self.len);
+                self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+                self.len += n;
+                Ok(())
+            }
+        }
+        let mut fb = FmtBuf {
+            buf: [0u8; 128],
+            len: 0,
+        };
+        let _ = fmt::Write::write_fmt(&mut fb, format_args!("{dk1:?}"));
+        let dbg = core::str::from_utf8(&fb.buf[..fb.len]).expect("utf8");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("171"));
+
+        // LOGIC-142: encrypt/decrypt_protected_mgmt_ccmp error mapping, frame-type and key_id checks.
+        let mut hdr = [0u8; 24];
+        hdr[0] = 0xC0; // Mgmt Deauth
+        hdr[1] = 0x40; // Protected
+        let mut mpdu = [0u8; 96];
+        assert_eq!(
+            encrypt_protected_mgmt_ccmp(&k1, 0, &hdr, &[3, 0], &mut mpdu),
+            Err(FrameError::InvalidPacketNumber)
+        );
+        let enc_len =
+            encrypt_protected_mgmt_ccmp(&k1, 1, &hdr, &[3, 0], &mut mpdu).expect("encrypt mgmt");
+        let mut plain = [0u8; 32];
+        assert_eq!(
+            decrypt_protected_mgmt_ccmp(&k2, &mpdu[..enc_len], &mut plain),
+            Err(FrameError::InvalidCrcOrMic)
+        );
+        // Non-zero key_id rejected with KeyIdMismatch.
+        let mut mpdu_kid1 = [0u8; 96];
+        let kid1_len = ccmp_encrypt_mpdu(&k1, 1, 1, &hdr, &[3, 0], &mut mpdu_kid1).expect("enc");
+        assert_eq!(
+            decrypt_protected_mgmt_ccmp(&k1, &mpdu_kid1[..kid1_len], &mut plain),
+            Err(FrameError::KeyIdMismatch)
+        );
+        // Non-Mgmt frame type rejected with UnsupportedSubtype.
+        let mut data_hdr = hdr;
+        data_hdr[0] = 0x08;
+        let mut data_mpdu = [0u8; 96];
+        let data_len =
+            ccmp_encrypt_mpdu(&k1, 0, 1, &data_hdr, &[3, 0], &mut data_mpdu).expect("enc data");
+        assert_eq!(
+            decrypt_protected_mgmt_ccmp(&k1, &data_mpdu[..data_len], &mut plain),
+            Err(FrameError::UnsupportedSubtype)
+        );
+
+        // LOGIC-249: BlockAck / BAR protocol version & variant checks.
+        let mut ba = [0u8; 28];
+        ba[0] = 0x94; // Control, Subtype 9 (BA), Ver 0
+        ba[16..18].copy_from_slice(&0x0004u16.to_le_bytes()); // Compressed BA
+        assert!(parse_compressed_block_ack(&ba).is_ok());
+        ba[0] = 0x95; // Protocol version 1
+        assert_eq!(
+            parse_compressed_block_ack(&ba),
+            Err(FrameError::MalformedHeader)
+        );
+        ba[0] = 0x94;
+        ba[16..18].copy_from_slice(&0x000Cu16.to_le_bytes()); // GCR BA variant
+        assert_eq!(
+            parse_compressed_block_ack(&ba),
+            Err(FrameError::UnsupportedSubtype)
+        );
+
+        let mut bar = [0u8; 20];
+        bar[0] = 0x84; // Control, Subtype 8 (BAR), Ver 0
+        bar[16..18].copy_from_slice(&0x0004u16.to_le_bytes()); // Compressed BAR
+        assert!(parse_bar(&bar).is_ok());
+        bar[0] = 0x86; // Ver 2
+        assert_eq!(parse_bar(&bar), Err(FrameError::MalformedHeader));
+        bar[0] = 0x84;
+        bar[16..18].copy_from_slice(&0x0006u16.to_le_bytes()); // Multi-TID BAR
+        assert_eq!(parse_bar(&bar), Err(FrameError::UnsupportedSubtype));
+
+        // LOGIC-250: parse_tim_ie rejects dtim_period == 0.
+        let zero_dtim = [5u8, 4, 0, 0, 0, 0];
+        assert_eq!(parse_tim_ie(&zero_dtim, 1), None);
+
+        // LOGIC-251: build_assoc_resp_with_ie does not mutate `out` on BufferTooSmall.
+        let da = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+        let mut short_out = [0x5Au8; ASSOC_RESP_BASE_LEN + 2];
+        assert_eq!(
+            build_assoc_resp_with_ie(&da, &bssid, 1, 0, 1, &[0xDD, 2, 1, 2], &mut short_out),
+            Err(FrameError::BufferTooSmall)
+        );
+        assert!(short_out.iter().all(|&b| b == 0x5A));
+
+        // LOGIC-037: parse_reassoc_req preserves RSN IE and OWE DH IE.
+        let mut reassoc_payload = [0u8; 96];
+        let mut pos = 10usize;
+        reassoc_payload[pos] = 0; // SSID
+        reassoc_payload[pos + 1] = 4;
+        reassoc_payload[pos + 2..pos + 6].copy_from_slice(b"Test");
+        pos += 6;
+        reassoc_payload[pos] = 48; // RSN IE
+        reassoc_payload[pos + 1] = 4;
+        reassoc_payload[pos + 2..pos + 6].copy_from_slice(&[1, 0, 0, 0]);
+        pos += 6;
+        let dh_len = esp32_wpa2::ie::build_owe_dh_ie(
+            SAE_GROUP_P256,
+            &[0x11u8; 32],
+            &mut reassoc_payload[pos..],
+        )
+        .expect("owe dh");
+        pos += dh_len;
+        let parsed = parse_reassoc_req(&reassoc_payload[..pos]).expect("parse reassoc");
+        assert_eq!(parsed.ssid, b"Test");
+        assert_eq!(parsed.rsn_ie, Some(&[48, 4, 1, 0, 0, 0][..]));
+        assert_eq!(parsed.owe_dh_pubkey, Some(&[0x11u8; 32][..]));
+
+        // LOGIC-248: first-wins for duplicate HT Op (Tag 61) and RSNXE (Tag 244).
+        let mut bcn = [0u8; 256];
+        let mut b_len = build_beacon_with_tim(
+            &bssid,
+            b"FirstWins",
+            6,
+            100,
+            1000,
+            1,
+            0,
+            2,
+            false,
+            0,
+            &mut bcn,
+        )
+        .expect("bcn");
+        // First HT Op: ch=6, Above (1) + 40MHz (4) = 5
+        bcn[b_len..b_len + 4].copy_from_slice(&[61, 2, 6, 0x05]);
+        b_len += 4;
+        // Duplicate HT Op: ch=11, Below (3)
+        bcn[b_len..b_len + 4].copy_from_slice(&[61, 2, 11, 0x03]);
+        b_len += 4;
+        // First RSNXE: H2E set
+        bcn[b_len..b_len + 3].copy_from_slice(&[244, 1, RSNXE_CAPA_SAE_H2E]);
+        b_len += 3;
+        // Duplicate RSNXE: H2E clear
+        bcn[b_len..b_len + 3].copy_from_slice(&[244, 1, 0x00]);
+        b_len += 3;
+        let binfo = parse_beacon_or_probe_resp(&bcn[..b_len], -40).expect("parse bcn");
+        assert_eq!(
+            binfo.ht_sec_offset,
+            crate::phy_bridge::HtSecondaryOffset::Above
+        );
+        assert!(binfo.has_h2e);
     }
 }

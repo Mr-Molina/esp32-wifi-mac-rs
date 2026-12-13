@@ -81,8 +81,7 @@ fn ccm_init_cbc_mac(
         for (xb, ab) in x.iter_mut().zip(aad_block.iter()) {
             *xb ^= *ab;
         }
-        let in_blk = x;
-        aes.encrypt_block(&in_blk, &mut x);
+        aes.encrypt_block_in_place(&mut x);
 
         let mut offset = to_copy;
         while offset < aad.len() {
@@ -90,8 +89,7 @@ fn ccm_init_cbc_mac(
             for (xb, &ab) in x[..chunk].iter_mut().zip(&aad[offset..offset + chunk]) {
                 *xb ^= ab;
             }
-            let in_blk = x;
-            aes.encrypt_block(&in_blk, &mut x);
+            aes.encrypt_block_in_place(&mut x);
             offset += chunk;
         }
         zeroize_bytes(&mut aad_block);
@@ -179,15 +177,13 @@ pub fn aes_ccm_ae_split_with_key(
             slice = &slice[chunk..];
 
             if blk_pos == 16 {
-                let in_blk = x;
-                aes.encrypt_block(&in_blk, &mut x);
+                aes.encrypt_block_in_place(&mut x);
                 blk_pos = 0;
             }
         }
     }
     if blk_pos > 0 {
-        let in_blk = x;
-        aes.encrypt_block(&in_blk, &mut x);
+        aes.encrypt_block_in_place(&mut x);
     }
 
     // Encrypt authentication tag
@@ -303,8 +299,7 @@ pub fn aes_ccm_ad_with_key(
             *dst = pt;
             *xb ^= pt;
         }
-        let in_blk = x;
-        aes.encrypt_block(&in_blk, &mut x);
+        aes.encrypt_block_in_place(&mut x);
     }
 
     a[14..16].copy_from_slice(&0u16.to_be_bytes());
@@ -544,7 +539,13 @@ pub fn ccmp_encrypt_frame(
         pn[1], // PN4
         pn[0], // PN5
     ];
-    let (mut aad, aad_len, mut nonce) = ccmp_aad_nonce(&frame[..hdrlen], &iv)?;
+    let meta = parse_hdr_meta(&frame[..hdrlen], true).map_err(map_mpdu_to_ccm_error)?;
+    if meta.hdr_len != hdrlen {
+        return Err(CcmError::InvalidHeader);
+    }
+    let pn_u64 = ccmp_pn_from_iv(&iv);
+    let (mut aad, aad_len, mut nonce) =
+        build_aad_and_nonce_from_meta(&frame[..hdrlen], meta, pn_u64);
     if aad_len > MAX_CCM_AAD_LEN {
         zeroize_bytes(&mut aad);
         zeroize_bytes(&mut nonce);
@@ -559,8 +560,7 @@ pub fn ccmp_encrypt_frame(
         for (xb, &pb) in x[..blk.len()].iter_mut().zip(blk.iter()) {
             *xb ^= pb;
         }
-        let in_blk = x;
-        aes.encrypt_block(&in_blk, &mut x);
+        aes.encrypt_block_in_place(&mut x);
     }
 
     // CTR encrypt in reverse block order directly from `frame[hdrlen..len]`
@@ -1804,5 +1804,19 @@ mod tests {
         assert_eq!(rx_key_id, key_id);
         assert_eq!(rx_pn, pn);
         assert_eq!(dec_plain, plaintext);
+    }
+
+    #[test]
+    fn test_ccmp_encrypt_frame_rejects_mismatched_hdrlen() {
+        let tk = [0x11u8; 16];
+        let mut frame = [0u8; 64];
+        // Non-QoS Data frame has a 24-byte MAC header.
+        frame[0] = 0x08;
+        frame[1] = 0x01;
+        // Supplying hdrlen = 26 (> parsed 24) must be rejected.
+        assert_eq!(
+            ccmp_encrypt_frame(&tk, &mut frame, 32, 26, &[0, 0, 0, 0, 0, 1], 0),
+            Err(CcmError::InvalidHeader)
+        );
     }
 }

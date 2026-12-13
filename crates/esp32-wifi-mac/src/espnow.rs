@@ -6,12 +6,24 @@
 //! frame parsing/building (`OUI 18:FE:34`, type `4`), [`EspNowRecvCallback`] +
 //! bounded RX ring dispatch, and wake-window duty cycling.
 
+use core::fmt;
+
 use esp32_wpa2::crypto::aes::Aes128Key;
 use esp32_wpa2::crypto::ccm::{aes_ccm_ae, ccmp_aad_nonce, ccmp_decrypt_frame};
 
 use crate::ba_reorder::CcmpReplayWindow64;
+use crate::frames_80211::{volatile_zeroize, MAX_CCMP_PN};
 use crate::lmac_mmio::VifId;
 use crate::regs::WifiPhyRate;
+
+/// Stack buffer wrapper that scrubs its bytes with volatile writes on drop.
+struct ZeroizeBytes<const N: usize>([u8; N]);
+
+impl<const N: usize> Drop for ZeroizeBytes<N> {
+    fn drop(&mut self) {
+        volatile_zeroize(&mut self.0);
+    }
+}
 
 /// Default maximum number of ESP-NOW peers supported by [`EspNowManager`].
 pub const ESPNOW_MAX_PEERS: usize = 20;
@@ -72,7 +84,7 @@ pub type EspNowRecvCallback = fn(src_mac: [u8; 6], data: &[u8], rssi: i8);
 pub type EspNowSendCallback = fn(dst_mac: [u8; 6], status: EspNowSendStatus);
 
 /// Peer configuration entry stored in [`EspNowManager`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EspNowPeer {
     /// Peer 6-byte MAC address.
     pub mac: [u8; 6],
@@ -84,6 +96,26 @@ pub struct EspNowPeer {
     pub lmk: Option<[u8; 16]>,
     /// PHY transmission rate for frames sent to this peer.
     pub rate: WifiPhyRate,
+}
+
+impl fmt::Debug for EspNowPeer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EspNowPeer")
+            .field("mac", &self.mac)
+            .field("channel", &self.channel)
+            .field("ifidx", &self.ifidx)
+            .field("lmk", &self.lmk.as_ref().map(|_| "<redacted>"))
+            .field("rate", &self.rate)
+            .finish()
+    }
+}
+
+impl Drop for EspNowPeer {
+    fn drop(&mut self) {
+        if let Some(ref mut lmk) = self.lmk {
+            volatile_zeroize(lmk);
+        }
+    }
 }
 
 /// Errors returned by [`EspNowManager`] operations.
@@ -129,6 +161,16 @@ pub struct EspNowRxPacket {
 }
 
 impl EspNowRxPacket {
+    const fn empty() -> Self {
+        Self {
+            src_mac: [0u8; 6],
+            rssi: 0,
+            version: EspNowVersion::V1,
+            len: 0,
+            data: [0u8; ESPNOW_MAX_DATA_LEN_V2],
+        }
+    }
+
     /// Returns the valid payload slice.
     #[must_use]
     pub fn payload(&self) -> &[u8] {
@@ -213,12 +255,33 @@ impl EspNowWakeWindow {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
 struct PeerEntry {
     peer: EspNowPeer,
     effective_key: Option<[u8; 16]>,
     tx_pn: u64,
     rx_replay: CcmpReplayWindow64,
+}
+
+impl fmt::Debug for PeerEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerEntry")
+            .field("peer", &self.peer)
+            .field(
+                "effective_key",
+                &self.effective_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("tx_pn", &self.tx_pn)
+            .field("rx_replay", &self.rx_replay)
+            .finish()
+    }
+}
+
+impl Drop for PeerEntry {
+    fn drop(&mut self) {
+        if let Some(ref mut key) = self.effective_key {
+            volatile_zeroize(key);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -231,6 +294,19 @@ struct PendingEspNowTx {
     frame: [u8; ESPNOW_MAX_MPDU_LEN],
 }
 
+impl PendingEspNowTx {
+    const fn empty() -> Self {
+        Self {
+            dst_mac: [0u8; 6],
+            rate: WifiPhyRate::Rate6m,
+            wait_ack: false,
+            retries_left: 0,
+            len: 0,
+            frame: [0u8; ESPNOW_MAX_MPDU_LEN],
+        }
+    }
+}
+
 /// Manages ESP-NOW peers, PMK/LMK CCMP-128 encryption, unicast ACK/retry,
 /// RX/TX callbacks, and wake-window duty cycling.
 pub struct EspNowManager<const MAX_PEERS: usize = ESPNOW_MAX_PEERS> {
@@ -239,12 +315,31 @@ pub struct EspNowManager<const MAX_PEERS: usize = ESPNOW_MAX_PEERS> {
     tx_seq: u16,
     recv_cb: Option<EspNowRecvCallback>,
     send_cb: Option<EspNowSendCallback>,
-    rx_ring: [Option<EspNowRxPacket>; ESPNOW_RX_RING_CAP],
+    rx_ring: [EspNowRxPacket; ESPNOW_RX_RING_CAP],
     rx_head: usize,
     rx_tail: usize,
     rx_count: usize,
-    pending_tx: Option<PendingEspNowTx>,
+    pending_tx_active: bool,
+    pending_tx: PendingEspNowTx,
     wake_window: EspNowWakeWindow,
+}
+
+impl<const MAX_PEERS: usize> Drop for EspNowManager<MAX_PEERS> {
+    fn drop(&mut self) {
+        volatile_zeroize(&mut self.pmk);
+        for entry in self.peers.iter_mut().flatten() {
+            if let Some(ref mut key) = entry.effective_key {
+                volatile_zeroize(key);
+            }
+            if let Some(ref mut lmk) = entry.peer.lmk {
+                volatile_zeroize(lmk);
+            }
+        }
+        for pkt in &mut self.rx_ring {
+            volatile_zeroize(&mut pkt.data);
+        }
+        volatile_zeroize(&mut self.pending_tx.frame);
+    }
 }
 
 impl<const MAX_PEERS: usize> Default for EspNowManager<MAX_PEERS> {
@@ -259,15 +354,16 @@ impl<const MAX_PEERS: usize> EspNowManager<MAX_PEERS> {
     pub const fn new() -> Self {
         Self {
             pmk: [0u8; 16],
-            peers: [None; MAX_PEERS],
+            peers: [const { None }; MAX_PEERS],
             tx_seq: 0,
             recv_cb: None,
             send_cb: None,
-            rx_ring: [None; ESPNOW_RX_RING_CAP],
+            rx_ring: [EspNowRxPacket::empty(); ESPNOW_RX_RING_CAP],
             rx_head: 0,
             rx_tail: 0,
             rx_count: 0,
-            pending_tx: None,
+            pending_tx_active: false,
+            pending_tx: PendingEspNowTx::empty(),
             wake_window: EspNowWakeWindow {
                 interval_ms: 0,
                 window_ms: 0,
@@ -278,10 +374,28 @@ impl<const MAX_PEERS: usize> EspNowManager<MAX_PEERS> {
     }
 
     /// Sets the 16-byte Primary Master Key (PMK) and refreshes all peer LMK keys.
+    ///
+    /// When the PMK changes, old key material is volatile-zeroized and encrypted
+    /// peers reset their `tx_pn` and `rx_replay` state.
     pub fn set_pmk(&mut self, pmk: [u8; 16]) {
+        if self.pmk == pmk {
+            return;
+        }
+        volatile_zeroize(&mut self.pmk);
         self.pmk = pmk;
         for entry in self.peers.iter_mut().flatten() {
-            entry.effective_key = entry.peer.lmk.map(|lmk| derive_lmk_key(&self.pmk, &lmk));
+            if let Some(ref mut old_key) = entry.effective_key {
+                volatile_zeroize(old_key);
+            }
+            entry.effective_key = entry
+                .peer
+                .lmk
+                .as_ref()
+                .map(|lmk| derive_lmk_key(&self.pmk, lmk));
+            if entry.effective_key.is_some() {
+                entry.tx_pn = 1;
+                entry.rx_replay.reset();
+            }
         }
     }
 
@@ -295,11 +409,13 @@ impl<const MAX_PEERS: usize> EspNowManager<MAX_PEERS> {
     ///
     /// # Errors
     ///
-    /// Returns [`EspNowError::InvalidMac`] for an all-zero MAC,
+    /// Returns [`EspNowError::InvalidMac`] for an all-zero MAC or a
+    /// multicast/broadcast peer configured with an LMK,
     /// [`EspNowError::PeerAlreadyExists`] if already registered, or
     /// [`EspNowError::PeerTableFull`] when `MAX_PEERS` is reached.
     pub fn add_peer(&mut self, peer: EspNowPeer) -> Result<(), EspNowError> {
-        if peer.mac == [0u8; 6] {
+        let is_multicast = (peer.mac[0] & 0x01) != 0;
+        if peer.mac == [0u8; 6] || (is_multicast && peer.lmk.is_some()) {
             return Err(EspNowError::InvalidMac);
         }
         if self.find_peer_index(&peer.mac).is_some() {
@@ -310,7 +426,7 @@ impl<const MAX_PEERS: usize> EspNowManager<MAX_PEERS> {
             .iter_mut()
             .find(|entry| entry.is_none())
             .ok_or(EspNowError::PeerTableFull)?;
-        let effective_key = peer.lmk.map(|lmk| derive_lmk_key(&self.pmk, &lmk));
+        let effective_key = peer.lmk.as_ref().map(|lmk| derive_lmk_key(&self.pmk, lmk));
         *slot = Some(PeerEntry {
             peer,
             effective_key,
@@ -326,17 +442,33 @@ impl<const MAX_PEERS: usize> EspNowManager<MAX_PEERS> {
     ///
     /// # Errors
     ///
-    /// Returns [`EspNowError::PeerNotFound`] if the peer MAC is not registered.
+    /// Returns [`EspNowError::InvalidMac`] if a multicast/broadcast peer is
+    /// configured with an LMK, or [`EspNowError::PeerNotFound`] if the peer MAC
+    /// is not registered.
     pub fn mod_peer(&mut self, peer: EspNowPeer) -> Result<(), EspNowError> {
+        let is_multicast = (peer.mac[0] & 0x01) != 0;
+        if is_multicast && peer.lmk.is_some() {
+            return Err(EspNowError::InvalidMac);
+        }
         let idx = self
             .find_peer_index(&peer.mac)
             .ok_or(EspNowError::PeerNotFound)?;
-        let pmk = self.pmk;
+        let pmk = ZeroizeBytes(self.pmk);
         if let Some(entry) = self.peers[idx].as_mut() {
             let lmk_changed = entry.peer.lmk != peer.lmk;
+            if let Some(ref mut old_lmk) = entry.peer.lmk {
+                volatile_zeroize(old_lmk);
+            }
             entry.peer = peer;
             if lmk_changed {
-                entry.effective_key = peer.lmk.map(|lmk| derive_lmk_key(&pmk, &lmk));
+                if let Some(ref mut old_key) = entry.effective_key {
+                    volatile_zeroize(old_key);
+                }
+                entry.effective_key = entry
+                    .peer
+                    .lmk
+                    .as_ref()
+                    .map(|lmk| derive_lmk_key(&pmk.0, lmk));
                 entry.tx_pn = 1;
                 entry.rx_replay.reset();
             }
@@ -353,6 +485,14 @@ impl<const MAX_PEERS: usize> EspNowManager<MAX_PEERS> {
         let idx = self
             .find_peer_index(&mac)
             .ok_or(EspNowError::PeerNotFound)?;
+        if let Some(ref mut entry) = self.peers[idx] {
+            if let Some(ref mut key) = entry.effective_key {
+                volatile_zeroize(key);
+            }
+            if let Some(ref mut lmk) = entry.peer.lmk {
+                volatile_zeroize(lmk);
+            }
+        }
         self.peers[idx] = None;
         Ok(())
     }
@@ -417,30 +557,35 @@ impl<const MAX_PEERS: usize> EspNowManager<MAX_PEERS> {
         let is_multicast = (dst_mac[0] & 0x01) != 0;
         let wait_ack = !is_multicast;
 
-        let (rate, crypto_params) = if is_multicast {
-            let rate = self
-                .find_peer_index(&dst_mac)
-                .and_then(|i| self.peers[i].as_ref().map(|e| e.peer.rate))
-                .unwrap_or(WifiPhyRate::Rate6m);
-            (rate, None)
+        let (rate, peer_idx, crypto_params) = if is_multicast {
+            if let Some(i) = self.find_peer_index(&dst_mac) {
+                let entry = self.peers[i].as_ref().ok_or(EspNowError::PeerNotFound)?;
+                if entry.effective_key.is_some() || entry.peer.lmk.is_some() {
+                    return Err(EspNowError::CryptoError);
+                }
+                (entry.peer.rate, None, None)
+            } else {
+                (WifiPhyRate::Rate6m, None, None)
+            }
         } else {
             let idx = self
                 .find_peer_index(&dst_mac)
                 .ok_or(EspNowError::PeerNotFound)?;
-            let entry = self.peers[idx].as_mut().ok_or(EspNowError::PeerNotFound)?;
+            let entry = self.peers[idx].as_ref().ok_or(EspNowError::PeerNotFound)?;
             let rate = entry.peer.rate;
             let crypto = if let Some(key) = entry.effective_key {
                 let pn = entry.tx_pn;
-                entry.tx_pn = entry.tx_pn.saturating_add(1);
-                Some((key, pn))
+                if pn == 0 || pn > MAX_CCMP_PN {
+                    return Err(EspNowError::CryptoError);
+                }
+                Some((ZeroizeBytes(key), pn))
             } else {
                 None
             };
-            (rate, crypto)
+            (rate, Some(idx), crypto)
         };
 
         let seq = self.tx_seq & 0x0FFF;
-        self.tx_seq = self.tx_seq.wrapping_add(1) & 0x0FFF;
 
         let mpdu_len = if let Some((key, pn)) = crypto_params {
             let total_len =
@@ -452,9 +597,9 @@ impl<const MAX_PEERS: usize> EspNowManager<MAX_PEERS> {
             let iv = encode_ccmp_iv(pn);
             out[MAC_HDR_LEN..MAC_HDR_LEN + CCMP_HDR_LEN].copy_from_slice(&iv);
 
-            let mut plain_buf = [0u8; ACTION_BODY_HDR_LEN + ESPNOW_MAX_DATA_LEN_V2];
+            let mut plain_buf = ZeroizeBytes([0u8; ACTION_BODY_HDR_LEN + ESPNOW_MAX_DATA_LEN_V2]);
             let body_len = ACTION_BODY_HDR_LEN + payload.len();
-            write_espnow_action_body(&mut plain_buf[..body_len], version, payload);
+            write_espnow_action_body(&mut plain_buf.0[..body_len], version, payload);
 
             let (aad, aad_len, mut nonce) =
                 ccmp_aad_nonce(&out[..MAC_HDR_LEN], &iv).map_err(|_| EspNowError::CryptoError)?;
@@ -462,19 +607,23 @@ impl<const MAX_PEERS: usize> EspNowManager<MAX_PEERS> {
             nonce[0] = 0;
 
             let ct_start = MAC_HDR_LEN + CCMP_HDR_LEN;
-            let mic_start = ct_start + body_len;
             let (ct_out, rest) = out[ct_start..total_len].split_at_mut(body_len);
-            let _ = mic_start;
             aes_ccm_ae(
-                &key,
+                &key.0,
                 &nonce,
                 CCMP_MIC_LEN,
-                &plain_buf[..body_len],
+                &plain_buf.0[..body_len],
                 &aad[..aad_len],
                 ct_out,
                 rest,
             )
             .map_err(|_| EspNowError::CryptoError)?;
+
+            if let Some(idx) = peer_idx {
+                if let Some(entry) = self.peers[idx].as_mut() {
+                    entry.tx_pn = pn.saturating_add(1);
+                }
+            }
             total_len
         } else {
             let total_len = MAC_HDR_LEN + ACTION_BODY_HDR_LEN + payload.len();
@@ -486,10 +635,52 @@ impl<const MAX_PEERS: usize> EspNowManager<MAX_PEERS> {
             total_len
         };
 
+        self.tx_seq = seq.wrapping_add(1) & 0x0FFF;
         Ok((mpdu_len, rate, wait_ack))
     }
 
+    /// Records an outbound ESP-NOW frame for ACK/retry tracking in place,
+    /// validating length and notifying the send callback if a prior frame is superseded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EspNowError::InvalidPayloadLength`] if `frame.len() > ESPNOW_MAX_MPDU_LEN`.
+    pub fn try_stage_pending_tx(
+        &mut self,
+        dst_mac: [u8; 6],
+        rate: WifiPhyRate,
+        wait_ack: bool,
+        frame: &[u8],
+    ) -> Result<(), EspNowError> {
+        if frame.len() > ESPNOW_MAX_MPDU_LEN {
+            return Err(EspNowError::InvalidPayloadLength);
+        }
+        if self.pending_tx_active {
+            let prev_dst = self.pending_tx.dst_mac;
+            self.pending_tx_active = false;
+            if let Some(cb) = self.send_cb {
+                cb(prev_dst, EspNowSendStatus::Fail);
+            }
+        }
+        self.pending_tx.dst_mac = dst_mac;
+        self.pending_tx.rate = rate;
+        self.pending_tx.wait_ack = wait_ack;
+        self.pending_tx.retries_left = if wait_ack {
+            ESPNOW_DEFAULT_MAX_RETRIES
+        } else {
+            0
+        };
+        self.pending_tx.len = frame.len();
+        self.pending_tx.frame[..frame.len()].copy_from_slice(frame);
+        self.pending_tx_active = true;
+        Ok(())
+    }
+
     /// Records an outbound ESP-NOW frame for ACK/retry tracking.
+    ///
+    /// Rejects oversized frames without truncating (reporting [`EspNowSendStatus::Fail`]
+    /// to [`EspNowSendCallback`] if registered) and reports failure for any superseded
+    /// pending frame.
     pub fn stage_pending_tx(
         &mut self,
         dst_mac: [u8; 6],
@@ -497,60 +688,65 @@ impl<const MAX_PEERS: usize> EspNowManager<MAX_PEERS> {
         wait_ack: bool,
         frame: &[u8],
     ) {
-        let len = frame.len().min(ESPNOW_MAX_MPDU_LEN);
-        let mut buf = [0u8; ESPNOW_MAX_MPDU_LEN];
-        buf[..len].copy_from_slice(&frame[..len]);
-        self.pending_tx = Some(PendingEspNowTx {
-            dst_mac,
-            rate,
-            wait_ack,
-            retries_left: if wait_ack {
-                ESPNOW_DEFAULT_MAX_RETRIES
-            } else {
-                0
-            },
-            len,
-            frame: buf,
-        });
+        if self
+            .try_stage_pending_tx(dst_mac, rate, wait_ack, frame)
+            .is_err()
+        {
+            if let Some(cb) = self.send_cb {
+                cb(dst_mac, EspNowSendStatus::Fail);
+            }
+        }
     }
 
     /// Returns whether an outbound ESP-NOW frame is currently awaiting completion/ACK.
     #[must_use]
     pub const fn has_pending_tx(&self) -> bool {
-        self.pending_tx.is_some()
+        self.pending_tx_active
     }
 
     /// Returns the buffered frame slice for a pending retry transmission.
     #[must_use]
     pub fn pending_tx_frame(&self) -> Option<&[u8]> {
-        self.pending_tx.as_ref().map(|p| &p.frame[..p.len])
+        if self.pending_tx_active {
+            Some(&self.pending_tx.frame[..self.pending_tx.len])
+        } else {
+            None
+        }
     }
 
     /// Handles TX completion for the staged ESP-NOW frame, returning whether
     /// to retry or invoking [`EspNowSendCallback`] with [`EspNowSendStatus`].
     pub fn on_tx_complete(&mut self, ack_ok: bool) -> EspNowTxCompleteAction {
-        let Some(mut pending) = self.pending_tx.take() else {
+        if !self.pending_tx_active {
             return EspNowTxCompleteAction::Done;
-        };
+        }
 
-        if ack_ok || !pending.wait_ack {
+        if ack_ok || !self.pending_tx.wait_ack {
+            let dst_mac = self.pending_tx.dst_mac;
+            self.pending_tx_active = false;
             if let Some(cb) = self.send_cb {
-                cb(pending.dst_mac, EspNowSendStatus::Success);
+                cb(dst_mac, EspNowSendStatus::Success);
             }
             return EspNowTxCompleteAction::Done;
         }
 
-        if pending.retries_left > 0 {
-            pending.retries_left -= 1;
-            let dst_mac = pending.dst_mac;
-            let rate = pending.rate;
-            let len = pending.len;
-            self.pending_tx = Some(pending);
-            return EspNowTxCompleteAction::Retry { dst_mac, rate, len };
+        if self.pending_tx.retries_left > 0 {
+            self.pending_tx.retries_left -= 1;
+            if self.pending_tx.len >= 2 {
+                // Set IEEE 802.11 FC Retry bit (CCMP AAD masks it so MIC stays valid).
+                self.pending_tx.frame[1] |= 0x08;
+            }
+            return EspNowTxCompleteAction::Retry {
+                dst_mac: self.pending_tx.dst_mac,
+                rate: self.pending_tx.rate,
+                len: self.pending_tx.len,
+            };
         }
 
+        let dst_mac = self.pending_tx.dst_mac;
+        self.pending_tx_active = false;
         if let Some(cb) = self.send_cb {
-            cb(pending.dst_mac, EspNowSendStatus::Fail);
+            cb(dst_mac, EspNowSendStatus::Fail);
         }
         EspNowTxCompleteAction::Done
     }
@@ -570,8 +766,14 @@ impl<const MAX_PEERS: usize> EspNowManager<MAX_PEERS> {
         if mpdu.len() < MAC_HDR_LEN {
             return Ok(false);
         }
-        // Must be Management Action frame (FC[0] & 0xFC == 0xD0).
-        if (mpdu[0] & 0xFC) != 0xD0 {
+        // Validate 802.11 Management Action header invariants:
+        // Protocol Version == 0, Type=Mgmt / Subtype=Action (0xD0),
+        // ToDS=0, FromDS=0, MoreFrag=0, Order/+HTC=0, FragNum=0.
+        if (mpdu[0] & 0x03) != 0
+            || (mpdu[0] & 0xFC) != 0xD0
+            || (mpdu[1] & 0x87) != 0
+            || (mpdu[22] & 0x0F) != 0
+        {
             return Ok(false);
         }
 
@@ -580,21 +782,25 @@ impl<const MAX_PEERS: usize> EspNowManager<MAX_PEERS> {
         let protected = (mpdu[1] & 0x40) != 0;
 
         if protected {
+            // Pass through protected Management Action frames (e.g. 802.11w MFP)
+            // whose transmitter is not a registered encrypted ESP-NOW peer.
+            let Some(idx) = self.find_peer_index(&src_mac) else {
+                return Ok(false);
+            };
+            let Some(raw_key) = self.peers[idx].as_ref().and_then(|e| e.effective_key) else {
+                return Ok(false);
+            };
+            let key = ZeroizeBytes(raw_key);
+
             let data = &mpdu[MAC_HDR_LEN..];
             if data.len() < CCMP_HDR_LEN + ACTION_BODY_HDR_LEN + CCMP_MIC_LEN {
                 return Err(EspNowError::MalformedFrame);
             }
-            let idx = self
-                .find_peer_index(&src_mac)
-                .ok_or(EspNowError::NotEncryptedPeer)?;
-            let key = self.peers[idx]
-                .as_ref()
-                .and_then(|e| e.effective_key)
-                .ok_or(EspNowError::NotEncryptedPeer)?;
 
-            let mut plain = [0u8; ACTION_BODY_HDR_LEN + ESPNOW_MAX_DATA_LEN_V2];
-            let plain_len = ccmp_decrypt_frame(&key, &mpdu[..MAC_HDR_LEN], data, &mut plain, true)
-                .map_err(|_| EspNowError::CryptoError)?;
+            let mut plain = ZeroizeBytes([0u8; ACTION_BODY_HDR_LEN + ESPNOW_MAX_DATA_LEN_V2]);
+            let plain_len =
+                ccmp_decrypt_frame(&key.0, &mpdu[..MAC_HDR_LEN], data, &mut plain.0, true)
+                    .map_err(|_| EspNowError::CryptoError)?;
 
             let pn = decode_ccmp_pn(data);
             let entry = self.peers[idx].as_mut().ok_or(EspNowError::PeerNotFound)?;
@@ -602,7 +808,7 @@ impl<const MAX_PEERS: usize> EspNowManager<MAX_PEERS> {
                 return Err(EspNowError::ReplayDetected);
             }
 
-            let (version, payload) = parse_espnow_action_body(&plain[..plain_len])?;
+            let (version, payload) = parse_espnow_action_body(&plain.0[..plain_len])?;
             self.deliver_rx(src_mac, rssi, version, payload);
             Ok(true)
         } else {
@@ -630,10 +836,11 @@ impl<const MAX_PEERS: usize> EspNowManager<MAX_PEERS> {
         if self.rx_count == 0 {
             return None;
         }
-        let pkt = self.rx_ring[self.rx_head].take();
+        let pkt = self.rx_ring[self.rx_head];
+        self.rx_ring[self.rx_head].len = 0;
         self.rx_head = (self.rx_head + 1) % ESPNOW_RX_RING_CAP;
         self.rx_count -= 1;
-        pkt
+        Some(pkt)
     }
 
     /// Returns the number of queued RX packets waiting in the bounded ring.
@@ -647,15 +854,12 @@ impl<const MAX_PEERS: usize> EspNowManager<MAX_PEERS> {
             cb(src_mac, payload, rssi);
         }
         if self.rx_count < ESPNOW_RX_RING_CAP {
-            let mut pkt = EspNowRxPacket {
-                src_mac,
-                rssi,
-                version,
-                len: payload.len() as u16,
-                data: [0u8; ESPNOW_MAX_DATA_LEN_V2],
-            };
-            pkt.data[..payload.len()].copy_from_slice(payload);
-            self.rx_ring[self.rx_tail] = Some(pkt);
+            let slot = &mut self.rx_ring[self.rx_tail];
+            slot.src_mac = src_mac;
+            slot.rssi = rssi;
+            slot.version = version;
+            slot.len = payload.len() as u16;
+            slot.data[..payload.len()].copy_from_slice(payload);
             self.rx_tail = (self.rx_tail + 1) % ESPNOW_RX_RING_CAP;
             self.rx_count += 1;
         }
@@ -927,34 +1131,37 @@ mod tests {
     fn test_espnow_peer_table_and_wake_window() {
         let mut mgr: EspNowManager<2> = EspNowManager::new();
         let p1 = EspNowPeer {
-            mac: [1, 2, 3, 4, 5, 6],
+            mac: [0x02, 2, 3, 4, 5, 6],
             channel: 1,
             ifidx: VifId::Sta,
             lmk: None,
             rate: WifiPhyRate::Rate6m,
         };
         let p2 = EspNowPeer {
-            mac: [1, 2, 3, 4, 5, 7],
+            mac: [0x02, 2, 3, 4, 5, 7],
             channel: 1,
             ifidx: VifId::Ap,
             lmk: Some([0xAA; 16]),
             rate: WifiPhyRate::Rate11mL,
         };
         let p3 = EspNowPeer {
-            mac: [1, 2, 3, 4, 5, 8],
+            mac: [0x02, 2, 3, 4, 5, 8],
             channel: 1,
             ifidx: VifId::Sta,
             lmk: None,
             rate: WifiPhyRate::Rate6m,
         };
 
-        assert_eq!(mgr.add_peer(p1), Ok(()));
-        assert_eq!(mgr.add_peer(p1), Err(EspNowError::PeerAlreadyExists));
-        assert_eq!(mgr.add_peer(p2), Ok(()));
-        assert_eq!(mgr.add_peer(p3), Err(EspNowError::PeerTableFull));
+        assert_eq!(mgr.add_peer(p1.clone()), Ok(()));
+        assert_eq!(
+            mgr.add_peer(p1.clone()),
+            Err(EspNowError::PeerAlreadyExists)
+        );
+        assert_eq!(mgr.add_peer(p2.clone()), Ok(()));
+        assert_eq!(mgr.add_peer(p3.clone()), Err(EspNowError::PeerTableFull));
         assert_eq!(mgr.peer_count(), 2);
 
-        let mut p2_mod = p2;
+        let mut p2_mod = p2.clone();
         p2_mod.channel = 11;
         assert_eq!(mgr.mod_peer(p2_mod), Ok(()));
         assert_eq!(mgr.get_peer(p2.mac).map(|p| p.channel), Some(11));
@@ -969,5 +1176,131 @@ mod tests {
         assert!(!mgr.is_wake_window_active(20));
         assert!(!mgr.is_wake_window_active(99));
         assert!(mgr.is_wake_window_active(100));
+    }
+
+    #[test]
+    fn test_espnow_pn_ceiling_redaction_pmk_rotation_and_retry_bit() {
+        let mac_a = [0x02, 0x0A, 0xC4, 0x11, 0x22, 0x33];
+        let mac_b = [0x02, 0x0A, 0xC4, 0x44, 0x55, 0x66];
+        let pmk1 = [0x11u8; 16];
+        let pmk2 = [0x22u8; 16];
+        let lmk = [0x33u8; 16];
+
+        // Multicast peer with LMK must be rejected.
+        let mut mgr_a: EspNowManager<4> = EspNowManager::new();
+        assert_eq!(
+            mgr_a.add_peer(EspNowPeer {
+                mac: [0xFF; 6],
+                channel: 1,
+                ifidx: VifId::Sta,
+                lmk: Some(lmk),
+                rate: WifiPhyRate::Rate6m,
+            }),
+            Err(EspNowError::InvalidMac)
+        );
+
+        let peer_b = EspNowPeer {
+            mac: mac_b,
+            channel: 1,
+            ifidx: VifId::Sta,
+            lmk: Some(lmk),
+            rate: WifiPhyRate::Rate6m,
+        };
+        struct StackStr {
+            buf: [u8; 256],
+            len: usize,
+        }
+        impl fmt::Write for StackStr {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                let bytes = s.as_bytes();
+                let take = bytes.len().min(self.buf.len() - self.len);
+                self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+                self.len += take;
+                Ok(())
+            }
+        }
+        let mut dbg = StackStr {
+            buf: [0; 256],
+            len: 0,
+        };
+        let _ = fmt::write(&mut dbg, format_args!("{peer_b:?}"));
+        let dbg_str = core::str::from_utf8(&dbg.buf[..dbg.len]).unwrap_or("");
+        assert!(dbg_str.contains("<redacted>"));
+        assert!(!dbg_str.contains("51, 51"));
+
+        mgr_a.set_pmk(pmk1);
+        mgr_a.add_peer(peer_b).expect("add peer B");
+        let mut mgr_b: EspNowManager<4> = EspNowManager::new();
+        mgr_b.set_pmk(pmk1);
+        mgr_b
+            .add_peer(EspNowPeer {
+                mac: mac_a,
+                channel: 1,
+                ifidx: VifId::Sta,
+                lmk: Some(lmk),
+                rate: WifiPhyRate::Rate6m,
+            })
+            .expect("add peer A");
+
+        // Undersized out buffer must not advance tx_pn or tx_seq.
+        let mut tiny = [0u8; 10];
+        assert_eq!(
+            mgr_a.build_tx_frame(mac_b, mac_a, b"hello", &mut tiny),
+            Err(EspNowError::BufferTooSmall)
+        );
+        assert_eq!(mgr_a.tx_seq, 0);
+        assert_eq!(mgr_a.peers[0].as_ref().map(|e| e.tx_pn), Some(1));
+
+        // 48-bit CCMP PN ceiling: MAX_CCMP_PN succeeds, next TX rejects without wrap.
+        if let Some(entry) = mgr_a.peers[0].as_mut() {
+            entry.tx_pn = MAX_CCMP_PN;
+        }
+        let mut tx_buf = [0u8; 128];
+        let (len, rate, wait_ack) = mgr_a
+            .build_tx_frame(mac_b, mac_a, b"edge-pn", &mut tx_buf)
+            .expect("MAX_CCMP_PN must succeed");
+        assert_eq!(
+            mgr_a.build_tx_frame(mac_b, mac_a, b"over-pn", &mut tx_buf),
+            Err(EspNowError::CryptoError)
+        );
+        assert_eq!(mgr_b.on_rx_frame(&tx_buf[..len], -45), Ok(true));
+
+        // PMK rotation resets tx_pn and rx_replay so new PN=1 frames succeed.
+        mgr_a.set_pmk(pmk2);
+        mgr_b.set_pmk(pmk2);
+        let (len2, _, _) = mgr_a
+            .build_tx_frame(mac_b, mac_a, b"rotated", &mut tx_buf)
+            .expect("post-rotation TX");
+        assert_eq!(mgr_b.on_rx_frame(&tx_buf[..len2], -45), Ok(true));
+
+        // Unicast retry must set IEEE 802.11 FC Retry bit (0x08).
+        mgr_a
+            .try_stage_pending_tx(mac_b, rate, wait_ack, &tx_buf[..len2])
+            .expect("stage pending");
+        assert!(matches!(
+            mgr_a.on_tx_complete(false),
+            EspNowTxCompleteAction::Retry { .. }
+        ));
+        let retry_frame = mgr_a.pending_tx_frame().expect("retry frame");
+        assert_ne!(retry_frame[1] & 0x08, 0);
+
+        // Oversized pending frame must be rejected cleanly.
+        let oversized = [0u8; ESPNOW_MAX_MPDU_LEN + 1];
+        assert_eq!(
+            mgr_a.try_stage_pending_tx(mac_b, rate, wait_ack, &oversized),
+            Err(EspNowError::InvalidPayloadLength)
+        );
+
+        // Protected Action frame from unknown peer (e.g. MFP) passes through as Ok(false).
+        let mut mfp = [0u8; 64];
+        mfp[0] = 0xD0;
+        mfp[1] = 0x40;
+        mfp[10..16].copy_from_slice(&[0x02, 0x99, 0x88, 0x77, 0x66, 0x55]);
+        assert_eq!(mgr_b.on_rx_frame(&mfp, -50), Ok(false));
+
+        // Action frame with +HTC/Order bit or non-zero DS bits passes through as Ok(false).
+        let mut htc = tx_buf[..len2].to_vec();
+        htc[1] |= 0x80;
+        assert_eq!(mgr_b.on_rx_frame(&htc, -50), Ok(false));
     }
 }

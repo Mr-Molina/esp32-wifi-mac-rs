@@ -11,6 +11,7 @@ import argparse
 import json
 import re
 import sys
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -29,11 +30,41 @@ BASELINE_IDS: frozenset[str] = frozenset()
 
 
 def strip_test_tail(lines: list[str]) -> list[str]:
-    """Return lines before `#[cfg(test)] mod tests` to avoid flagging unit tests."""
+    """Mask only `#[cfg(test)]`-annotated items while preserving production code and line numbers."""
     out: list[str] = []
+    pending_test_cfg = False
+    in_test_block = False
+    brace_depth = 0
+
     for line in lines:
+        stripped = line.strip()
+        if in_test_block:
+            brace_depth += stripped.count("{") - stripped.count("}")
+            out.append("")
+            if brace_depth <= 0:
+                in_test_block = False
+                brace_depth = 0
+            continue
+
         if re.match(r"^\s*#\[cfg\(test\)\]", line):
-            break
+            pending_test_cfg = True
+            out.append("")
+            continue
+
+        if pending_test_cfg:
+            out.append("")
+            if not stripped or stripped.startswith("#[") or stripped.startswith("//"):
+                continue
+            if "{" in stripped:
+                depth = stripped.count("{") - stripped.count("}")
+                pending_test_cfg = False
+                if depth > 0:
+                    in_test_block = True
+                    brace_depth = depth
+            elif stripped.endswith(";"):
+                pending_test_cfg = False
+            continue
+
         out.append(line)
     return out
 
@@ -52,18 +83,29 @@ def scan_target_cfg_discards(root: Path) -> list[Finding]:
             if re.match(r"^#\[cfg\(.*target_arch.*\)\]", stripped):
                 pending_cfg = True
                 continue
+            opened_here = False
             if pending_cfg:
+                if not stripped or stripped.startswith("#[") or stripped.startswith("//"):
+                    continue
                 if "{" in stripped:
                     in_target_cfg = True
                     brace_depth = stripped.count("{") - stripped.count("}")
                     pending_cfg = False
-                elif stripped and not stripped.startswith("#["):
+                    opened_here = True
+                elif stripped.endswith(";"):
                     pending_cfg = False
-                continue
+                    continue
+                else:
+                    continue
 
             if in_target_cfg:
-                brace_depth += stripped.count("{") - stripped.count("}")
-                m = re.match(r"^let\s+_\s*=\s*([a-zA-Z_][a-zA-Z0-9_]*|\([^()]+\))\s*;", stripped)
+                if not opened_here:
+                    brace_depth += stripped.count("{") - stripped.count("}")
+                scan_text = stripped.split("{", 1)[1].strip() if opened_here else stripped
+                m = re.search(
+                    r"\blet\s+_\s*=\s*([a-zA-Z_][a-zA-Z0-9_]*|\([^()]+\))\s*;",
+                    scan_text,
+                )
                 if (
                     m
                     and "(" not in m.group(1).lstrip("(")
@@ -225,30 +267,77 @@ def collect_findings(root: Path) -> list[Finding]:
     return sorted(findings, key=lambda f: (f.id, f.file, f.line))
 
 
-def run_self_test(root: Path) -> int:
-    findings = collect_findings(root)
-    ids = {f.id for f in findings}
-    files = {f.file for f in findings}
-    required_files = {
-        "crates/esp32-wifi-mac/src/phy_bridge.rs",
-        "crates/esp32-wifi-mac/src/coex.rs",
-        "crates/esp32-wifi-mac/src/chip_hal.rs",
-        "crates/esp32-wpa2/src/sae.rs",
-    }
-    missing_ids = sorted(BASELINE_IDS - ids)
-    missing_files = sorted(required_files - files)
-    if missing_ids or missing_files or len(findings) != 10:
-        print(
-            f"SELF-TEST FAIL: expected 10 findings ({sorted(BASELINE_IDS)}), "
-            f"got {len(findings)} ({sorted(ids)}); missing_ids={missing_ids}, missing_files={missing_files}",
-            file=sys.stderr,
-        )
-        return 1
+def run_self_test(_root: Path) -> int:
+    """Verify all stub detectors against a synthetic temporary fixture workspace."""
+    expected_ids = {f"STUB-{i:02d}" for i in range(1, 11)}
+    with tempfile.TemporaryDirectory(prefix="check-no-stubs-selftest-") as tmp:
+        fixture = Path(tmp)
+        mac_src = fixture / "crates/esp32-wifi-mac/src"
+        wpa_src = fixture / "crates/esp32-wpa2/src"
+        seam_dir = fixture / "crates/esp-wifi-sys-esp32-seam"
+        mac_src.mkdir(parents=True)
+        wpa_src.mkdir(parents=True)
+        seam_dir.mkdir(parents=True)
 
-    print(f"SELF-TEST PASS: detected all {len(findings)} known 46680ee stub findings:")
-    for f in findings:
-        print(f"  [{f.id}] {f.file}:{f.line} - {f.detail}")
-    return 0
+        # Exercises STUB-01 (multi-line target_arch signature), STUB-02, STUB-08,
+        # and production code appearing after an inline #[cfg(test)] item.
+        (mac_src / "phy_bridge.rs").write_text(
+            "#[cfg(test)]\n"
+            "use core::marker::PhantomData;\n"
+            "\n"
+            "#[cfg(target_arch = \"xtensa\")]\n"
+            "pub fn set_bw(\n"
+            "    bw: u8,\n"
+            ") {\n"
+            "    let _ = bw;\n"
+            "}\n"
+            "pub fn new_with_cal_store(_store: ()) {}\n"
+            "pub fn with_dual_core_dport_lock<F>(f: F) {\n"
+            "    with_mmio_rmw_lock(f)\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        # Exercises STUB-03 (single-line brace body) and STUB-04.
+        (mac_src / "lmac_mmio.rs").write_text(
+            "#[cfg(not(target_arch = \"xtensa\"))]\n"
+            "pub fn read_reg(addr: u32) -> u32 { let _ = addr; 0 }\n"
+            "#[cfg(not(target_arch = \"xtensa\"))]\n"
+            "pub fn write_reg(addr: u32, val: u32) {\n"
+            "    let _ = (addr, val);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        # Exercises STUB-05, STUB-06, STUB-07 (unwired modules).
+        (mac_src / "coex.rs").write_text("pub struct CoexArbiter;\n", encoding="utf-8")
+        (mac_src / "chip_hal.rs").write_text("pub trait ChipLmacProfile {}\n", encoding="utf-8")
+        (wpa_src / "sae.rs").write_text("pub struct SaeContext;\n", encoding="utf-8")
+        # Exercises STUB-09 and STUB-10.
+        (mac_src / "sta_fsm.rs").write_text(
+            "pub fn init() { let _ = (use_hw_ccmp_tx: false); }\n",
+            encoding="utf-8",
+        )
+        (seam_dir / "Cargo.toml").write_text(
+            "[features]\nlibcoexist = []\n",
+            encoding="utf-8",
+        )
+        (seam_dir / "build.rs").write_text("fn main() {}\n", encoding="utf-8")
+
+        findings = collect_findings(fixture)
+        ids = {f.id for f in findings}
+        missing_ids = sorted(expected_ids - ids)
+        extra_ids = sorted(ids - expected_ids)
+        if missing_ids or extra_ids or len(findings) != len(expected_ids):
+            print(
+                f"SELF-TEST FAIL: expected {sorted(expected_ids)}, got {sorted(ids)} "
+                f"(missing={missing_ids}, extra={extra_ids})",
+                file=sys.stderr,
+            )
+            return 1
+
+        print(f"SELF-TEST PASS: detected all {len(findings)} synthetic stub findings:")
+        for f in findings:
+            print(f"  [{f.id}] {f.file}:{f.line} - {f.detail}")
+        return 0
 
 
 def main() -> int:

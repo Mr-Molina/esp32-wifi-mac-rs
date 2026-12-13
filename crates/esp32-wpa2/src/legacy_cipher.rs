@@ -3,7 +3,14 @@
 //! Gated behind Cargo feature `legacy-crypto` so modern WPA2/WPA3-only builds
 //! incur zero flash or SRAM overhead.
 
-use crate::crypto::hash::ct_eq;
+use crate::crypto::hash::{ct_eq, zeroize_bytes};
+
+#[inline]
+fn zeroize_u16s(buf: &mut [u16]) {
+    buf.fill(0);
+    core::hint::black_box(buf);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
 
 fn rc4_crypt(key: &[u8], data: &mut [u8]) -> Result<(), LegacyCipherError> {
     if key.is_empty() || key.len() > 256 {
@@ -27,7 +34,7 @@ fn rc4_crypt(key: &[u8], data: &mut [u8]) -> Result<(), LegacyCipherError> {
         let idx = s[i as usize].wrapping_add(s[j as usize]);
         *b ^= s[idx as usize];
     }
-    s.fill(0);
+    zeroize_bytes(&mut s);
     Ok(())
 }
 
@@ -50,12 +57,36 @@ pub enum LegacyCipherError {
 }
 
 /// WEP key material (`40-bit` or `104-bit`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 pub enum WepKey {
     /// 40-bit WEP (5-byte key).
     Wep40([u8; 5]),
     /// 104-bit WEP (13-byte key).
     Wep104([u8; 13]),
+}
+
+impl core::fmt::Debug for WepKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Wep40(_) => f.write_str("WepKey::Wep40([REDACTED])"),
+            Self::Wep104(_) => f.write_str("WepKey::Wep104([REDACTED])"),
+        }
+    }
+}
+
+impl PartialEq for WepKey {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq(self.as_bytes(), other.as_bytes())
+    }
+}
+
+impl Drop for WepKey {
+    fn drop(&mut self) {
+        match self {
+            Self::Wep40(k) => zeroize_bytes(k),
+            Self::Wep104(k) => zeroize_bytes(k),
+        }
+    }
 }
 
 impl WepKey {
@@ -92,7 +123,10 @@ pub fn wep_encrypt_mpdu(
     plaintext: &[u8],
     out: &mut [u8],
 ) -> Result<usize, LegacyCipherError> {
-    let total = 24 + 4 + plaintext.len() + 4;
+    let total = plaintext
+        .len()
+        .checked_add(32)
+        .ok_or(LegacyCipherError::BufferTooSmall)?;
     if out.len() < total {
         return Err(LegacyCipherError::BufferTooSmall);
     }
@@ -109,7 +143,9 @@ pub fn wep_encrypt_mpdu(
     let mut seed = [0u8; 16];
     seed[..3].copy_from_slice(&iv);
     seed[3..3 + key_bytes.len()].copy_from_slice(key_bytes);
-    rc4_crypt(&seed[..3 + key_bytes.len()], &mut out[28..total])?;
+    let res = rc4_crypt(&seed[..3 + key_bytes.len()], &mut out[28..total]);
+    zeroize_bytes(&mut seed);
+    res?;
     Ok(total)
 }
 
@@ -134,12 +170,19 @@ pub fn wep_decrypt_mpdu(
     let mut seed = [0u8; 16];
     seed[..3].copy_from_slice(&mpdu[24..27]);
     seed[3..3 + key_bytes.len()].copy_from_slice(key_bytes);
-    rc4_crypt(&seed[..3 + key_bytes.len()], &mut out_plaintext[..enc_len])?;
+    let res = rc4_crypt(&seed[..3 + key_bytes.len()], &mut out_plaintext[..enc_len]);
+    zeroize_bytes(&mut seed);
+    if let Err(e) = res {
+        zeroize_bytes(&mut out_plaintext[..enc_len]);
+        return Err(e);
+    }
 
     let expected_icv = crc32_ieee(&out_plaintext[..pt_len]).to_le_bytes();
     if !ct_eq(&expected_icv, &out_plaintext[pt_len..enc_len]) {
+        zeroize_bytes(&mut out_plaintext[..enc_len]);
         return Err(LegacyCipherError::IntegrityCheckFailed);
     }
+    zeroize_bytes(&mut out_plaintext[pt_len..enc_len]);
     Ok((key_id, pt_len))
 }
 
@@ -320,6 +363,8 @@ pub fn tkip_mix_key(tk: &[u8; 16], ta: &[u8; 6], tsc: u64) -> [u8; 16] {
         rc4_key[5 + k * 2] = bytes[1];
         k += 1;
     }
+    zeroize_u16s(&mut ttak);
+    zeroize_u16s(&mut ppk);
     rc4_key
 }
 
@@ -336,7 +381,10 @@ pub fn tkip_encrypt_mpdu(
     plaintext: &[u8],
     out: &mut [u8],
 ) -> Result<usize, LegacyCipherError> {
-    let total = 24 + 8 + plaintext.len() + 8 + 4;
+    let total = plaintext
+        .len()
+        .checked_add(44)
+        .ok_or(LegacyCipherError::BufferTooSmall)?;
     if out.len() < total {
         return Err(LegacyCipherError::BufferTooSmall);
     }
@@ -371,8 +419,10 @@ pub fn tkip_encrypt_mpdu(
         header24[14],
         header24[15],
     ];
-    let rc4_key = tkip_mix_key(tk, &ta, tsc);
-    rc4_crypt(&rc4_key, &mut out[data_start..total])?;
+    let mut rc4_key = tkip_mix_key(tk, &ta, tsc);
+    let res = rc4_crypt(&rc4_key, &mut out[data_start..total]);
+    zeroize_bytes(&mut rc4_key);
+    res?;
     Ok(total)
 }
 
@@ -391,36 +441,63 @@ pub fn tkip_decrypt_mpdu(
     if countermeasure.is_locked_out(now_ms) {
         return Err(LegacyCipherError::CountermeasureLockout);
     }
-    if mpdu.len() < 24 + 8 + 8 + 4 || (mpdu[1] & 0x40) == 0 || (mpdu[27] & 0x20) == 0 {
+    if mpdu.len() < 24 || (mpdu[1] & 0x40) == 0 {
         return Err(LegacyCipherError::MalformedFrame);
     }
-    let key_id = (mpdu[27] >> 6) & 0x03;
-    let tsc = u64::from(mpdu[26])
-        | (u64::from(mpdu[24]) << 8)
-        | (u64::from(mpdu[28]) << 16)
-        | (u64::from(mpdu[29]) << 24)
-        | (u64::from(mpdu[30]) << 32)
-        | (u64::from(mpdu[31]) << 40);
+    let fc = u16::from_le_bytes([mpdu[0], mpdu[1]]);
+    let frame_type = (fc >> 2) & 0x03;
+    let subtype = (fc >> 4) & 0x0F;
+    let to_ds = (fc & 0x0100) != 0;
+    let from_ds = (fc & 0x0200) != 0;
+    let is_qos = frame_type == 2 && (subtype & 0x08) != 0;
+    let qos_offset = 24
+        + if frame_type == 2 && to_ds && from_ds {
+            6
+        } else {
+            0
+        };
+    let hdr_len = qos_offset + if is_qos { 2 } else { 0 };
+    if mpdu.len() < hdr_len + 8 + 8 + 4 || (mpdu[hdr_len + 3] & 0x20) == 0 {
+        return Err(LegacyCipherError::MalformedFrame);
+    }
+    let priority = if is_qos { mpdu[qos_offset] & 0x07 } else { 0 };
 
-    let enc_len = mpdu.len() - 32;
+    let iv = &mpdu[hdr_len..hdr_len + 8];
+    let key_id = (iv[3] >> 6) & 0x03;
+    let tsc = u64::from(iv[2])
+        | (u64::from(iv[0]) << 8)
+        | (u64::from(iv[4]) << 16)
+        | (u64::from(iv[5]) << 24)
+        | (u64::from(iv[6]) << 32)
+        | (u64::from(iv[7]) << 40);
+
+    let data_start = hdr_len + 8;
+    let enc_len = mpdu.len() - data_start;
     let pt_plus_mic = enc_len - 4;
     let pt_len = pt_plus_mic - 8;
     if out_plaintext.len() < enc_len {
         return Err(LegacyCipherError::BufferTooSmall);
     }
-    out_plaintext[..enc_len].copy_from_slice(&mpdu[32..]);
+    out_plaintext[..enc_len].copy_from_slice(&mpdu[data_start..]);
 
     let ta: [u8; 6] = [mpdu[10], mpdu[11], mpdu[12], mpdu[13], mpdu[14], mpdu[15]];
-    let rc4_key = tkip_mix_key(tk, &ta, tsc);
-    rc4_crypt(&rc4_key, &mut out_plaintext[..enc_len])?;
+    let mut rc4_key = tkip_mix_key(tk, &ta, tsc);
+    let res = rc4_crypt(&rc4_key, &mut out_plaintext[..enc_len]);
+    zeroize_bytes(&mut rc4_key);
+    if let Err(e) = res {
+        zeroize_bytes(&mut out_plaintext[..enc_len]);
+        return Err(e);
+    }
 
     let expected_icv = crc32_ieee(&out_plaintext[..pt_plus_mic]).to_le_bytes();
     if !ct_eq(&expected_icv, &out_plaintext[pt_plus_mic..enc_len]) {
+        zeroize_bytes(&mut out_plaintext[..enc_len]);
         return Err(LegacyCipherError::IntegrityCheckFailed);
     }
 
-    let expected_mic = michael_mic(mic_key, da, sa, 0, &out_plaintext[..pt_len]);
+    let expected_mic = michael_mic(mic_key, da, sa, priority, &out_plaintext[..pt_len]);
     if !ct_eq(&expected_mic, &out_plaintext[pt_len..pt_plus_mic]) {
+        zeroize_bytes(&mut out_plaintext[..enc_len]);
         let locked = countermeasure.record_mic_failure(now_ms);
         return Err(if locked {
             LegacyCipherError::CountermeasureLockout
@@ -429,6 +506,7 @@ pub fn tkip_decrypt_mpdu(
         });
     }
 
+    zeroize_bytes(&mut out_plaintext[pt_len..enc_len]);
     Ok((key_id, tsc, pt_len))
 }
 
@@ -461,9 +539,9 @@ impl TkipCountermeasure {
     /// the 60-second lockout.
     pub fn record_mic_failure(&mut self, now_ms: u64) -> bool {
         if let Some(prev) = self.last_failure_ms {
-            if now_ms.saturating_sub(prev) <= TKIP_COUNTERMEASURE_WINDOW_MS {
+            if now_ms.saturating_sub(prev) < TKIP_COUNTERMEASURE_WINDOW_MS {
                 self.lockout_until_ms = Some(now_ms.saturating_add(TKIP_COUNTERMEASURE_LOCKOUT_MS));
-                self.last_failure_ms = Some(now_ms);
+                self.last_failure_ms = None;
                 return true;
             }
         }
@@ -602,5 +680,81 @@ mod tests {
             &mut dec
         )
         .is_ok());
+
+        // Single failure right at lockout expiry must NOT re-lock immediately.
+        assert_eq!(
+            tkip_decrypt_mpdu(
+                &tk,
+                &bad_mic,
+                &mpdu[..len],
+                &da,
+                &sa,
+                80_000,
+                &mut cm,
+                &mut dec
+            ),
+            Err(LegacyCipherError::IntegrityCheckFailed)
+        );
+        assert!(!cm.is_locked_out(80_000));
+        // Unauthenticated plaintext must be zeroized on failure.
+        assert!(dec[..pt.len() + 12].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn test_tkip_qos_header_and_priority_decrypt() {
+        let tk = [0x33u8; 16];
+        let mic_key = [0x77u8; 8];
+        let da = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
+        let sa = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16];
+        let pt = b"qos-tkip-body";
+        let tsc = 42u64;
+        let tid = 5u8;
+
+        // Build 26-byte QoS Data header (FC = 0x4088: Data, QoS, Protected).
+        let mut mpdu = [0u8; 96];
+        mpdu[0] = 0x88;
+        mpdu[1] = 0x40;
+        mpdu[10..16].copy_from_slice(&sa);
+        mpdu[24] = tid;
+        mpdu[25] = 0x00;
+
+        // 8-byte ExtIV at offset 26..34
+        let tsc1 = ((tsc >> 8) & 0xFF) as u8;
+        let tsc0 = (tsc & 0xFF) as u8;
+        mpdu[26] = tsc1;
+        mpdu[27] = (tsc1 | 0x20) & 0x7F;
+        mpdu[28] = tsc0;
+        mpdu[29] = 0x20; // key_id=0, ExtIV=1
+        mpdu[30] = ((tsc >> 16) & 0xFF) as u8;
+
+        let mic = michael_mic(&mic_key, &da, &sa, tid, pt);
+        let data_start = 34;
+        let mic_start = data_start + pt.len();
+        let icv_start = mic_start + 8;
+        let total = icv_start + 4;
+        mpdu[data_start..mic_start].copy_from_slice(pt);
+        mpdu[mic_start..icv_start].copy_from_slice(&mic);
+        let icv = crc32_ieee(&mpdu[data_start..icv_start]).to_le_bytes();
+        mpdu[icv_start..total].copy_from_slice(&icv);
+        let mut rc4_key = tkip_mix_key(&tk, &sa, tsc);
+        rc4_crypt(&rc4_key, &mut mpdu[data_start..total]).expect("rc4");
+        zeroize_bytes(&mut rc4_key);
+
+        let mut cm = TkipCountermeasure::new();
+        let mut dec = [0u8; 64];
+        let (kid, out_tsc, dlen) = tkip_decrypt_mpdu(
+            &tk,
+            &mic_key,
+            &mpdu[..total],
+            &da,
+            &sa,
+            1_000,
+            &mut cm,
+            &mut dec,
+        )
+        .expect("qos tkip dec");
+        assert_eq!(kid, 0);
+        assert_eq!(out_tsc, tsc);
+        assert_eq!(&dec[..dlen], pt);
     }
 }

@@ -167,15 +167,17 @@ impl FtKeyContext {
         r0kh_id: &[u8],
         s0kh_id: [u8; 6],
     ) -> Result<(), KdfError> {
-        let (r0, r0_name) = derive_pmk_r0(xxkey, ssid, mdid, r0kh_id, s0kh_id)?;
+        let (mut r0, mut r0_name) = derive_pmk_r0(xxkey, ssid, mdid, r0kh_id, s0kh_id)?;
         self.mdid = mdid;
-        self.r0kh_id.fill(0);
+        zeroize_bytes(&mut self.r0kh_id);
         self.r0kh_id[..r0kh_id.len()].copy_from_slice(r0kh_id);
         self.r0kh_id_len = r0kh_id.len();
         self.pmk_r0 = r0;
         self.pmk_r0_name = r0_name;
-        self.pmk_r1.fill(0);
-        self.pmk_r1_name.fill(0);
+        zeroize_bytes(&mut r0);
+        zeroize_bytes(&mut r0_name);
+        zeroize_bytes(&mut self.pmk_r1);
+        zeroize_bytes(&mut self.pmk_r1_name);
         self.has_r0 = true;
         self.has_r1 = false;
         Ok(())
@@ -193,9 +195,12 @@ impl FtKeyContext {
         if !self.has_r0 {
             return Err(KdfError);
         }
-        let (r1, r1_name) = derive_pmk_r1(&self.pmk_r0, &self.pmk_r0_name, r1kh_id, s1kh_id)?;
+        let (mut r1, mut r1_name) =
+            derive_pmk_r1(&self.pmk_r0, &self.pmk_r0_name, r1kh_id, s1kh_id)?;
         self.pmk_r1 = r1;
         self.pmk_r1_name = r1_name;
+        zeroize_bytes(&mut r1);
+        zeroize_bytes(&mut r1_name);
         self.has_r1 = true;
         derive_ptk_ft(&self.pmk_r1, snonce, anonce, bssid, s1kh_id)
     }

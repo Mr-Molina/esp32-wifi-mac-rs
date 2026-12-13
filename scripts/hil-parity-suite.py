@@ -309,8 +309,8 @@ def run_live_check(
         if spec.id == "iperf3_throughput" and iperf_host is None:
             iperf_proc = subprocess.Popen(
                 ["iperf3", "-s", "-1"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 text=True,
             )
 
@@ -347,7 +347,11 @@ def run_live_check(
     finally:
         if iperf_proc is not None and iperf_proc.poll() is None:
             iperf_proc.terminate()
-            iperf_proc.wait(timeout=5)
+            try:
+                iperf_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                iperf_proc.kill()
+                iperf_proc.wait()
 
 
 def run_dry_run(checks: list[HilCheckSpec], port: str | None, baud: int) -> list[HilCheckResult]:
@@ -386,10 +390,15 @@ def render_markdown_scorecard(results: list[HilCheckResult], port: str | None) -
     return "\n".join(lines)
 
 
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise RuntimeError(f"Self-test assertion failed: {message}")
+
+
 def run_self_test() -> int:
     """Verify check definitions, threshold evaluation, parsing, and dry-run logic."""
-    assert len(HIL_CHECKS) == 8, f"Expected 8 HIL checks, found {len(HIL_CHECKS)}"
-    assert [c.index for c in HIL_CHECKS] == list(range(1, 9)), "Indices must be 1..8"
+    _require(len(HIL_CHECKS) == 8, f"Expected 8 HIL checks, found {len(HIL_CHECKS)}")
+    _require([c.index for c in HIL_CHECKS] == list(range(1, 9)), "Indices must be 1..8")
 
     # 1. Threshold pass/fail verification across all 8 checks
     passing_samples: dict[str, dict[str, float]] = {
@@ -415,36 +424,42 @@ def run_self_test() -> int:
     }
     for spec in HIL_CHECKS:
         ok, failures = evaluate_thresholds(spec, passing_samples[spec.id])
-        assert ok, f"Expected pass for {spec.id}, got {failures}"
+        _require(ok, f"Expected pass for {spec.id}, got {failures}")
 
     # 2. Failure detection verification
     ok_bad_tp, failures_tp = evaluate_thresholds(
         CHECK_BY_ID["iperf3_throughput"],
         {"ht20_downlink_mbps": 15.0, "ht20_uplink_mbps": 18.0, "ht40_throughput_mbps": 35.0},
     )
-    assert not ok_bad_tp and len(failures_tp) == 1
+    _require(not ok_bad_tp and len(failures_tp) == 1, "Expected 1 throughput failure")
 
     ok_bad_cur, failures_cur = evaluate_thresholds(
         CHECK_BY_ID["modem_sleep_current"],
         {"avg_current_ma": 35.2, "tcp_keepalive_ok": 1.0},
     )
-    assert not ok_bad_cur and len(failures_cur) == 1
+    _require(not ok_bad_cur and len(failures_cur) == 1, "Expected 1 current failure")
 
     # 3. Serial telemetry parser verification
     parsed = parse_hil_metrics("boot log...\nHIL_DONE {\"avg_current_ma\": 25.5, \"tcp_keepalive_ok\": 1}\n")
-    assert parsed["avg_current_ma"] == 25.5 and parsed["tcp_keepalive_ok"] == 1.0
+    _require(
+        parsed["avg_current_ma"] == 25.5 and parsed["tcp_keepalive_ok"] == 1.0,
+        "Parsed metrics mismatch",
+    )
 
     # 4. Selector + dry-run + Markdown rendering verification
     subset = select_checks("1,modem_sleep_current")
-    assert [c.id for c in subset] == ["iperf3_throughput", "modem_sleep_current"]
+    _require(
+        [c.id for c in subset] == ["iperf3_throughput", "modem_sleep_current"],
+        "Check selector mismatch",
+    )
     dry = run_dry_run(list(HIL_CHECKS), port=None, baud=115200)
-    assert len(dry) == 8 and all(r.status == "DRY_RUN" for r in dry)
+    _require(len(dry) == 8 and all(r.status == "DRY_RUN" for r in dry), "Dry-run mismatch")
     md = render_markdown_scorecard(dry, port=None)
-    assert "| 8 | `wifi_bt_coex`" in md
+    _require("| 8 | `wifi_bt_coex`" in md, "Markdown scorecard missing check 8")
 
     # 5. Serial port discovery returns a list without raising
     ports = discover_serial_ports()
-    assert isinstance(ports, list)
+    _require(isinstance(ports, list), "discover_serial_ports must return a list")
 
     print("hil-parity-suite self-test: PASS (8 checks, thresholds, parser, dry-run verified)")
     return 0
@@ -477,6 +492,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{c.index}. {c.id}: {c.title}")
         return 0
 
+    if args.baud <= 0:
+        print(f"Error: --baud must be a positive integer (got {args.baud}).", file=sys.stderr)
+        return 2
+
     try:
         selected = select_checks(args.checks)
     except ValueError as exc:
@@ -508,11 +527,13 @@ def main(argv: list[str] | None = None) -> int:
         print(render_markdown_scorecard(results, port=port))
 
     if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(
             json.dumps([asdict(r) for r in results], indent=2) + "\n",
             encoding="utf-8",
         )
     if args.markdown_out is not None:
+        args.markdown_out.parent.mkdir(parents=True, exist_ok=True)
         args.markdown_out.write_text(
             render_markdown_scorecard(results, port=port),
             encoding="utf-8",

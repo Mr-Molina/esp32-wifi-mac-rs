@@ -285,6 +285,12 @@ impl EcPoint {
         let rhs = rhs_curve_eq(self.x);
         lhs.ct_eq(rhs) == 1
     }
+
+    /// Volatile-zeroizes both affine coordinates.
+    pub(crate) fn zeroize(&mut self) {
+        self.x.zeroize();
+        self.y.zeroize();
+    }
 }
 
 /// Evaluates `x^3 - 3x + b (mod p)`.
@@ -541,33 +547,50 @@ pub fn derive_pwe_hp(
 /// RFC 9380 `expand_message_xmd` using SHA-256 (`b_in_bytes = 64`, `s_in_bytes = 32`).
 fn expand_message_xmd_sha256(msg: &[u8], dst: &[u8], out: &mut [u8]) {
     let ell = out.len().div_ceil(32);
-    let dst_len = [dst.len() as u8];
+    let Ok(out_len_u16) = u16::try_from(out.len()) else {
+        return;
+    };
+    if ell > 255 {
+        return;
+    }
+    let mut oversize_dst = [0u8; 32];
+    let dst_prime: &[u8] = if dst.len() > 255 {
+        oversize_dst = sha256_vector(&[b"H2C-OVERSIZE-DST-", dst]);
+        &oversize_dst
+    } else {
+        dst
+    };
+    let dst_len = [dst_prime.len() as u8];
     let z_pad = [0u8; 64];
-    let l_i_b_str = (out.len() as u16).to_be_bytes();
+    let l_i_b_str = out_len_u16.to_be_bytes();
     let zero_byte = [0u8];
 
-    let b0 = sha256_vector(&[&z_pad, msg, &l_i_b_str, &zero_byte, dst, &dst_len]);
-    let mut b_prev = sha256_vector(&[&b0, &[1u8], dst, &dst_len]);
+    let mut b0 = sha256_vector(&[&z_pad, msg, &l_i_b_str, &zero_byte, dst_prime, &dst_len]);
+    let mut b_prev = sha256_vector(&[&b0, &[1u8], dst_prime, &dst_len]);
 
     let mut written = 0usize;
     let first_copy = out.len().min(32);
     out[..first_copy].copy_from_slice(&b_prev[..first_copy]);
     written += first_copy;
 
+    let mut xored = [0u8; 32];
     let mut i = 2usize;
     while i <= ell {
-        let mut xored = [0u8; 32];
         let mut j = 0usize;
         while j < 32 {
             xored[j] = b0[j] ^ b_prev[j];
             j += 1;
         }
-        b_prev = sha256_vector(&[&xored, &[i as u8], dst, &dst_len]);
+        b_prev = sha256_vector(&[&xored, &[i as u8], dst_prime, &dst_len]);
         let take = (out.len() - written).min(32);
         out[written..written + take].copy_from_slice(&b_prev[..take]);
         written += take;
         i += 1;
     }
+    zeroize_bytes(&mut b0);
+    zeroize_bytes(&mut b_prev);
+    zeroize_bytes(&mut xored);
+    zeroize_bytes(&mut oversize_dst);
 }
 
 /// Reduces a 48-byte big-endian integer modulo `P256_P`.
@@ -1024,33 +1047,50 @@ impl JacobianPoint384 {
 
 fn expand_message_xmd_sha384(msg: &[u8], dst: &[u8], out: &mut [u8]) {
     let ell = out.len().div_ceil(48);
-    let dst_len = [dst.len() as u8];
+    let Ok(out_len_u16) = u16::try_from(out.len()) else {
+        return;
+    };
+    if ell > 255 {
+        return;
+    }
+    let mut oversize_dst = [0u8; 48];
+    let dst_prime: &[u8] = if dst.len() > 255 {
+        oversize_dst = sha384_vector(&[b"H2C-OVERSIZE-DST-", dst]);
+        &oversize_dst
+    } else {
+        dst
+    };
+    let dst_len = [dst_prime.len() as u8];
     let z_pad = [0u8; 128];
-    let l_i_b_str = (out.len() as u16).to_be_bytes();
+    let l_i_b_str = out_len_u16.to_be_bytes();
     let zero_byte = [0u8];
 
-    let b0 = sha384_vector(&[&z_pad, msg, &l_i_b_str, &zero_byte, dst, &dst_len]);
-    let mut b_prev = sha384_vector(&[&b0, &[1u8], dst, &dst_len]);
+    let mut b0 = sha384_vector(&[&z_pad, msg, &l_i_b_str, &zero_byte, dst_prime, &dst_len]);
+    let mut b_prev = sha384_vector(&[&b0, &[1u8], dst_prime, &dst_len]);
 
     let mut written = 0usize;
     let first_copy = out.len().min(48);
     out[..first_copy].copy_from_slice(&b_prev[..first_copy]);
     written += first_copy;
 
+    let mut xored = [0u8; 48];
     let mut i = 2usize;
     while i <= ell {
-        let mut xored = [0u8; 48];
         let mut j = 0usize;
         while j < 48 {
             xored[j] = b0[j] ^ b_prev[j];
             j += 1;
         }
-        b_prev = sha384_vector(&[&xored, &[i as u8], dst, &dst_len]);
+        b_prev = sha384_vector(&[&xored, &[i as u8], dst_prime, &dst_len]);
         let take = (out.len() - written).min(48);
         out[written..written + take].copy_from_slice(&b_prev[..take]);
         written += take;
         i += 1;
     }
+    zeroize_bytes(&mut b0);
+    zeroize_bytes(&mut b_prev);
+    zeroize_bytes(&mut xored);
+    zeroize_bytes(&mut oversize_dst);
 }
 
 fn reduce_72_mod_p384(bytes: &[u8]) -> U384 {
@@ -1223,6 +1263,9 @@ impl SaeState {
         rand_bytes: &[u8; 32],
         mask_bytes: &[u8; 32],
     ) -> Result<SaeCommit, SaeError> {
+        if self.phase != SaePhase::Init {
+            return Err(SaeError::InvalidState);
+        }
         let rand = parse_nonzero_scalar(rand_bytes)?;
         let mask = parse_nonzero_scalar(mask_bytes)?;
         let scalar = rand.add_mod(mask, P256_Q);
@@ -1271,9 +1314,10 @@ impl SaeState {
         let sum_aff = sum_jac
             .to_affine()
             .ok_or(SaeError::DegenerateSharedSecret)?;
-        let k_pt = scalar_mul(self.rand, sum_aff).ok_or(SaeError::DegenerateSharedSecret)?;
+        let mut k_pt = scalar_mul(self.rand, sum_aff).ok_or(SaeError::DegenerateSharedSecret)?;
 
         let mut k_bytes = k_pt.x_bytes();
+        k_pt.zeroize();
         let mut keyseed = hmac_sha256_vector(&[0u8; 32], &[&k_bytes]);
         zeroize_bytes(&mut k_bytes);
 
@@ -1301,7 +1345,10 @@ impl SaeState {
         if self.phase != SaePhase::Confirmed && self.phase != SaePhase::Accepted {
             return Err(SaeError::InvalidState);
         }
-        self.send_confirm = self.send_confirm.wrapping_add(1);
+        self.send_confirm = self
+            .send_confirm
+            .checked_add(1)
+            .ok_or(SaeError::InvalidState)?;
         let confirm = compute_confirm_tag(
             &self.kck,
             self.send_confirm,
@@ -1512,6 +1559,28 @@ mod tests {
         assert_eq!(
             sta.process_confirm(&ap_conf),
             Err(SaeError::ConfirmMismatch)
+        );
+
+        // Re-calling build_commit after Confirmed/Accepted must fail with InvalidState.
+        assert_eq!(
+            sta.build_commit(&[0x11; 32], &[0x22; 32]),
+            Err(SaeError::InvalidState)
+        );
+
+        // send_confirm must fail with InvalidState on u16::MAX overflow instead of wrapping.
+        sta.send_confirm = u16::MAX;
+        assert_eq!(sta.build_confirm(), Err(SaeError::InvalidState));
+
+        // Oversize DST (> 255 bytes) must follow RFC 9380 §5.3.3 instead of truncating len to u8.
+        let long_dst = [b'A'; 260];
+        let short_dst = [b'A'; 4];
+        assert_ne!(
+            hash_to_curve_p256(b"msg", &long_dst),
+            hash_to_curve_p256(b"msg", &short_dst)
+        );
+        assert_ne!(
+            hash_to_curve_p384(b"msg", &long_dst),
+            hash_to_curve_p384(b"msg", &short_dst)
         );
     }
 }

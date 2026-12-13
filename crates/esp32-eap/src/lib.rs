@@ -16,15 +16,76 @@ pub mod tls_min;
 pub mod x509_min;
 
 use alloc::vec::Vec;
+use core::fmt;
+use core::sync::atomic::{compiler_fence, Ordering};
 
 use eap_peap::PeapClient;
 use eap_tls::EapTlsSession;
 use eap_ttls::EapTtlsClient;
 use eapol::{
-    build_eap_identity_response, build_eap_nak, build_eapol, build_eapol_start, parse_eap,
-    parse_eapol, EapCode, EapType, EapolPacketType, EAPOL_VERSION_1,
+    build_eap_identity_response, build_eap_nak, build_eapol_start, parse_eap, parse_eapol,
+    try_build_eapol, EapCode, EapType, EapolPacketType, EAPOL_VERSION_1,
 };
+use esp32_wpa2::crypto::sha256_vector;
 use tls_min::{TlsConfig, TlsRole};
+
+/// Volatile-zeroize a byte slice to prevent compiler dead-store elimination.
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, uniquely borrowed pointer to an initialized `u8`.
+        unsafe {
+            core::ptr::write_volatile(b, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Volatile-zeroize a `Vec<u8>` and clear its length.
+pub(crate) fn zeroize_vec(buf: &mut Vec<u8>) {
+    zeroize_bytes(buf.as_mut_slice());
+    buf.clear();
+}
+
+/// Volatile-zeroize a `u32` slice.
+pub(crate) fn zeroize_u32(buf: &mut [u32]) {
+    for w in buf.iter_mut() {
+        // SAFETY: `w` is a valid, aligned, uniquely borrowed pointer to an initialized `u32`.
+        unsafe {
+            core::ptr::write_volatile(w, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Volatile-zeroize a `u64` slice.
+pub(crate) fn zeroize_u64(buf: &mut [u64]) {
+    for w in buf.iter_mut() {
+        // SAFETY: `w` is a valid, aligned, uniquely borrowed pointer to an initialized `u64`.
+        unsafe {
+            core::ptr::write_volatile(w, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Volatile-zeroize an `i64` slice.
+pub(crate) fn zeroize_i64(buf: &mut [i64]) {
+    for w in buf.iter_mut() {
+        // SAFETY: `w` is a valid, aligned, uniquely borrowed pointer to an initialized `i64`.
+        unsafe {
+            core::ptr::write_volatile(w, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Reject degenerate all-constant `seed_entropy` values (such as `[0x00; 32]`, `[0x3C; 32]`, `[0xA5; 32]`).
+pub(crate) fn validate_seed_entropy(seed: &[u8; 32]) -> Result<(), EapError> {
+    if seed.iter().all(|&b| b == seed[0]) {
+        return Err(EapError::TlsHandshakeFailed);
+    }
+    Ok(())
+}
 
 /// Errors returned by the 802.1X EAP supplicant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +119,7 @@ pub enum EapMethod {
 }
 
 /// Configuration for the 802.1X EAP client, matching `esp_eap_client_*` semantics.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EapClientConfig<'a> {
     pub method: EapMethod,
     pub identity: &'a [u8],
@@ -69,14 +130,16 @@ pub struct EapClientConfig<'a> {
     pub client_key_der: Option<&'a [u8]>,
     pub domain_match: Option<&'a str>,
     pub disable_time_check: bool,
+    pub danger_skip_ca_verification: bool,
     pub ttls_phase2: TtlsPhase2,
     pub suite_b_192: bool,
     pub now_unix: Option<u64>,
     pub seed_entropy: [u8; 32],
 }
 
-impl<'a> Default for EapClientConfig<'a> {
-    fn default() -> Self {
+impl<'a> EapClientConfig<'a> {
+    /// Create a secure-by-default configuration with caller-supplied hardware TRNG entropy.
+    pub fn new(seed_entropy: [u8; 32]) -> Self {
         Self {
             method: EapMethod::EapTls,
             identity: b"anonymous",
@@ -86,16 +149,47 @@ impl<'a> Default for EapClientConfig<'a> {
             client_cert_der: None,
             client_key_der: None,
             domain_match: None,
-            disable_time_check: true,
+            disable_time_check: false,
+            danger_skip_ca_verification: false,
             ttls_phase2: TtlsPhase2::MschapV2,
             suite_b_192: false,
             now_unix: None,
-            seed_entropy: [0x3C; 32],
+            seed_entropy,
         }
     }
 }
 
-#[derive(Debug, Clone)]
+impl fmt::Debug for EapClientConfig<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EapClientConfig")
+            .field("method", &self.method)
+            .field("identity_len", &self.identity.len())
+            .field("username_len", &self.username.len())
+            .field("password", &"[REDACTED]")
+            .field("ca_cert_der_present", &self.ca_cert_der.is_some())
+            .field("client_cert_der_present", &self.client_cert_der.is_some())
+            .field("client_key_der", &self.client_key_der.map(|_| "[REDACTED]"))
+            .field("domain_match", &self.domain_match)
+            .field("disable_time_check", &self.disable_time_check)
+            .field(
+                "danger_skip_ca_verification",
+                &self.danger_skip_ca_verification,
+            )
+            .field("ttls_phase2", &self.ttls_phase2)
+            .field("suite_b_192", &self.suite_b_192)
+            .field("now_unix", &self.now_unix)
+            .field("seed_entropy", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl<'a> Default for EapClientConfig<'a> {
+    fn default() -> Self {
+        Self::new([0u8; 32])
+    }
+}
+
+#[derive(Debug)]
 enum ActiveMethod {
     None,
     Tls(EapTlsSession),
@@ -104,7 +198,6 @@ enum ActiveMethod {
 }
 
 /// High-level 802.1X EAP supplicant state machine.
-#[derive(Debug, Clone)]
 pub struct EapClient {
     preferred_method: EapMethod,
     identity: Vec<u8>,
@@ -115,14 +208,61 @@ pub struct EapClient {
     client_key_der: Option<Vec<u8>>,
     domain_match: Option<alloc::string::String>,
     disable_time_check: bool,
+    danger_skip_ca_verification: bool,
     ttls_phase2: TtlsPhase2,
     suite_b_192: bool,
     now_unix: Option<u64>,
     seed_entropy: [u8; 32],
+    session_counter: u64,
     active: ActiveMethod,
     msk: Option<[u8; 64]>,
     succeeded: bool,
     failed: bool,
+}
+
+impl fmt::Debug for EapClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EapClient")
+            .field("preferred_method", &self.preferred_method)
+            .field("identity_len", &self.identity.len())
+            .field("username_len", &self.username.len())
+            .field("password", &"[REDACTED]")
+            .field("ca_cert_der_present", &self.ca_cert_der.is_some())
+            .field("client_cert_der_present", &self.client_cert_der.is_some())
+            .field(
+                "client_key_der",
+                &self.client_key_der.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("domain_match", &self.domain_match)
+            .field("disable_time_check", &self.disable_time_check)
+            .field(
+                "danger_skip_ca_verification",
+                &self.danger_skip_ca_verification,
+            )
+            .field("ttls_phase2", &self.ttls_phase2)
+            .field("suite_b_192", &self.suite_b_192)
+            .field("now_unix", &self.now_unix)
+            .field("seed_entropy", &"[REDACTED]")
+            .field("session_counter", &self.session_counter)
+            .field("active", &self.active)
+            .field("msk", &self.msk.as_ref().map(|_| "[REDACTED]"))
+            .field("succeeded", &self.succeeded)
+            .field("failed", &self.failed)
+            .finish()
+    }
+}
+
+impl Drop for EapClient {
+    fn drop(&mut self) {
+        zeroize_vec(&mut self.password);
+        if let Some(ref mut key) = self.client_key_der {
+            zeroize_vec(key);
+        }
+        zeroize_bytes(&mut self.seed_entropy);
+        if let Some(ref mut msk) = self.msk {
+            zeroize_bytes(msk);
+        }
+    }
 }
 
 impl EapClient {
@@ -138,10 +278,12 @@ impl EapClient {
             client_key_der: cfg.client_key_der.map(|b| b.to_vec()),
             domain_match: cfg.domain_match.map(alloc::string::String::from),
             disable_time_check: cfg.disable_time_check,
+            danger_skip_ca_verification: cfg.danger_skip_ca_verification,
             ttls_phase2: cfg.ttls_phase2,
             suite_b_192: cfg.suite_b_192,
             now_unix: cfg.now_unix,
             seed_entropy: cfg.seed_entropy,
+            session_counter: 0,
             active: ActiveMethod::None,
             msk: None,
             succeeded: false,
@@ -162,7 +304,14 @@ impl EapClient {
             return Ok(None);
         }
         let resp_eap = self.handle_eap(frame.body)?;
-        Ok(resp_eap.map(|body| build_eapol(EAPOL_VERSION_1, EapolPacketType::EapPacket, &body)))
+        match resp_eap {
+            Some(body) => Ok(Some(try_build_eapol(
+                EAPOL_VERSION_1,
+                EapolPacketType::EapPacket,
+                &body,
+            )?)),
+            None => Ok(None),
+        }
     }
 
     /// Process an incoming raw EAP packet and optionally return an outgoing EAP packet.
@@ -170,15 +319,34 @@ impl EapClient {
         let pkt = parse_eap(eap_bytes)?;
         match pkt.code {
             EapCode::Success => {
+                if self.failed {
+                    return Err(EapError::AuthenticationFailed);
+                }
                 self.sync_msk();
+                let method_authenticated = match &self.active {
+                    ActiveMethod::None => false,
+                    ActiveMethod::Tls(s) => s.is_established(),
+                    ActiveMethod::Peap(s) => s.is_complete(),
+                    ActiveMethod::Ttls(s) => s.is_authenticated(),
+                };
+                if !method_authenticated || self.msk.is_none() {
+                    return Err(EapError::NotEstablished);
+                }
                 self.succeeded = true;
                 Ok(None)
             }
             EapCode::Failure => {
                 self.failed = true;
+                if let Some(ref mut msk) = self.msk {
+                    zeroize_bytes(msk);
+                }
+                self.msk = None;
                 Err(EapError::AuthenticationFailed)
             }
             EapCode::Request => {
+                if self.failed {
+                    return Err(EapError::AuthenticationFailed);
+                }
                 let Some(eap_type) = pkt.eap_type else {
                     return Err(EapError::MalformedPacket);
                 };
@@ -189,15 +357,22 @@ impl EapClient {
                     ))),
                     EapType::EapTls => {
                         if !matches!(self.active, ActiveMethod::Tls(_)) {
+                            if !matches!(self.active, ActiveMethod::None) {
+                                return Err(EapError::UnsupportedMethod);
+                            }
                             if self.preferred_method != EapMethod::EapTls {
                                 return Ok(Some(build_eap_nak(
                                     pkt.identifier,
                                     self.preferred_eap_type(),
                                 )));
                             }
-                            let tls_cfg = self.make_tls_config();
-                            self.active =
-                                ActiveMethod::Tls(EapTlsSession::new(TlsRole::Client, &tls_cfg));
+                            validate_seed_entropy(&self.seed_entropy)?;
+                            self.session_counter = self.session_counter.wrapping_add(1);
+                            let mut tls_seed = self.derive_domain_seed(b"esp32-eap-tls-seed-v1");
+                            let tls_cfg = self.make_tls_config(tls_seed);
+                            let sess = EapTlsSession::new(TlsRole::Client, &tls_cfg);
+                            zeroize_bytes(&mut tls_seed);
+                            self.active = ActiveMethod::Tls(sess);
                         }
                         let ActiveMethod::Tls(ref mut sess) = self.active else {
                             return Err(EapError::UnsupportedMethod);
@@ -208,16 +383,29 @@ impl EapClient {
                     }
                     EapType::Peap => {
                         if !matches!(self.active, ActiveMethod::Peap(_)) {
-                            let tls_cfg = self.make_tls_config();
-                            let peer_ch = esp32_wpa2::crypto::sha256(&self.seed_entropy);
+                            if !matches!(self.active, ActiveMethod::None) {
+                                return Err(EapError::UnsupportedMethod);
+                            }
+                            if self.preferred_method != EapMethod::Peap {
+                                return Ok(Some(build_eap_nak(
+                                    pkt.identifier,
+                                    self.preferred_eap_type(),
+                                )));
+                            }
+                            validate_seed_entropy(&self.seed_entropy)?;
+                            self.session_counter = self.session_counter.wrapping_add(1);
+                            let mut tls_seed = self.derive_domain_seed(b"esp32-eap-tls-seed-v1");
+                            let mut peer_ch =
+                                self.derive_domain_seed(b"esp32-eap-mschapv2-peer-challenge-v1");
                             let mut ch16 = [0u8; 16];
                             ch16.copy_from_slice(&peer_ch[..16]);
-                            self.active = ActiveMethod::Peap(PeapClient::new(
-                                &tls_cfg,
-                                &self.username,
-                                &self.password,
-                                ch16,
-                            ));
+                            let tls_cfg = self.make_tls_config(tls_seed);
+                            let sess =
+                                PeapClient::new(&tls_cfg, &self.username, &self.password, ch16);
+                            zeroize_bytes(&mut tls_seed);
+                            zeroize_bytes(&mut peer_ch);
+                            zeroize_bytes(&mut ch16);
+                            self.active = ActiveMethod::Peap(sess);
                         }
                         let ActiveMethod::Peap(ref mut sess) = self.active else {
                             return Err(EapError::UnsupportedMethod);
@@ -228,17 +416,34 @@ impl EapClient {
                     }
                     EapType::EapTtls => {
                         if !matches!(self.active, ActiveMethod::Ttls(_)) {
-                            let tls_cfg = self.make_tls_config();
-                            let peer_ch = esp32_wpa2::crypto::sha256(&self.seed_entropy);
+                            if !matches!(self.active, ActiveMethod::None) {
+                                return Err(EapError::UnsupportedMethod);
+                            }
+                            if self.preferred_method != EapMethod::EapTtls {
+                                return Ok(Some(build_eap_nak(
+                                    pkt.identifier,
+                                    self.preferred_eap_type(),
+                                )));
+                            }
+                            validate_seed_entropy(&self.seed_entropy)?;
+                            self.session_counter = self.session_counter.wrapping_add(1);
+                            let mut tls_seed = self.derive_domain_seed(b"esp32-eap-tls-seed-v1");
+                            let mut peer_ch =
+                                self.derive_domain_seed(b"esp32-eap-mschapv2-peer-challenge-v1");
                             let mut ch16 = [0u8; 16];
                             ch16.copy_from_slice(&peer_ch[..16]);
-                            self.active = ActiveMethod::Ttls(EapTtlsClient::new(
+                            let tls_cfg = self.make_tls_config(tls_seed);
+                            let sess = EapTtlsClient::new(
                                 &tls_cfg,
                                 self.ttls_phase2,
                                 &self.username,
                                 &self.password,
                                 ch16,
-                            ));
+                            );
+                            zeroize_bytes(&mut tls_seed);
+                            zeroize_bytes(&mut peer_ch);
+                            zeroize_bytes(&mut ch16);
+                            self.active = ActiveMethod::Ttls(sess);
                         }
                         let ActiveMethod::Ttls(ref mut sess) = self.active else {
                             return Err(EapError::UnsupportedMethod);
@@ -247,14 +452,24 @@ impl EapClient {
                         self.sync_msk();
                         Ok(Some(resp))
                     }
-                    _ => Ok(Some(build_eap_nak(
-                        pkt.identifier,
-                        self.preferred_eap_type(),
-                    ))),
+                    _ => {
+                        if !matches!(self.active, ActiveMethod::None) {
+                            return Err(EapError::UnsupportedMethod);
+                        }
+                        Ok(Some(build_eap_nak(
+                            pkt.identifier,
+                            self.preferred_eap_type(),
+                        )))
+                    }
                 }
             }
             EapCode::Response => Err(EapError::MalformedPacket),
         }
+    }
+
+    fn derive_domain_seed(&self, label: &[u8]) -> [u8; 32] {
+        let ctr = self.session_counter.to_be_bytes();
+        sha256_vector(&[label, &ctr, &self.seed_entropy])
     }
 
     fn preferred_eap_type(&self) -> EapType {
@@ -265,16 +480,18 @@ impl EapClient {
         }
     }
 
-    fn make_tls_config(&self) -> TlsConfig<'_> {
+    fn make_tls_config(&self, tls_seed: [u8; 32]) -> TlsConfig<'_> {
         TlsConfig {
             ca_cert_der: self.ca_cert_der.as_deref(),
             cert_der: self.client_cert_der.as_deref(),
+            key_der: self.client_key_der.as_deref(),
             domain_match: self.domain_match.as_deref(),
             disable_time_check: self.disable_time_check,
+            danger_skip_ca_verification: self.danger_skip_ca_verification,
             now_unix: self.now_unix,
             require_client_cert: false,
             suite_b_192: self.suite_b_192,
-            seed_entropy: self.seed_entropy,
+            seed_entropy: tls_seed,
         }
     }
 
@@ -323,25 +540,43 @@ mod tests {
     use super::*;
     use crate::eap_peap::PeapServer;
     use crate::eap_ttls::EapTtlsServer;
-    use crate::eapol::build_eap;
+    use crate::eapol::{build_eap, build_eapol};
+    use crate::x509_min::test_fixtures::{
+        CA_CERT_DER, CLI_CERT_DER, CLI_KEY_DER, SRV_CERT_DER, SRV_KEY_DER, TEST_NOW_UNIX,
+    };
+    use alloc::format;
+
+    fn test_seed(tag: u8) -> [u8; 32] {
+        let mut s = [0u8; 32];
+        for (i, b) in s.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(17).wrapping_add(tag);
+        }
+        s
+    }
+
+    fn server_tls_config(tag: u8, require_client_cert: bool) -> TlsConfig<'static> {
+        let mut cfg = TlsConfig::new(test_seed(tag));
+        cfg.ca_cert_der = Some(CA_CERT_DER);
+        cfg.cert_der = Some(SRV_CERT_DER);
+        cfg.key_der = Some(SRV_KEY_DER);
+        cfg.now_unix = Some(TEST_NOW_UNIX);
+        cfg.require_client_cert = require_client_cert;
+        cfg
+    }
 
     #[test]
     fn eap_tls_loopback_msk_derivation() {
-        let client_cfg = EapClientConfig {
-            method: EapMethod::EapTls,
-            identity: b"device@example.com",
-            client_cert_der: Some(b"\x30\x00"),
-            client_key_der: Some(b"\x30\x00"),
-            seed_entropy: [0x11; 32],
-            ..Default::default()
-        };
+        let mut client_cfg = EapClientConfig::new(test_seed(0x11));
+        client_cfg.method = EapMethod::EapTls;
+        client_cfg.identity = b"device@example.com";
+        client_cfg.ca_cert_der = Some(CA_CERT_DER);
+        client_cfg.client_cert_der = Some(CLI_CERT_DER);
+        client_cfg.client_key_der = Some(CLI_KEY_DER);
+        client_cfg.domain_match = Some("radius.example.com");
+        client_cfg.now_unix = Some(TEST_NOW_UNIX);
         let mut supplicant = EapClient::new(&client_cfg);
 
-        let srv_tls_cfg = TlsConfig {
-            require_client_cert: true,
-            seed_entropy: [0x22; 32],
-            ..Default::default()
-        };
+        let srv_tls_cfg = server_tls_config(0x22, true);
         let mut authenticator = EapTlsSession::new(TlsRole::Server, &srv_tls_cfg);
 
         // 1. Supplicant sends EAPOL-Start
@@ -372,7 +607,7 @@ mod tests {
         );
         let mut next_id = 3u8;
 
-        for _ in 0..16 {
+        for _ in 0..24 {
             let resp_opt = supplicant.handle_eapol(&msg_from_srv).expect("client step");
             let Some(resp_eapol) = resp_opt else {
                 break;
@@ -394,26 +629,23 @@ mod tests {
 
     #[test]
     fn peapv0_mschapv2_loopback_msk_derivation() {
-        let client_cfg = EapClientConfig {
-            method: EapMethod::Peap,
-            identity: b"anonymous",
-            username: b"alice",
-            password: b"s3cr3tPass!",
-            seed_entropy: [0x33; 32],
-            ..Default::default()
-        };
+        let mut client_cfg = EapClientConfig::new(test_seed(0x33));
+        client_cfg.method = EapMethod::Peap;
+        client_cfg.identity = b"anonymous";
+        client_cfg.username = b"alice";
+        client_cfg.password = b"s3cr3tPass!";
+        client_cfg.ca_cert_der = Some(CA_CERT_DER);
+        client_cfg.domain_match = Some("radius.example.com");
+        client_cfg.now_unix = Some(TEST_NOW_UNIX);
         let mut supplicant = EapClient::new(&client_cfg);
 
-        let srv_tls_cfg = TlsConfig {
-            seed_entropy: [0x44; 32],
-            ..Default::default()
-        };
+        let srv_tls_cfg = server_tls_config(0x44, false);
         let mut authenticator = PeapServer::new(&srv_tls_cfg, b"alice", b"s3cr3tPass!", [0x99; 16]);
 
         let mut msg_from_srv = authenticator.build_start_request(1);
         let mut next_id = 2u8;
 
-        for _ in 0..24 {
+        for _ in 0..32 {
             let resp_opt = supplicant.handle_eap(&msg_from_srv).expect("peap client");
             let Some(resp_eap) = resp_opt else {
                 break;
@@ -435,27 +667,25 @@ mod tests {
     #[test]
     fn eap_ttls_pap_chap_mschapv2_loopback_msk_derivation() {
         for phase2 in [TtlsPhase2::Pap, TtlsPhase2::Chap, TtlsPhase2::MschapV2] {
-            let client_cfg = EapClientConfig {
-                method: EapMethod::EapTtls,
-                identity: b"anonymous",
-                username: b"bob",
-                password: b"ttlsSecret42",
-                ttls_phase2: phase2,
-                seed_entropy: [0x55; 32],
-                ..Default::default()
-            };
+            let mut client_cfg = EapClientConfig::new(test_seed(0x55));
+            client_cfg.method = EapMethod::EapTtls;
+            client_cfg.identity = b"anonymous";
+            client_cfg.username = b"bob";
+            client_cfg.password = b"ttlsSecret42";
+            client_cfg.ttls_phase2 = phase2;
+            client_cfg.ca_cert_der = Some(CA_CERT_DER);
+            client_cfg.domain_match = Some("radius.example.com");
+            client_cfg.now_unix = Some(TEST_NOW_UNIX);
             let mut supplicant = EapClient::new(&client_cfg);
 
-            let srv_tls_cfg = TlsConfig {
-                seed_entropy: [0x66; 32],
-                ..Default::default()
-            };
-            let mut authenticator = EapTtlsServer::new(&srv_tls_cfg, b"bob", b"ttlsSecret42");
+            let srv_tls_cfg = server_tls_config(0x66, false);
+            let mut authenticator =
+                EapTtlsServer::with_phase2(&srv_tls_cfg, phase2, b"bob", b"ttlsSecret42");
 
             let mut msg_from_srv = authenticator.build_start_request(1);
             let mut next_id = 2u8;
 
-            for _ in 0..20 {
+            for _ in 0..32 {
                 let resp_opt = supplicant.handle_eap(&msg_from_srv).expect("ttls client");
                 let Some(resp_eap) = resp_opt else {
                     break;
@@ -474,5 +704,117 @@ mod tests {
                 "MSK mismatch for {phase2:?}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_unauthenticated_eap_success_before_method_completion() {
+        let client_cfg = EapClientConfig::new(test_seed(0x71));
+        let mut supplicant = EapClient::new(&client_cfg);
+        let forged_success = build_eap(EapCode::Success, 1, None, &[]);
+        assert_eq!(
+            supplicant.handle_eap(&forged_success),
+            Err(EapError::NotEstablished)
+        );
+        assert!(!supplicant.is_succeeded());
+    }
+
+    #[test]
+    fn enforces_preferred_method_and_blocks_mid_handshake_switch() {
+        let mut client_cfg = EapClientConfig::new(test_seed(0x72));
+        client_cfg.method = EapMethod::EapTls;
+        client_cfg.ca_cert_der = Some(CA_CERT_DER);
+        client_cfg.now_unix = Some(TEST_NOW_UNIX);
+        let mut supplicant = EapClient::new(&client_cfg);
+
+        // Server tries to downgrade EapTls supplicant to PEAP -> must return EAP-Nak proposing EapTls.
+        let peap_start = build_eap(EapCode::Request, 1, Some(EapType::Peap), &[0x20]);
+        let resp = supplicant
+            .handle_eap(&peap_start)
+            .expect("nak")
+            .expect("nak bytes");
+        let parsed = parse_eap(&resp).expect("parse nak");
+        assert_eq!(parsed.eap_type, Some(EapType::Nak));
+        assert_eq!(parsed.data, &[u8::from(EapType::EapTls)]);
+
+        // Same for EAP-TTLS downgrade attempt.
+        let ttls_start = build_eap(EapCode::Request, 2, Some(EapType::EapTtls), &[0x20]);
+        let resp2 = supplicant
+            .handle_eap(&ttls_start)
+            .expect("nak2")
+            .expect("nak2 bytes");
+        let parsed2 = parse_eap(&resp2).expect("parse nak2");
+        assert_eq!(parsed2.eap_type, Some(EapType::Nak));
+        assert_eq!(parsed2.data, &[u8::from(EapType::EapTls)]);
+
+        // Start legitimate EAP-TLS handshake, then try switching to PEAP mid-handshake -> Err.
+        let tls_start = build_eap(EapCode::Request, 3, Some(EapType::EapTls), &[0x20]);
+        let _ = supplicant.handle_eap(&tls_start).expect("tls start");
+        assert_eq!(
+            supplicant.handle_eap(&peap_start),
+            Err(EapError::UnsupportedMethod)
+        );
+    }
+
+    #[test]
+    fn rejects_default_or_degenerate_seed_and_redacts_debug() {
+        let default_cfg = EapClientConfig::default();
+        assert!(!default_cfg.disable_time_check);
+        assert!(!default_cfg.danger_skip_ca_verification);
+
+        let mut supplicant = EapClient::new(&default_cfg);
+        let tls_start = build_eap(EapCode::Request, 1, Some(EapType::EapTls), &[0x20]);
+        assert_eq!(
+            supplicant.handle_eap(&tls_start),
+            Err(EapError::TlsHandshakeFailed)
+        );
+
+        let mut secret_cfg = EapClientConfig::new(test_seed(0x88));
+        secret_cfg.password = b"TopSecretWifiPwd";
+        secret_cfg.client_key_der = Some(b"PrivateKeyBytes");
+        let cfg_dbg = format!("{secret_cfg:?}");
+        assert!(cfg_dbg.contains("[REDACTED]"));
+        assert!(!cfg_dbg.contains("TopSecretWifiPwd"));
+        let cli = EapClient::new(&secret_cfg);
+        let cli_dbg = format!("{cli:?}");
+        assert!(cli_dbg.contains("[REDACTED]"));
+        assert!(!cli_dbg.contains("TopSecretWifiPwd"));
+    }
+
+    #[test]
+    fn ttls_server_rejects_disallowed_phase2_method() {
+        let mut client_cfg = EapClientConfig::new(test_seed(0x91));
+        client_cfg.method = EapMethod::EapTtls;
+        client_cfg.username = b"bob";
+        client_cfg.password = b"ttlsSecret42";
+        client_cfg.ttls_phase2 = TtlsPhase2::Pap;
+        client_cfg.ca_cert_der = Some(CA_CERT_DER);
+        client_cfg.domain_match = Some("radius.example.com");
+        client_cfg.now_unix = Some(TEST_NOW_UNIX);
+        let mut supplicant = EapClient::new(&client_cfg);
+
+        // Server strictly requires MSCHAPv2, not PAP.
+        let srv_tls_cfg = server_tls_config(0x92, false);
+        let mut authenticator =
+            EapTtlsServer::with_phase2(&srv_tls_cfg, TtlsPhase2::MschapV2, b"bob", b"ttlsSecret42");
+
+        let mut msg_from_srv = authenticator.build_start_request(1);
+        let mut next_id = 2u8;
+        let mut saw_auth_err = false;
+        for _ in 0..32 {
+            let Some(resp_eap) = supplicant.handle_eap(&msg_from_srv).expect("client") else {
+                break;
+            };
+            let parsed = parse_eap(&resp_eap).expect("eap");
+            match authenticator.step(next_id, parsed.data) {
+                Ok(next) => msg_from_srv = next,
+                Err(EapError::AuthenticationFailed) => {
+                    saw_auth_err = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected error: {e:?}"),
+            }
+            next_id = next_id.wrapping_add(1);
+        }
+        assert!(saw_auth_err);
     }
 }

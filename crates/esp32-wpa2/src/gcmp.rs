@@ -291,8 +291,10 @@ fn gcm_ad(
     j0[..12].copy_from_slice(iv);
     j0[12..16].copy_from_slice(&1u32.to_be_bytes());
 
-    let expected_tag = gcm_tag(gcm, &h, &j0, aad, ct);
-    if !ct_eq(&expected_tag, rx_tag) {
+    let mut expected_tag = gcm_tag(gcm, &h, &j0, aad, ct);
+    let tag_ok = ct_eq(&expected_tag, rx_tag);
+    zeroize_bytes(&mut expected_tag);
+    if !tag_ok {
         zeroize_bytes(&mut h);
         zeroize_bytes(&mut j0);
         return Err(GcmpError::AuthFailed);

@@ -7,6 +7,17 @@ use core::fmt;
 
 use esp32_wpa2::crypto::aes::aes_128_cbc_decrypt;
 
+use crate::frames_80211::volatile_zeroize;
+
+/// Stack buffer wrapper that scrubs its bytes with volatile writes on drop.
+struct ZeroizeBuf<const N: usize>([u8; N]);
+
+impl<const N: usize> Drop for ZeroizeBuf<N> {
+    fn drop(&mut self) {
+        volatile_zeroize(&mut self.0);
+    }
+}
+
 /// Default channel-hopping sequence covering 2.4 GHz ISM channels 1..=13.
 pub const DEFAULT_SCAN_CHANNELS: [u8; 13] = [1, 6, 11, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13];
 
@@ -115,7 +126,7 @@ impl SmartConfigRxFrame {
 }
 
 /// Decoded Wi-Fi provisioning credentials and sender metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SmartConfigResult {
     /// Protocol that produced this result.
     pub protocol: SmartConfigProtocol,
@@ -135,15 +146,36 @@ pub struct SmartConfigResult {
     pub token: u8,
 }
 
+impl fmt::Debug for SmartConfigResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SmartConfigResult")
+            .field("protocol", &self.protocol)
+            .field("ssid_len", &self.ssid_len)
+            .field("password", &"<redacted>")
+            .field("password_len", &self.password_len)
+            .field("bssid", &self.bssid)
+            .field("token_ip", &self.token_ip)
+            .field("token", &self.token)
+            .finish()
+    }
+}
+
+impl Drop for SmartConfigResult {
+    fn drop(&mut self) {
+        volatile_zeroize(&mut self.password);
+        volatile_zeroize(&mut self.ssid);
+    }
+}
+
 impl SmartConfigResult {
     /// Returns the decoded SSID slice.
     pub fn ssid(&self) -> &[u8] {
-        &self.ssid[..usize::from(self.ssid_len)]
+        &self.ssid[..usize::from(self.ssid_len).min(self.ssid.len())]
     }
 
     /// Returns the decoded passphrase slice.
     pub fn password(&self) -> &[u8] {
-        &self.password[..usize::from(self.password_len)]
+        &self.password[..usize::from(self.password_len).min(self.password.len())]
     }
 
     /// Builds the UDP completion ACK packet for the decoded protocol.
@@ -197,7 +229,7 @@ pub struct SmartConfigAckPacket {
 impl SmartConfigAckPacket {
     /// Returns the valid UDP payload slice.
     pub fn payload(&self) -> &[u8] {
-        &self.payload[..usize::from(self.payload_len)]
+        &self.payload[..usize::from(self.payload_len).min(self.payload.len())]
     }
 }
 
@@ -214,7 +246,7 @@ enum DecoderState {
 }
 
 /// Internal `EspTouch` V1/V2 datum accumulator.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 struct EspTouchDecoder {
     base_len: u16,
     pending_idx: Option<u8>,
@@ -222,6 +254,23 @@ struct EspTouchDecoder {
     buf: [u8; MAX_PAYLOAD_LEN],
     received: [bool; MAX_PAYLOAD_LEN],
     expected_len: Option<usize>,
+}
+
+impl fmt::Debug for EspTouchDecoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EspTouchDecoder")
+            .field("base_len", &self.base_len)
+            .field("pending_idx", &self.pending_idx)
+            .field("expected_len", &self.expected_len)
+            .field("buf", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for EspTouchDecoder {
+    fn drop(&mut self) {
+        volatile_zeroize(&mut self.buf);
+    }
 }
 
 impl EspTouchDecoder {
@@ -240,7 +289,7 @@ impl EspTouchDecoder {
         self.base_len = base_len;
         self.pending_idx = None;
         self.pending_high = None;
-        self.buf = [0u8; MAX_PAYLOAD_LEN];
+        volatile_zeroize(&mut self.buf);
         self.received = [false; MAX_PAYLOAD_LEN];
         self.expected_len = None;
     }
@@ -249,7 +298,7 @@ impl EspTouchDecoder {
         &mut self,
         frame_len: u16,
         bssid: [u8; 6],
-        v2_key: Option<([u8; 16], [u8; 16])>,
+        v2_key: Option<&([u8; 16], [u8; 16])>,
     ) -> Result<Option<SmartConfigResult>, SmartConfigError> {
         let Some(val) = frame_len.checked_sub(self.base_len) else {
             return Ok(None);
@@ -309,7 +358,7 @@ impl EspTouchDecoder {
         &self,
         total: usize,
         bssid: [u8; 6],
-        v2_key: Option<([u8; 16], [u8; 16])>,
+        v2_key: Option<&([u8; 16], [u8; 16])>,
     ) -> Result<SmartConfigResult, SmartConfigError> {
         if self.buf[1] == ESPTOUCH_V2_MARKER {
             return self.finalize_v2(total, bssid, v2_key);
@@ -372,7 +421,7 @@ impl EspTouchDecoder {
         &self,
         total: usize,
         bssid: [u8; 6],
-        v2_key: Option<([u8; 16], [u8; 16])>,
+        v2_key: Option<&([u8; 16], [u8; 16])>,
     ) -> Result<SmartConfigResult, SmartConfigError> {
         let Some((key, iv)) = v2_key else {
             return Err(SmartConfigError::MissingV2Key);
@@ -385,49 +434,52 @@ impl EspTouchDecoder {
             return Err(SmartConfigError::DecryptError);
         }
 
-        let mut plain = [0u8; MAX_PAYLOAD_LEN];
-        plain[..cipher_len].copy_from_slice(&self.buf[2..total]);
-        aes_128_cbc_decrypt(&key, &iv, &mut plain[..cipher_len])
+        let mut plain = ZeroizeBuf([0u8; MAX_PAYLOAD_LEN]);
+        plain.0[..cipher_len].copy_from_slice(&self.buf[2..total]);
+        aes_128_cbc_decrypt(key, iv, &mut plain.0[..cipher_len])
             .map_err(|_| SmartConfigError::DecryptError)?;
 
-        let pad_len = usize::from(plain[cipher_len - 1]);
-        if pad_len == 0 || pad_len > 16 || pad_len > cipher_len {
+        // Constant-time PKCS#7 validation across the full last 16-byte block.
+        let pad_byte = plain.0[cipher_len - 1];
+        let pad_len = usize::from(pad_byte);
+        let mut bad_pad = u8::from(pad_len == 0 || pad_len > 16 || pad_len > cipher_len);
+        let last_block = &plain.0[cipher_len - 16..cipher_len];
+        let pad_start = 16usize.saturating_sub(pad_len.min(16));
+        for (i, &b) in last_block.iter().enumerate() {
+            let in_pad = u8::from(i >= pad_start);
+            bad_pad |= (b ^ pad_byte) & in_pad.wrapping_neg();
+        }
+        if bad_pad != 0 {
             return Err(SmartConfigError::DecryptError);
         }
         let unpadded_len = cipher_len - pad_len;
-        if !plain[unpadded_len..cipher_len]
-            .iter()
-            .all(|&b| usize::from(b) == pad_len)
-        {
+        if unpadded_len < 9 {
             return Err(SmartConfigError::DecryptError);
         }
-        if unpadded_len < 9 {
-            return Err(SmartConfigError::InvalidLength);
-        }
 
-        let ssid_len = usize::from(plain[0]);
-        let pwd_len = usize::from(plain[1]);
-        let bssid_crc = plain[2];
+        let ssid_len = usize::from(plain.0[0]);
+        let pwd_len = usize::from(plain.0[1]);
+        let bssid_crc = plain.0[2];
         if crc8_maxim(&bssid) != bssid_crc {
-            return Err(SmartConfigError::CrcMismatch);
+            return Err(SmartConfigError::DecryptError);
         }
         if ssid_len > MAX_SSID_LEN || pwd_len > MAX_PASSWORD_LEN {
-            return Err(SmartConfigError::InvalidLength);
+            return Err(SmartConfigError::DecryptError);
         }
         let expected_unpadded = 8 + pwd_len + ssid_len + 1;
         if unpadded_len != expected_unpadded {
-            return Err(SmartConfigError::InvalidLength);
+            return Err(SmartConfigError::DecryptError);
         }
-        if crc8_maxim(&plain[..unpadded_len - 1]) != plain[unpadded_len - 1] {
-            return Err(SmartConfigError::CrcMismatch);
+        if crc8_maxim(&plain.0[..unpadded_len - 1]) != plain.0[unpadded_len - 1] {
+            return Err(SmartConfigError::DecryptError);
         }
 
-        let token_ip = [plain[3], plain[4], plain[5], plain[6]];
-        let token = plain[7];
+        let token_ip = [plain.0[3], plain.0[4], plain.0[5], plain.0[6]];
+        let token = plain.0[7];
         let mut password = [0u8; MAX_PASSWORD_LEN];
-        password[..pwd_len].copy_from_slice(&plain[8..8 + pwd_len]);
+        password[..pwd_len].copy_from_slice(&plain.0[8..8 + pwd_len]);
         let mut ssid = [0u8; MAX_SSID_LEN];
-        ssid[..ssid_len].copy_from_slice(&plain[8 + pwd_len..8 + pwd_len + ssid_len]);
+        ssid[..ssid_len].copy_from_slice(&plain.0[8 + pwd_len..8 + pwd_len + ssid_len]);
 
         Ok(SmartConfigResult {
             protocol: SmartConfigProtocol::EspTouchV2,
@@ -443,7 +495,7 @@ impl EspTouchDecoder {
 }
 
 /// Internal `AirKiss` magic/prefix/sequence accumulator.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 struct AirKissDecoder {
     base_len: u16,
     magic_nibbles: [Option<u8>; 4],
@@ -457,6 +509,25 @@ struct AirKissDecoder {
     seq_byte_count: usize,
     payload: [u8; MAX_PAYLOAD_LEN],
     received: [bool; MAX_PAYLOAD_LEN],
+}
+
+impl fmt::Debug for AirKissDecoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AirKissDecoder")
+            .field("base_len", &self.base_len)
+            .field("total_len", &self.total_len)
+            .field("pwd_len", &self.pwd_len)
+            .field("seq_idx", &self.seq_idx)
+            .field("payload", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for AirKissDecoder {
+    fn drop(&mut self) {
+        volatile_zeroize(&mut self.payload);
+        volatile_zeroize(&mut self.seq_bytes);
+    }
 }
 
 impl AirKissDecoder {
@@ -486,9 +557,9 @@ impl AirKissDecoder {
         self.pwd_len = None;
         self.seq_crc7 = None;
         self.seq_idx = None;
-        self.seq_bytes = [0u8; 4];
+        volatile_zeroize(&mut self.seq_bytes);
         self.seq_byte_count = 0;
-        self.payload = [0u8; MAX_PAYLOAD_LEN];
+        volatile_zeroize(&mut self.payload);
         self.received = [false; MAX_PAYLOAD_LEN];
     }
 
@@ -502,17 +573,16 @@ impl AirKissDecoder {
         };
 
         if val < 0x40 {
-            if self.total_len.is_none() {
-                let slot = usize::from((val >> 4) & 0x03);
-                self.magic_nibbles[slot] = Some((val & 0x0f) as u8);
-                if let [Some(h_len), Some(l_len), Some(h_crc), Some(l_crc)] = self.magic_nibbles {
-                    let total = usize::from((h_len << 4) | l_len);
-                    if total == 0 || total > MAX_PAYLOAD_LEN {
-                        return Err(SmartConfigError::InvalidLength);
-                    }
-                    self.total_len = Some(total);
-                    self.ssid_crc = Some((h_crc << 4) | l_crc);
+            let slot = usize::from((val >> 4) & 0x03);
+            self.magic_nibbles[slot] = Some((val & 0x0f) as u8);
+            if let [Some(h_len), Some(l_len), Some(h_crc), Some(l_crc)] = self.magic_nibbles {
+                self.magic_nibbles = [None; 4];
+                let total = usize::from((h_len << 4) | l_len);
+                if total == 0 || total > MAX_PAYLOAD_LEN {
+                    return Err(SmartConfigError::InvalidLength);
                 }
+                self.total_len = Some(total);
+                self.ssid_crc = Some((h_crc << 4) | l_crc);
             }
             return Ok(None);
         }
@@ -521,6 +591,7 @@ impl AirKissDecoder {
             let slot = usize::from(((val - 0x40) >> 4) & 0x03);
             self.prefix_nibbles[slot] = Some((val & 0x0f) as u8);
             if let [Some(h_pwd), Some(l_pwd), Some(h_crc), Some(l_crc)] = self.prefix_nibbles {
+                self.prefix_nibbles = [None; 4];
                 let pwd_len = (h_pwd << 4) | l_pwd;
                 let pwd_crc = (h_crc << 4) | l_crc;
                 if crc8_maxim(&[pwd_len]) != pwd_crc {
@@ -535,8 +606,10 @@ impl AirKissDecoder {
         }
 
         if (0x80..0x100).contains(&val) {
-            // Commit any completed previous sequence block if a new header arrives.
-            if let Some(res) = self.commit_seq_block(bssid)? {
+            // Commit any completed previous sequence block if a new header arrives,
+            // preserving the newly arrived header byte even if the prior block fails CRC.
+            let commit_res = self.commit_seq_block(bssid);
+            if let Ok(Some(res)) = commit_res {
                 return Ok(Some(res));
             }
             let byte7 = (val & 0x7f) as u8;
@@ -551,6 +624,7 @@ impl AirKissDecoder {
                 self.seq_idx = None;
                 self.seq_byte_count = 0;
             }
+            commit_res?;
             return Ok(None);
         }
 
@@ -665,7 +739,7 @@ impl AirKissDecoder {
 }
 
 /// Promiscuous channel-hopping SmartConfig decoder for `EspTouch` V1/V2 and `AirKiss`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SmartConfigDecoder {
     state: DecoderState,
     channels: [u8; 13],
@@ -680,6 +754,28 @@ pub struct SmartConfigDecoder {
     v2_key: Option<([u8; 16], [u8; 16])>,
     esptouch: EspTouchDecoder,
     airkiss: AirKissDecoder,
+}
+
+impl fmt::Debug for SmartConfigDecoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SmartConfigDecoder")
+            .field("state", &self.state)
+            .field("locked_channel", &self.locked_channel)
+            .field("locked_src_mac", &self.locked_src_mac)
+            .field("v2_key", &self.v2_key.as_ref().map(|_| "<redacted>"))
+            .field("esptouch", &self.esptouch)
+            .field("airkiss", &self.airkiss)
+            .finish()
+    }
+}
+
+impl Drop for SmartConfigDecoder {
+    fn drop(&mut self) {
+        if let Some((ref mut key, ref mut iv)) = self.v2_key {
+            volatile_zeroize(key);
+            volatile_zeroize(iv);
+        }
+    }
 }
 
 impl Default for SmartConfigDecoder {
@@ -717,6 +813,10 @@ impl SmartConfigDecoder {
 
     /// Sets or updates the AES-128-CBC key and IV used for `EspTouch` V2 decryption.
     pub fn set_esptouch_v2_key(&mut self, key: [u8; 16], iv: [u8; 16]) {
+        if let Some((ref mut old_k, ref mut old_iv)) = self.v2_key {
+            volatile_zeroize(old_k);
+            volatile_zeroize(old_iv);
+        }
         self.v2_key = Some((key, iv));
     }
 
@@ -790,9 +890,10 @@ impl SmartConfigDecoder {
             }
         }
 
+        let frame_len = u16::try_from(mpdu.len()).map_err(|_| SmartConfigError::InvalidFrame)?;
         let frame = SmartConfigRxFrame {
             channel,
-            frame_len: mpdu.len() as u16,
+            frame_len,
             bssid,
             src_mac,
             dst_mac,
@@ -825,7 +926,7 @@ impl SmartConfigDecoder {
                 }
                 let res = self
                     .esptouch
-                    .feed(frame.frame_len, frame.bssid, self.v2_key)?;
+                    .feed(frame.frame_len, frame.bssid, self.v2_key.as_ref())?;
                 if res.is_some() {
                     self.state = DecoderState::Done;
                 }
@@ -866,7 +967,11 @@ impl SmartConfigDecoder {
         if self.preamble_count == 4 {
             let [l0, l1, l2, l3] = self.preamble_lens;
             // EspTouch guide code: [base + 515, base + 514, base + 513, base + 512]
-            if l3 >= 512 && l0 == l3 + 3 && l1 == l3 + 2 && l2 == l3 + 1 {
+            if l3 >= 512
+                && l0.checked_sub(l3) == Some(3)
+                && l1.checked_sub(l3) == Some(2)
+                && l2.checked_sub(l3) == Some(1)
+            {
                 self.locked_channel = Some(frame.channel);
                 self.locked_src_mac = Some(frame.src_mac);
                 self.esptouch.reset(l3 - 512);
@@ -874,7 +979,11 @@ impl SmartConfigDecoder {
                 return;
             }
             // AirKiss leading preamble: [base + 1, base + 2, base + 3, base + 4]
-            if l0 >= 1 && l1 == l0 + 1 && l2 == l0 + 2 && l3 == l0 + 3 {
+            if l0 >= 1
+                && l1.checked_sub(l0) == Some(1)
+                && l2.checked_sub(l0) == Some(2)
+                && l3.checked_sub(l0) == Some(3)
+            {
                 self.locked_channel = Some(frame.channel);
                 self.locked_src_mac = Some(frame.src_mac);
                 self.airkiss.reset(l0 - 1);
@@ -1217,5 +1326,108 @@ mod tests {
         assert!(decoder.is_channel_locked());
         assert_eq!(decoder.current_channel(), 11);
         assert_eq!(decoder.advance_hop(300), None);
+    }
+
+    #[test]
+    fn smartconfig_hardening_bounds_redaction_airkiss_resync_and_overflow() {
+        // 1. Large frame_len near u16::MAX must not overflow in detect_preamble.
+        let mut decoder = SmartConfigDecoder::with_esptouch_v2_key([0x55; 16], [0xAA; 16]);
+        let bssid = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc];
+        for len in [u16::MAX, u16::MAX, u16::MAX, u16::MAX] {
+            assert!(decoder.feed_frame(&make_frame(1, len, bssid)).is_ok());
+        }
+        assert!(!decoder.is_channel_locked());
+
+        // 2. Oversized MPDU (> u16::MAX) rejected cleanly without truncating length.
+        let mut big = [0u8; (u16::MAX as usize) + 10];
+        big[0] = 0x08;
+        big[1] = 0x01;
+        big[16..22].copy_from_slice(&[0xFF; 6]);
+        assert_eq!(
+            decoder.feed_80211_frame(1, &big),
+            Err(SmartConfigError::InvalidFrame)
+        );
+
+        // 3. SmartConfigResult & SmartConfigAckPacket clamp out-of-bounds lengths safely.
+        struct StackStr {
+            buf: [u8; 512],
+            len: usize,
+        }
+        impl fmt::Write for StackStr {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                let bytes = s.as_bytes();
+                let take = bytes.len().min(self.buf.len() - self.len);
+                self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+                self.len += take;
+                Ok(())
+            }
+        }
+        impl StackStr {
+            fn as_str(&self) -> &str {
+                core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+            }
+        }
+
+        let mut res = SmartConfigResult {
+            protocol: SmartConfigProtocol::EspTouchV1,
+            ssid: [b'S'; MAX_SSID_LEN],
+            ssid_len: 200,
+            password: [b'P'; MAX_PASSWORD_LEN],
+            password_len: 200,
+            bssid,
+            token_ip: [0; 4],
+            token: 0,
+        };
+        assert_eq!(res.ssid().len(), MAX_SSID_LEN);
+        assert_eq!(res.password().len(), MAX_PASSWORD_LEN);
+        res.password[..4].copy_from_slice(b"Sec!");
+        let mut dbg_res = StackStr {
+            buf: [0; 512],
+            len: 0,
+        };
+        let _ = fmt::write(&mut dbg_res, format_args!("{res:?}"));
+        assert!(!dbg_res.as_str().contains("Sec!"));
+        assert!(dbg_res.as_str().contains("<redacted>"));
+
+        let mut dbg_dec = StackStr {
+            buf: [0; 512],
+            len: 0,
+        };
+        let _ = fmt::write(&mut dbg_dec, format_args!("{decoder:?}"));
+        assert!(dbg_dec.as_str().contains("<redacted>"));
+
+        let ack = SmartConfigAckPacket {
+            dst_ip: [0; 4],
+            dst_port: 0,
+            payload: [0; MAX_ACK_PAYLOAD_LEN],
+            payload_len: 255,
+        };
+        assert_eq!(ack.payload().len(), MAX_ACK_PAYLOAD_LEN);
+
+        // 4. AirKiss allows updated magic cycles and preserves incoming header on prior CRC fail.
+        let mut ak = AirKissDecoder::new();
+        ak.reset(0);
+        // Corrupted first magic cycle (total_len = 50, ssid_crc = 0xFF)
+        for v in [0x03u16, 0x12, 0x2F, 0x3F] {
+            assert!(ak.feed(v, bssid).is_ok());
+        }
+        assert_eq!(ak.total_len, Some(0x32));
+        // Retransmitted clean magic cycle updates total_len and ssid_crc.
+        for v in [0x01u16, 0x10, 0x2A, 0x3B] {
+            assert!(ak.feed(v, bssid).is_ok());
+        }
+        assert_eq!(ak.total_len, Some(0x10));
+        assert_eq!(ak.ssid_crc, Some(0xAB));
+
+        // Partial sequence block with bad CRC followed by new header byte 0x80 | 0x42
+        assert!(ak.feed(0x80 | 0x01, bssid).is_ok()); // bad crc7
+        assert!(ak.feed(0x80 | 0x00, bssid).is_ok()); // seq_idx = 0
+        assert!(ak.feed(0x100 | 0x55, bssid).is_ok()); // 1 byte of data
+        assert_eq!(
+            ak.feed(0x80 | 0x42, bssid),
+            Err(SmartConfigError::CrcMismatch)
+        );
+        // Incoming header 0x42 must be preserved as the new seq_crc7.
+        assert_eq!(ak.seq_crc7, Some(0x42));
     }
 }

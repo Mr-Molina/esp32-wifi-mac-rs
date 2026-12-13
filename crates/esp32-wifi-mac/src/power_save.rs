@@ -14,6 +14,12 @@ pub const DEFAULT_BEACON_INTERVAL_TU: u16 = 100;
 /// Default active-traffic holdoff in milliseconds before entering Modem Sleep.
 pub const DEFAULT_ACTIVE_TRAFFIC_HOLD_MS: u32 = 50;
 
+/// Retry interval in milliseconds for unacknowledged `Null-Data (PM=1)` frames.
+pub const SLEEP_ACK_RETRY_INTERVAL_MS: u64 = 50;
+
+/// Maximum number of `Null-Data (PM=1)` retries before returning to `PmState::Awake`.
+pub const MAX_SLEEP_ACK_RETRIES: u8 = 3;
+
 /// Internal power-management transition state for [`ModemSleepScheduler`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PmState {
@@ -75,6 +81,9 @@ pub struct ModemSleepScheduler {
     unicast_pending: bool,
     uapsd_ac_mask: u8,
     wake_with_pm0_on_burst: bool,
+    pending_pm0_exit: bool,
+    sleep_ack_sent_ms: u64,
+    sleep_ack_retries: u8,
 }
 
 impl Default for ModemSleepScheduler {
@@ -101,6 +110,9 @@ impl ModemSleepScheduler {
             unicast_pending: false,
             uapsd_ac_mask: 0,
             wake_with_pm0_on_burst: false,
+            pending_pm0_exit: false,
+            sleep_ack_sent_ms: 0,
+            sleep_ack_retries: 0,
         }
     }
 
@@ -114,16 +126,30 @@ impl ModemSleepScheduler {
         self.next_tbtt_tsf_us = 0;
         self.dtim_bcast_pending = false;
         self.unicast_pending = false;
+        self.pending_pm0_exit = false;
+        self.sleep_ack_sent_ms = 0;
+        self.sleep_ack_retries = 0;
     }
 
     /// Sets the active [`PowerSaveMode`].
+    ///
+    /// When transitioning to [`PowerSaveMode::None`] while sleeping or in a PM=1
+    /// state, `rf_awake` is preserved so the next [`Self::poll_tick`] (or
+    /// [`Self::on_tx_wakeup`]) emits [`SleepAction::WakePhy`] and
+    /// `Null-Data (PM=0)` before resuming active CAM mode.
     pub fn set_mode(&mut self, mode: PowerSaveMode) {
+        let was_pm1 = self.pm_state != PmState::Awake;
         self.mode = mode;
         if mode == PowerSaveMode::None {
-            self.pm_state = PmState::Awake;
-            self.rf_awake = true;
             self.dtim_bcast_pending = false;
             self.unicast_pending = false;
+            self.sleep_ack_retries = 0;
+            if was_pm1 {
+                self.pending_pm0_exit = true;
+            }
+            if self.rf_awake && !was_pm1 {
+                self.pm_state = PmState::Awake;
+            }
         }
     }
 
@@ -210,22 +236,45 @@ impl ModemSleepScheduler {
                 u64::from(self.listen_interval.max(u16::from(self.dtim_period.max(1))))
             }
         };
-        let target_tbtt = if self.next_tbtt_tsf_us > now_tsf_us {
+        let max_tbtt_ahead = bi_us.saturating_mul(16);
+        let tbtt_valid = self.next_tbtt_tsf_us > now_tsf_us
+            && self.next_tbtt_tsf_us != u64::MAX
+            && self.next_tbtt_tsf_us.saturating_sub(now_tsf_us) <= max_tbtt_ahead;
+        let target_tbtt = if tbtt_valid {
             let extra = step_beacons.saturating_sub(1).saturating_mul(bi_us);
             self.next_tbtt_tsf_us.saturating_add(extra)
         } else {
             now_tsf_us.saturating_add(step_beacons.saturating_mul(bi_us))
         };
-        target_tbtt.saturating_sub(TBTT_WAKE_MARGIN_US)
+        let wake = target_tbtt.saturating_sub(TBTT_WAKE_MARGIN_US);
+        if wake <= now_tsf_us {
+            let min_target = now_tsf_us
+                .saturating_add(TBTT_WAKE_MARGIN_US)
+                .saturating_add(1);
+            let deficit = min_target.saturating_sub(target_tbtt);
+            let extra_intervals = deficit.div_ceil(bi_us);
+            let advanced_tbtt = target_tbtt.saturating_add(extra_intervals.saturating_mul(bi_us));
+            advanced_tbtt
+                .saturating_sub(TBTT_WAKE_MARGIN_US)
+                .max(now_tsf_us)
+        } else {
+            wake
+        }
     }
 
     /// Evaluates periodic tick transitions (entering sleep after holdoff, or waking on TBTT).
     pub fn poll_tick(&mut self, now_ms: u64, now_tsf_us: u64, tbtt_due: bool) -> SleepAction {
+        let _ = now_tsf_us;
         if self.mode == PowerSaveMode::None {
             if !self.rf_awake {
                 self.rf_awake = true;
                 self.pm_state = PmState::Awake;
                 return SleepAction::WakePhy;
+            }
+            if self.pending_pm0_exit {
+                self.pending_pm0_exit = false;
+                self.pm_state = PmState::Awake;
+                return SleepAction::SendNullDataPm { pm: false };
             }
             return SleepAction::None;
         }
@@ -242,12 +291,22 @@ impl ModemSleepScheduler {
                 let hold = u64::from(self.active_traffic_hold_ms);
                 if now_ms.saturating_sub(self.last_activity_ms) >= hold {
                     self.pm_state = PmState::WaitingSleepAck;
+                    self.sleep_ack_sent_ms = now_ms;
+                    self.sleep_ack_retries = 0;
                     return SleepAction::SendNullDataPm { pm: true };
                 }
             }
             PmState::WaitingSleepAck => {
-                // Retry Null-Data(PM=1) if still waiting; handled by caller on ACK.
-                let _ = now_tsf_us;
+                if now_ms.saturating_sub(self.sleep_ack_sent_ms) >= SLEEP_ACK_RETRY_INTERVAL_MS {
+                    if self.sleep_ack_retries < MAX_SLEEP_ACK_RETRIES {
+                        self.sleep_ack_retries += 1;
+                        self.sleep_ack_sent_ms = now_ms;
+                        return SleepAction::SendNullDataPm { pm: true };
+                    }
+                    self.pm_state = PmState::Awake;
+                    self.sleep_ack_retries = 0;
+                    self.last_activity_ms = now_ms;
+                }
             }
             PmState::BeaconWait
             | PmState::DtimBcastWait
@@ -259,9 +318,19 @@ impl ModemSleepScheduler {
 
     /// Called after `Null-Data (PM=1)` is ACKed by the AP.
     pub fn on_null_data_pm1_acked(&mut self, now_tsf_us: u64) -> SleepAction {
+        self.sleep_ack_retries = 0;
         if self.mode == PowerSaveMode::None {
+            if !self.rf_awake {
+                self.rf_awake = true;
+                self.pm_state = PmState::Awake;
+                return SleepAction::WakePhy;
+            }
+            if self.pending_pm0_exit {
+                self.pending_pm0_exit = false;
+                self.pm_state = PmState::Awake;
+                return SleepAction::SendNullDataPm { pm: false };
+            }
             self.pm_state = PmState::Awake;
-            self.rf_awake = true;
             return SleepAction::None;
         }
         let next_wake_tsf_us = self.compute_next_wake_tsf_us(now_tsf_us);
@@ -281,9 +350,27 @@ impl ModemSleepScheduler {
         self.dtim_period = tim.dtim_period.max(1);
         self.beacon_interval_tu = beacon_interval_tu.max(1);
         let bi_us = u64::from(self.beacon_interval_tu) * 1024;
-        self.next_tbtt_tsf_us = beacon_tsf_us.saturating_add(bi_us);
+        self.next_tbtt_tsf_us = beacon_tsf_us.checked_add(bi_us).unwrap_or(0);
 
         if self.mode == PowerSaveMode::None {
+            return SleepAction::None;
+        }
+
+        // Only transition into sleep-drain states when already in a PM=1 wakeup/drain state.
+        // If Awake (CAM PM=0), never transition into DtimBcastWait/PsPollWait/UapsdServicePeriod
+        // or EnterSleep without an ACKed Null-Data(PM=1); if the AP nonetheless flags our AID
+        // in TIM while Awake, issue a single PS-Poll while remaining Awake.
+        if !matches!(
+            self.pm_state,
+            PmState::BeaconWait
+                | PmState::DtimBcastWait
+                | PmState::PsPollWait
+                | PmState::UapsdServicePeriod
+        ) {
+            if self.pm_state == PmState::Awake && tim.unicast_buffered {
+                self.last_activity_ms = now_ms;
+                return SleepAction::SendPsPoll;
+            }
             return SleepAction::None;
         }
 
@@ -300,20 +387,10 @@ impl ModemSleepScheduler {
             return self.request_unicast_delivery(now_ms);
         }
 
-        if matches!(
-            self.pm_state,
-            PmState::BeaconWait
-                | PmState::DtimBcastWait
-                | PmState::PsPollWait
-                | PmState::UapsdServicePeriod
-        ) {
-            let next_wake_tsf_us = self.compute_next_wake_tsf_us(beacon_tsf_us);
-            self.rf_awake = false;
-            self.pm_state = PmState::Sleeping;
-            return SleepAction::EnterSleep { next_wake_tsf_us };
-        }
-
-        SleepAction::None
+        let next_wake_tsf_us = self.compute_next_wake_tsf_us(beacon_tsf_us);
+        self.rf_awake = false;
+        self.pm_state = PmState::Sleeping;
+        SleepAction::EnterSleep { next_wake_tsf_us }
     }
 
     fn request_unicast_delivery(&mut self, now_ms: u64) -> SleepAction {
@@ -387,13 +464,20 @@ impl ModemSleepScheduler {
     /// Called before transmitting an outgoing Ethernet frame so sleeping stations wake cleanly.
     pub fn on_tx_wakeup(&mut self, now_ms: u64) -> (bool, bool) {
         self.last_activity_ms = now_ms;
+        self.sleep_ack_retries = 0;
         if self.mode == PowerSaveMode::None {
-            return (false, false);
+            let need_wake_phy = !self.rf_awake;
+            let need_pm0 = self.pending_pm0_exit || self.pm_state != PmState::Awake;
+            self.rf_awake = true;
+            self.pm_state = PmState::Awake;
+            self.pending_pm0_exit = false;
+            return (need_wake_phy, need_pm0);
         }
         let need_wake_phy = !self.rf_awake;
         let need_pm0 = self.pm_state != PmState::Awake;
         self.rf_awake = true;
         self.pm_state = PmState::Awake;
+        self.pending_pm0_exit = false;
         self.dtim_bcast_pending = false;
         self.unicast_pending = false;
         (need_wake_phy, need_pm0)
@@ -452,5 +536,115 @@ mod tests {
                 next_wake_tsf_us: 307_200 + 3 * 102_400 - TBTT_WAKE_MARGIN_US
             }
         );
+    }
+
+    #[test]
+    fn set_mode_none_while_sleeping_emits_wake_phy_and_pm0() {
+        let mut sched = ModemSleepScheduler::new();
+        sched.set_mode(PowerSaveMode::Minimum);
+        assert_eq!(
+            sched.poll_tick(100, 10_000, false),
+            SleepAction::SendNullDataPm { pm: true }
+        );
+        let _ = sched.on_null_data_pm1_acked(10_000);
+        assert!(!sched.is_rf_awake());
+        assert_eq!(sched.pm_state(), PmState::Sleeping);
+
+        // Switching to PowerSaveMode::None must NOT silently clear rf_awake.
+        sched.set_mode(PowerSaveMode::None);
+        assert!(!sched.is_rf_awake());
+        assert_eq!(sched.poll_tick(110, 12_000, false), SleepAction::WakePhy);
+        assert!(sched.is_rf_awake());
+        assert_eq!(
+            sched.poll_tick(111, 13_000, false),
+            SleepAction::SendNullDataPm { pm: false }
+        );
+        assert_eq!(sched.poll_tick(112, 14_000, false), SleepAction::None);
+
+        // TX wakeup after set_mode(None) while sleeping must request both PHY wake and PM=0.
+        sched.set_mode(PowerSaveMode::Minimum);
+        let _ = sched.on_null_data_pm1_acked(20_000);
+        sched.set_mode(PowerSaveMode::None);
+        assert_eq!(sched.on_tx_wakeup(200), (true, true));
+        assert_eq!(sched.on_tx_wakeup(201), (false, false));
+    }
+
+    #[test]
+    fn awake_sta_ignores_beacon_tim_drain_and_compute_wake_never_in_past() {
+        let mut sched = ModemSleepScheduler::new();
+        sched.set_mode(PowerSaveMode::Minimum);
+        assert_eq!(sched.pm_state(), PmState::Awake);
+
+        let tim_bcast = TimStatus {
+            dtim_count: 0,
+            dtim_period: 1,
+            bcast_buffered: true,
+            unicast_buffered: false,
+        };
+        // While Awake, beacon TIM must NOT enter DtimBcastWait or trigger sleep without PM=1.
+        assert_eq!(
+            sched.on_beacon_tim(tim_bcast, 100_000, 1, 100),
+            SleepAction::None
+        );
+        assert_eq!(sched.pm_state(), PmState::Awake);
+        assert_eq!(
+            sched.on_rx_data(true, false, 101, 100_500),
+            SleepAction::None
+        );
+        assert_eq!(sched.pm_state(), PmState::Awake);
+
+        // Even if TIM indicates unicast buffered while Awake, STA stays Awake and never sleeps
+        // without Null-Data(PM=1).
+        let tim_ucast = TimStatus {
+            dtim_count: 0,
+            dtim_period: 1,
+            bcast_buffered: true,
+            unicast_buffered: true,
+        };
+        assert_eq!(
+            sched.on_beacon_tim(tim_ucast, 101_024, 1, 102),
+            SleepAction::SendPsPoll
+        );
+        assert_eq!(sched.pm_state(), PmState::Awake);
+        assert_eq!(
+            sched.on_rx_data(false, false, 103, 101_500),
+            SleepAction::None
+        );
+        assert!(sched.is_rf_awake());
+        assert_eq!(sched.pm_state(), PmState::Awake);
+
+        // With beacon_interval_tu == 1 (1024 us < 2000 us margin), wake time must still be > now.
+        let wake = sched.compute_next_wake_tsf_us(101_500);
+        assert!(wake > 101_500, "wake {wake} must be after now_tsf_us");
+
+        // Beacon with TSF near u64::MAX must not saturate next_tbtt_tsf_us to u64::MAX.
+        assert_eq!(
+            sched.on_beacon_tim(tim_bcast, u64::MAX - 10, 100, 200),
+            SleepAction::None
+        );
+        let wake2 = sched.compute_next_wake_tsf_us(50_000);
+        assert!(wake2 > 50_000 && wake2 < 200_000);
+    }
+
+    #[test]
+    fn waiting_sleep_ack_retries_and_recovers_to_awake() {
+        let mut sched = ModemSleepScheduler::new();
+        sched.set_mode(PowerSaveMode::Minimum);
+        assert_eq!(
+            sched.poll_tick(100, 0, false),
+            SleepAction::SendNullDataPm { pm: true }
+        );
+        assert_eq!(sched.pm_state(), PmState::WaitingSleepAck);
+
+        for i in 1..=u64::from(MAX_SLEEP_ACK_RETRIES) {
+            assert_eq!(
+                sched.poll_tick(100 + i * SLEEP_ACK_RETRY_INTERVAL_MS, 0, false),
+                SleepAction::SendNullDataPm { pm: true }
+            );
+        }
+        // Next timeout exhausts retries and returns to Awake.
+        let end_ms = 100 + u64::from(MAX_SLEEP_ACK_RETRIES + 1) * SLEEP_ACK_RETRY_INTERVAL_MS;
+        assert_eq!(sched.poll_tick(end_ms, 0, false), SleepAction::None);
+        assert_eq!(sched.pm_state(), PmState::Awake);
     }
 }
