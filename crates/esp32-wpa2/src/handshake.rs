@@ -379,7 +379,7 @@ impl WpaStaStateMachine {
             != 0
         {
             Ok(0)
-        } else if (self.key_mgmt & WPA_KEY_MGMT_PSK_SHA256) != 0 {
+        } else if (self.key_mgmt & WPA_KEY_MGMT_PSK_SHA256) != 0 || self.mfpr_active() {
             Ok(3)
         } else if self.pairwise_supp == WPA_CIPHER_TKIP {
             Ok(1)
@@ -388,10 +388,27 @@ impl WpaStaStateMachine {
         }
     }
 
-    fn pmf_active(&self) -> bool {
+    fn mfpr_active(&self) -> bool {
+        self.proto == WPA_PROTO_RSN && (self.rsn_caps & 0x0040) != 0
+    }
+
+    /// Returns `true` when 802.11w Protected Management Frames are negotiated.
+    pub fn pmf_active(&self) -> bool {
         self.proto == WPA_PROTO_RSN
             && ((self.rsn_caps & 0x0040) != 0
                 || ((self.rsn_caps & 0x0080) != 0 && (self.ap_rsn_caps & 0x0080) != 0))
+    }
+
+    /// Returns `true` when SHA-256 KDF is used for PTK derivation.
+    pub fn uses_sha256_kdf(&self) -> bool {
+        (self.key_mgmt
+            & (WPA_KEY_MGMT_PSK_SHA256
+                | WPA_KEY_MGMT_SAE
+                | WPA_KEY_MGMT_FT_SAE
+                | WPA_KEY_MGMT_OWE
+                | WPA_KEY_MGMT_SAE_PK))
+            != 0
+            || self.mfpr_active()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -576,13 +593,7 @@ impl WpaStaStateMachine {
                 self.snonce_renew = false;
             }
             self.tptk_anonce = nonce;
-            let sha = (self.key_mgmt
-                & (WPA_KEY_MGMT_PSK_SHA256
-                    | WPA_KEY_MGMT_SAE
-                    | WPA_KEY_MGMT_FT_SAE
-                    | WPA_KEY_MGMT_OWE
-                    | WPA_KEY_MGMT_SAE_PK))
-                != 0;
+            let sha = self.uses_sha256_kdf();
             self.tptk.zeroize();
             self.tptk = wpa_pmk_to_ptk(
                 &self.pmk,

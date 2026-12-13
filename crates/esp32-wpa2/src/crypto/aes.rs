@@ -99,6 +99,111 @@ fn gmul(b: u8, x: u8) -> u8 {
     }
 }
 
+/// AES-256 expanded key schedule (14 rounds).
+pub struct Aes256Key {
+    round_keys: [u32; 60],
+}
+
+impl Drop for Aes256Key {
+    fn drop(&mut self) {
+        zeroize_u32s(&mut self.round_keys);
+    }
+}
+
+impl Aes256Key {
+    /// Expands a 256-bit key into 15 round keys (60 words).
+    pub fn new(key: &[u8; 32]) -> Self {
+        let mut w = [0u32; 60];
+        for i in 0..8 {
+            w[i] = u32::from_be_bytes([key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]]);
+        }
+        for i in 8..60 {
+            let mut temp = w[i - 1];
+            if i % 8 == 0 {
+                temp = temp.rotate_left(8);
+                temp = sub_word(temp) ^ (u32::from(RCON[(i / 8) - 1]) << 24);
+            } else if i % 8 == 4 {
+                temp = sub_word(temp);
+            }
+            w[i] = w[i - 8] ^ temp;
+        }
+        Self { round_keys: w }
+    }
+
+    /// Encrypts a single 16-byte block using 32-bit T-table lookups.
+    pub fn encrypt_block(&self, block: &[u8; 16], out: &mut [u8; 16]) {
+        encrypt_block_rounds(&self.round_keys, 14, block, out);
+    }
+}
+
+#[inline]
+fn sub_word(word: u32) -> u32 {
+    let b0 = SBOX[((word >> 24) & 0xff) as usize];
+    let b1 = SBOX[((word >> 16) & 0xff) as usize];
+    let b2 = SBOX[((word >> 8) & 0xff) as usize];
+    let b3 = SBOX[(word & 0xff) as usize];
+    (u32::from(b0) << 24) | (u32::from(b1) << 16) | (u32::from(b2) << 8) | u32::from(b3)
+}
+
+fn encrypt_block_rounds(round_keys: &[u32], rounds: usize, block: &[u8; 16], out: &mut [u8; 16]) {
+    let mut s = [
+        u32::from_be_bytes([block[0], block[1], block[2], block[3]]) ^ round_keys[0],
+        u32::from_be_bytes([block[4], block[5], block[6], block[7]]) ^ round_keys[1],
+        u32::from_be_bytes([block[8], block[9], block[10], block[11]]) ^ round_keys[2],
+        u32::from_be_bytes([block[12], block[13], block[14], block[15]]) ^ round_keys[3],
+    ];
+    for rnd in 1..rounds {
+        let rk = rnd * 4;
+        let t0 = TE0[(s[0] >> 24) as usize]
+            ^ TE1[((s[1] >> 16) & 0xff) as usize]
+            ^ TE2[((s[2] >> 8) & 0xff) as usize]
+            ^ TE3[(s[3] & 0xff) as usize]
+            ^ round_keys[rk];
+        let t1 = TE0[(s[1] >> 24) as usize]
+            ^ TE1[((s[2] >> 16) & 0xff) as usize]
+            ^ TE2[((s[3] >> 8) & 0xff) as usize]
+            ^ TE3[(s[0] & 0xff) as usize]
+            ^ round_keys[rk + 1];
+        let t2 = TE0[(s[2] >> 24) as usize]
+            ^ TE1[((s[3] >> 16) & 0xff) as usize]
+            ^ TE2[((s[0] >> 8) & 0xff) as usize]
+            ^ TE3[(s[1] & 0xff) as usize]
+            ^ round_keys[rk + 2];
+        let t3 = TE0[(s[3] >> 24) as usize]
+            ^ TE1[((s[0] >> 16) & 0xff) as usize]
+            ^ TE2[((s[1] >> 8) & 0xff) as usize]
+            ^ TE3[(s[2] & 0xff) as usize]
+            ^ round_keys[rk + 3];
+        s = [t0, t1, t2, t3];
+    }
+    let last_rk = rounds * 4;
+    let o0 = ((u32::from(SBOX[(s[0] >> 24) as usize]) << 24)
+        | (u32::from(SBOX[((s[1] >> 16) & 0xff) as usize]) << 16)
+        | (u32::from(SBOX[((s[2] >> 8) & 0xff) as usize]) << 8)
+        | u32::from(SBOX[(s[3] & 0xff) as usize]))
+        ^ round_keys[last_rk];
+    let o1 = ((u32::from(SBOX[(s[1] >> 24) as usize]) << 24)
+        | (u32::from(SBOX[((s[2] >> 16) & 0xff) as usize]) << 16)
+        | (u32::from(SBOX[((s[3] >> 8) & 0xff) as usize]) << 8)
+        | u32::from(SBOX[(s[0] & 0xff) as usize]))
+        ^ round_keys[last_rk + 1];
+    let o2 = ((u32::from(SBOX[(s[2] >> 24) as usize]) << 24)
+        | (u32::from(SBOX[((s[3] >> 16) & 0xff) as usize]) << 16)
+        | (u32::from(SBOX[((s[0] >> 8) & 0xff) as usize]) << 8)
+        | u32::from(SBOX[(s[1] & 0xff) as usize]))
+        ^ round_keys[last_rk + 2];
+    let o3 = ((u32::from(SBOX[(s[3] >> 24) as usize]) << 24)
+        | (u32::from(SBOX[((s[0] >> 16) & 0xff) as usize]) << 16)
+        | (u32::from(SBOX[((s[1] >> 8) & 0xff) as usize]) << 8)
+        | u32::from(SBOX[(s[2] & 0xff) as usize]))
+        ^ round_keys[last_rk + 3];
+    out[0..4].copy_from_slice(&o0.to_be_bytes());
+    out[4..8].copy_from_slice(&o1.to_be_bytes());
+    out[8..12].copy_from_slice(&o2.to_be_bytes());
+    out[12..16].copy_from_slice(&o3.to_be_bytes());
+    zeroize_u32s(&mut s);
+}
+
 /// AES-128 expanded key schedule.
 pub struct Aes128Key {
     round_keys: [u32; 44],
@@ -445,7 +550,8 @@ pub fn aes_unwrap(kek: &[u8; 16], cipher: &[u8], plain_out: &mut [u8]) -> Result
     Ok(())
 }
 
-fn gf128_mul(x: &[u8; 16], y: &[u8; 16]) -> [u8; 16] {
+/// Multiplication in `GF(2^128)` per NIST SP 800-38D.
+pub fn gf128_mul(x: &[u8; 16], y: &[u8; 16]) -> [u8; 16] {
     let mut z = [0u8; 16];
     let mut v = *y;
     for &xb in x {
@@ -465,7 +571,7 @@ fn gf128_mul(x: &[u8; 16], y: &[u8; 16]) -> [u8; 16] {
     z
 }
 
-/// NIST SP 800-38D AES-GMAC tag calculation.
+/// NIST SP 800-38D AES-128-GMAC tag calculation.
 ///
 /// # Errors
 ///
@@ -477,14 +583,42 @@ pub fn aes_gmac(
     aad: &[u8],
     tag_out: &mut [u8; 16],
 ) -> Result<(), AesError> {
+    let cipher = Aes128Key::new(key);
+    aes_gmac_with(|blk, out| cipher.encrypt_block(blk, out), iv, aad, tag_out)
+}
+
+/// NIST SP 800-38D AES-256-GMAC tag calculation.
+///
+/// # Errors
+///
+/// Returns [`AesError`] if `iv` is empty or `iv`/`aad` bit lengths overflow
+/// `u64`.
+pub fn aes_gmac_256(
+    key: &[u8; 32],
+    iv: &[u8],
+    aad: &[u8],
+    tag_out: &mut [u8; 16],
+) -> Result<(), AesError> {
+    let cipher = Aes256Key::new(key);
+    aes_gmac_with(|blk, out| cipher.encrypt_block(blk, out), iv, aad, tag_out)
+}
+
+fn aes_gmac_with<F>(
+    encrypt_block: F,
+    iv: &[u8],
+    aad: &[u8],
+    tag_out: &mut [u8; 16],
+) -> Result<(), AesError>
+where
+    F: Fn(&[u8; 16], &mut [u8; 16]),
+{
     if iv.is_empty() {
         return Err(AesError);
     }
     let iv_bits = (iv.len() as u64).checked_mul(8).ok_or(AesError)?;
     let aad_bits = (aad.len() as u64).checked_mul(8).ok_or(AesError)?;
-    let cipher = Aes128Key::new(key);
     let mut h = [0u8; 16];
-    cipher.encrypt_block(&[0u8; 16], &mut h);
+    encrypt_block(&[0u8; 16], &mut h);
     let mut j0 = [0u8; 16];
     if iv.len() == 12 {
         j0[..12].copy_from_slice(iv);
@@ -533,7 +667,7 @@ pub fn aes_gmac(
     }
     y = gf128_mul(&len_blk, &h);
     let mut ej0 = [0u8; 16];
-    cipher.encrypt_block(&j0, &mut ej0);
+    encrypt_block(&j0, &mut ej0);
     for i in 0..16 {
         tag_out[i] = y[i] ^ ej0[i];
     }

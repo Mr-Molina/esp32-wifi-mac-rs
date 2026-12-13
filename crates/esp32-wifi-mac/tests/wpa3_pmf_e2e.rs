@@ -159,3 +159,171 @@ fn test_sta_ap_owe_e2e_connects_without_passphrase() {
     assert_eq!(sta.state(), StaState::Connected);
     assert_eq!(ap.associated_client_count(), 1);
 }
+
+#[test]
+fn test_pmf_required_forces_sha256_kdf_even_with_psk() {
+    use esp32_wpa2::pmf::PmfConfig;
+
+    let _phy_guard = HOST_MOCK_TEST_LOCK.lock().expect("lock");
+    let mut ap_cfg = ApConfig::new(AP_MAC, TEST_SSID, 1);
+    ap_cfg.security = ApSecurity::Wpa2Psk;
+    ap_cfg.set_passphrase(TEST_PASS);
+    ap_cfg.pmf = PmfConfig::Required;
+
+    let mut ap = ApMacCore::new(ap_cfg).expect("ap init");
+    let mut sta_cfg =
+        StaConnectConfig::from_slices(TEST_SSID, TEST_PASS, None, -100).expect("sta cfg");
+    sta_cfg.pmf = PmfConfig::Required;
+    let mut sta = StaMacCore::new(STA_MAC);
+
+    let mut sta_tx = FrameQueue::new();
+    let mut ap_tx = FrameQueue::new();
+    sta.start_connect(sta_cfg, 0, &mut sta_tx)
+        .expect("sta start");
+
+    let mut t = 150u64;
+    for _ in 0..20 {
+        ap.poll_tick(t, &mut ap_tx);
+        pump_sta_ap(&mut sta, &mut ap, &mut sta_tx, &mut ap_tx, t);
+        let _ = sta.poll_tick(t, &mut sta_tx);
+        pump_sta_ap(&mut sta, &mut ap, &mut sta_tx, &mut ap_tx, t);
+        if sta.state() == StaState::Connected && ap.associated_client_count() == 1 {
+            break;
+        }
+        t += 150;
+    }
+
+    assert_eq!(sta.state(), StaState::Connected);
+    assert_eq!(ap.associated_client_count(), 1);
+    assert!(sta.pmf_active());
+    assert!(sta.uses_sha256_kdf());
+}
+
+#[test]
+fn test_pmf_broadcast_deauth_mmie_and_ipn_replay_protection() {
+    use esp32_wifi_mac::frames_80211::build_deauth_frame;
+    use esp32_wpa2::pmf::PmfConfig;
+
+    let _phy_guard = HOST_MOCK_TEST_LOCK.lock().expect("lock");
+    let mut ap_cfg = ApConfig::new(AP_MAC, TEST_SSID, 1);
+    ap_cfg.security = ApSecurity::Wpa2Psk;
+    ap_cfg.set_passphrase(TEST_PASS);
+    ap_cfg.pmf = PmfConfig::Required;
+
+    let mut ap = ApMacCore::new(ap_cfg).expect("ap init");
+    let mut sta_cfg =
+        StaConnectConfig::from_slices(TEST_SSID, TEST_PASS, None, -100).expect("sta cfg");
+    sta_cfg.pmf = PmfConfig::Required;
+    let mut sta = StaMacCore::new(STA_MAC);
+
+    let mut sta_tx = FrameQueue::new();
+    let mut ap_tx = FrameQueue::new();
+    sta.start_connect(sta_cfg, 0, &mut sta_tx)
+        .expect("sta start");
+
+    let mut t = 150u64;
+    for _ in 0..20 {
+        ap.poll_tick(t, &mut ap_tx);
+        pump_sta_ap(&mut sta, &mut ap, &mut sta_tx, &mut ap_tx, t);
+        let _ = sta.poll_tick(t, &mut sta_tx);
+        pump_sta_ap(&mut sta, &mut ap, &mut sta_tx, &mut ap_tx, t);
+        if sta.state() == StaState::Connected && ap.associated_client_count() == 1 {
+            break;
+        }
+        t += 150;
+    }
+    assert_eq!(sta.state(), StaState::Connected);
+
+    // 1. Unauthenticated broadcast Deauth must drop without disconnecting.
+    let mut unauth_deauth = [0u8; 64];
+    let len = build_deauth_frame(&mut unauth_deauth, [0xFF; 6], AP_MAC, AP_MAC, 3, 10)
+        .expect("build deauth");
+    let _ = sta.handle_rx_mpdu(&unauth_deauth[..len], -40, t + 10, &mut sta_tx, |_| {});
+    assert_eq!(sta.state(), StaState::Connected);
+
+    // 2. Replayed-IPN broadcast Deauth (IPN <= installed/last IPN) must drop without disconnecting.
+    let mut replayed = [0u8; 64];
+    let rlen = ap
+        .build_broadcast_deauth_with_ipn(&mut replayed, 3, 11, 0)
+        .expect("build replayed");
+    let _ = sta.handle_rx_mpdu(&replayed[..rlen], -40, t + 20, &mut sta_tx, |_| {});
+    assert_eq!(sta.state(), StaState::Connected);
+
+    // 3. Valid fresh-IPN broadcast Deauth disconnects cleanly.
+    let mut valid = [0u8; 64];
+    let vlen = ap
+        .build_broadcast_deauth(&mut valid, 3, 12)
+        .expect("build valid");
+    let _ = sta.handle_rx_mpdu(&valid[..vlen], -40, t + 30, &mut sta_tx, |_| {});
+    assert_ne!(sta.state(), StaState::Connected);
+}
+
+#[test]
+fn test_pmf_ccmp_unicast_disassoc_and_spoofed_assocreq_sa_query() {
+    use esp32_wifi_mac::frames_80211::{build_assoc_req, build_disassoc_frame};
+    use esp32_wpa2::pmf::PmfConfig;
+
+    let _phy_guard = HOST_MOCK_TEST_LOCK.lock().expect("lock");
+    let mut ap_cfg = ApConfig::new(AP_MAC, TEST_SSID, 1);
+    ap_cfg.security = ApSecurity::Wpa2Psk;
+    ap_cfg.set_passphrase(TEST_PASS);
+    ap_cfg.pmf = PmfConfig::Required;
+
+    let mut ap = ApMacCore::new(ap_cfg).expect("ap init");
+    let mut sta_cfg =
+        StaConnectConfig::from_slices(TEST_SSID, TEST_PASS, None, -100).expect("sta cfg");
+    sta_cfg.pmf = PmfConfig::Required;
+    let mut sta = StaMacCore::new(STA_MAC);
+
+    let mut sta_tx = FrameQueue::new();
+    let mut ap_tx = FrameQueue::new();
+    sta.start_connect(sta_cfg, 0, &mut sta_tx)
+        .expect("sta start");
+
+    let mut t = 150u64;
+    for _ in 0..20 {
+        ap.poll_tick(t, &mut ap_tx);
+        pump_sta_ap(&mut sta, &mut ap, &mut sta_tx, &mut ap_tx, t);
+        let _ = sta.poll_tick(t, &mut sta_tx);
+        pump_sta_ap(&mut sta, &mut ap, &mut sta_tx, &mut ap_tx, t);
+        if sta.state() == StaState::Connected && ap.associated_client_count() == 1 {
+            break;
+        }
+        t += 150;
+    }
+    assert_eq!(sta.state(), StaState::Connected);
+    assert_eq!(ap.associated_client_count(), 1);
+    ap_tx.frames.clear();
+    sta_tx.frames.clear();
+
+    // 1. Spoofed AssocReq triggers AP SA Query that STA answers without link loss.
+    let mut spoof_assoc = [0u8; 128];
+    let assoc_len = build_assoc_req(&mut spoof_assoc, AP_MAC, STA_MAC, TEST_SSID, &[], 99, 10)
+        .expect("build assoc");
+    let mut eth_buf = [0u8; 1600];
+    ap.handle_rx_mpdu(&spoof_assoc[..assoc_len], t + 10, &mut ap_tx, &mut eth_buf);
+    assert_eq!(ap.associated_client_count(), 1);
+    assert!(
+        !ap_tx.frames.is_empty(),
+        "AP must send SA Query Request on spoofed AssocReq"
+    );
+
+    pump_sta_ap(&mut sta, &mut ap, &mut sta_tx, &mut ap_tx, t + 20);
+    assert_eq!(sta.state(), StaState::Connected);
+    assert_eq!(ap.associated_client_count(), 1);
+
+    // 2. Unprotected unicast Disassoc drops without disconnect.
+    let mut unprot_disassoc = [0u8; 64];
+    let ulen = build_disassoc_frame(&mut unprot_disassoc, STA_MAC, AP_MAC, AP_MAC, 8, 50)
+        .expect("build disassoc");
+    let _ = sta.handle_rx_mpdu(&unprot_disassoc[..ulen], -40, t + 30, &mut sta_tx, |_| {});
+    assert_eq!(sta.state(), StaState::Connected);
+
+    // 3. CCMP-encrypted unicast Disassoc from AP decrypts and disconnects STA.
+    let mut enc_disassoc = [0u8; 96];
+    let elen = ap
+        .build_protected_unicast_disassoc(&STA_MAC, &mut enc_disassoc, 8)
+        .expect("build protected disassoc");
+    let _ = sta.handle_rx_mpdu(&enc_disassoc[..elen], -40, t + 40, &mut sta_tx, |_| {});
+    assert_ne!(sta.state(), StaState::Connected);
+}

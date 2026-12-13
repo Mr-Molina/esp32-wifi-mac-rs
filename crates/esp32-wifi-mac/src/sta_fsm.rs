@@ -49,6 +49,10 @@ use crate::frames_80211::PowerSaveMode;
 use crate::frames_80211::RxDataContext;
 use crate::frames_80211::RxDecapSlice;
 use crate::frames_80211::MAX_CCMP_PN;
+use crate::frames_80211::{
+    build_sa_query_resp, decrypt_protected_mgmt_ccmp, encrypt_protected_mgmt_ccmp, parse_sa_query,
+    ACTION_CAT_SA_QUERY, SA_QUERY_ACTION_REQ,
+};
 use crate::lmac_mmio::LmacError;
 use crate::lmac_mmio::TxCrypto;
 use crate::phy_bridge::phy_switch_channel;
@@ -70,6 +74,7 @@ use esp32_wpa2::handshake::WpaStaStateMachine;
 use esp32_wpa2::handshake::WIFI_WPA_ALG_CCMP;
 use esp32_wpa2::ie::build_owe_dh_ie;
 use esp32_wpa2::ie::parse_rsn_ie;
+use esp32_wpa2::ie::WPA_CIPHER_AES_128_CMAC;
 use esp32_wpa2::ie::WPA_CIPHER_CCMP;
 use esp32_wpa2::ie::WPA_KEY_MGMT_FT_SAE;
 use esp32_wpa2::ie::WPA_KEY_MGMT_OWE;
@@ -79,6 +84,7 @@ use esp32_wpa2::ie::WPA_KEY_MGMT_SAE_PK;
 use esp32_wpa2::ie::WPA_PROTO_RSN;
 use esp32_wpa2::kdf::pbkdf2_hmac_sha1;
 use esp32_wpa2::owe::OweState;
+use esp32_wpa2::pmf::{BipCipher, IgtkState, PmfConfig};
 use esp32_wpa2::sae::derive_pwe_h2e;
 use esp32_wpa2::sae::derive_pwe_hp;
 use esp32_wpa2::sae::SaeCommit;
@@ -189,6 +195,8 @@ pub struct StaConnectConfig {
     pub target_bssid: Option<[u8; 6]>,
     /// Minimum acceptable RSSI in dBm.
     pub min_rssi: i8,
+    /// IEEE 802.11w Protected Management Frames (PMF) policy.
+    pub pmf: PmfConfig,
 }
 
 impl StaConnectConfig {
@@ -202,6 +210,7 @@ impl StaConnectConfig {
             passphrase_len: 0,
             target_bssid: None,
             min_rssi: -128,
+            pmf: PmfConfig::Disabled,
         }
     }
 
@@ -499,6 +508,8 @@ pub struct StaMacCore {
     sae_h2e_bssid: Option<[u8; 6]>,
     active_key_mgmt: u32,
     crypto_seed_ctr: u32,
+    igtk: Option<IgtkState>,
+    mgmt_rx_pn: u64,
 }
 
 impl Drop for StaMacCore {
@@ -582,6 +593,8 @@ impl StaMacCore {
                 sae_h2e_bssid: _,
                 active_key_mgmt: _,
                 crypto_seed_ctr: _,
+                igtk: _,
+                mgmt_rx_pn: _,
             } = s;
         };
 
@@ -669,6 +682,8 @@ impl StaMacCore {
             core::ptr::addr_of_mut!((*ptr).sae_h2e_bssid).write(None);
             core::ptr::addr_of_mut!((*ptr).active_key_mgmt).write(WPA_KEY_MGMT_PSK);
             core::ptr::addr_of_mut!((*ptr).crypto_seed_ctr).write(1);
+            core::ptr::addr_of_mut!((*ptr).igtk).write(None);
+            core::ptr::addr_of_mut!((*ptr).mgmt_rx_pn).write(0);
             slot.assume_init_mut()
         }
     }
@@ -743,7 +758,21 @@ impl StaMacCore {
             sae_h2e_bssid: None,
             active_key_mgmt: WPA_KEY_MGMT_PSK,
             crypto_seed_ctr: 1,
+            igtk: None,
+            mgmt_rx_pn: 0,
         }
+    }
+
+    /// Returns `true` when 802.11w PMF is active for the current association.
+    #[must_use]
+    pub fn pmf_active(&self) -> bool {
+        self.wpa.pmf_active()
+    }
+
+    /// Returns `true` when SHA-256 KDF is used for PTK derivation.
+    #[must_use]
+    pub fn uses_sha256_kdf(&self) -> bool {
+        self.wpa.uses_sha256_kdf()
     }
 
     fn zeroize_all_secrets(&mut self) {
@@ -1728,6 +1757,7 @@ impl StaMacCore {
             return Ok(());
         }
 
+        let (mgmt_group_supp, rsn_caps) = self.pmf_params_for_akm(selected_akm);
         let (mut assoc_ie, mut assoc_ie_len) = if selected_akm == WPA_KEY_MGMT_OWE {
             let seed = self.next_crypto_seed(candidate.bssid, now_ms, 3);
             let owe = OweState::generate(&seed).map_err(|_| StaError::InvalidConfig)?;
@@ -1744,8 +1774,8 @@ impl StaMacCore {
                     WPA_CIPHER_CCMP,
                     candidate.group_cipher,
                     WPA_KEY_MGMT_OWE,
-                    0,
-                    0,
+                    mgmt_group_supp,
+                    rsn_caps,
                 )
                 .map_err(StaError::Handshake)?;
             let dh_len = build_owe_dh_ie(SAE_GROUP_P256, owe.public_key_x(), &mut ie[ie_len..])
@@ -1771,8 +1801,8 @@ impl StaMacCore {
                 WPA_CIPHER_CCMP,
                 candidate.group_cipher,
                 WPA_KEY_MGMT_PSK,
-                0,
-                0,
+                mgmt_group_supp,
+                rsn_caps,
             ) {
                 Ok(res) => res,
                 Err(e) => {
@@ -2008,6 +2038,8 @@ impl StaMacCore {
                                     self.handle_disconnection(now_ms, sink)?;
                                     return Ok(());
                                 };
+                                let (mgmt_group_supp, rsn_caps) =
+                                    self.pmf_params_for_akm(self.active_key_mgmt);
                                 let (assoc_ie, assoc_ie_len) = self
                                     .wpa
                                     .start_connect_with_pmk(
@@ -2019,8 +2051,8 @@ impl StaMacCore {
                                         WPA_CIPHER_CCMP,
                                         cand.group_cipher,
                                         self.active_key_mgmt,
-                                        0,
-                                        0,
+                                        mgmt_group_supp,
+                                        rsn_caps,
                                     )
                                     .map_err(StaError::Handshake)?;
                                 self.assoc_ie = assoc_ie;
@@ -2111,15 +2143,76 @@ impl StaMacCore {
                         | StaState::Connected
                 ) {
                     if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
-                        if parsed.addr2 == bssid && parse_deauth_or_disassoc(raw_mpdu).is_ok() {
-                            self.handle_disconnection(now_ms, sink)?;
+                        if parsed.addr2 == bssid {
+                            if self.state == StaState::Connected && self.pmf_active() {
+                                if parsed.addr1 == self.sta_mac {
+                                    // Unicast Deauth/Disassoc under PMF MUST be CCMP-protected.
+                                    if let Some(ptk) = self.ptk {
+                                        let mut plain = [0u8; 64];
+                                        if let Ok((plen, pn)) =
+                                            decrypt_protected_mgmt_ccmp(&ptk, raw_mpdu, &mut plain)
+                                        {
+                                            if plen >= 2 && pn > self.mgmt_rx_pn {
+                                                self.mgmt_rx_pn = pn;
+                                                self.handle_disconnection(now_ms, sink)?;
+                                            }
+                                        }
+                                    }
+                                } else if (parsed.addr1[0] & 0x01) != 0 && !parsed.is_protected {
+                                    // Broadcast/multicast Deauth/Disassoc under PMF MUST carry valid MMIE.
+                                    let fc = [raw_mpdu[0], raw_mpdu[1]];
+                                    let valid = self.igtk.as_mut().is_some_and(|igtk| {
+                                        igtk.verify_mmie(
+                                            fc,
+                                            parsed.addr1,
+                                            parsed.addr2,
+                                            parsed.addr3,
+                                            parsed.payload,
+                                        )
+                                        .is_ok()
+                                    });
+                                    if valid {
+                                        self.handle_disconnection(now_ms, sink)?;
+                                    }
+                                }
+                            } else if parse_deauth_or_disassoc(raw_mpdu).is_ok() {
+                                self.handle_disconnection(now_ms, sink)?;
+                            }
                         }
                     }
                 }
             }
-            // Action/ADDBA Request or DELBA is unicast-only and valid only when Connected.
+            // Action/ADDBA Request, DELBA, or SA Query is unicast-only and valid only when Connected.
             13 if self.state == StaState::Connected && parsed.addr1 == self.sta_mac => {
-                if let Ok((dialog_token, tid_param_set, _, start_seq)) = parse_addba_req(raw_mpdu) {
+                if parsed.is_protected {
+                    if let Some(ptk) = self.ptk {
+                        let mut plain = [0u8; 128];
+                        if let Ok((plen, pn)) =
+                            decrypt_protected_mgmt_ccmp(&ptk, raw_mpdu, &mut plain)
+                        {
+                            if pn > self.mgmt_rx_pn {
+                                self.mgmt_rx_pn = pn;
+                                if let Some((SA_QUERY_ACTION_REQ, tx_id)) =
+                                    parse_sa_query(&plain[..plen])
+                                {
+                                    if let Some(cand) = self.selected_candidate {
+                                        if parsed.addr2 == cand.bssid {
+                                            self.send_protected_sa_query_resp(
+                                                cand.bssid, tx_id, now_ms, sink,
+                                            )?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if self.pmf_active()
+                    && parsed.payload.first().copied() == Some(ACTION_CAT_SA_QUERY)
+                {
+                    // Drop unprotected SA Query frames when PMF is active.
+                } else if let Ok((dialog_token, tid_param_set, _, start_seq)) =
+                    parse_addba_req(raw_mpdu)
+                {
                     if let Some(cand) = self.selected_candidate {
                         if parsed.addr2 == cand.bssid {
                             let tid = ((tid_param_set >> 2) & 0x0F) as u8;
@@ -2664,6 +2757,23 @@ impl StaMacCore {
                     volatile_zeroize(&mut gtk_key);
                 }
 
+                if install.has_igtk {
+                    let ipn = (install.igtk_pn[0] as u64)
+                        | ((install.igtk_pn[1] as u64) << 8)
+                        | ((install.igtk_pn[2] as u64) << 16)
+                        | ((install.igtk_pn[3] as u64) << 24)
+                        | ((install.igtk_pn[4] as u64) << 32)
+                        | ((install.igtk_pn[5] as u64) << 40);
+                    if let Ok(igtk_state) = IgtkState::new(
+                        install.igtk_idx,
+                        &install.igtk[..16],
+                        BipCipher::Cmac128,
+                        ipn,
+                    ) {
+                        self.igtk = Some(igtk_state);
+                    }
+                }
+
                 if install.notify_auth_done {
                     if self.ptk.is_none() {
                         let _ = self.handle_disconnection(now_ms, sink);
@@ -2809,7 +2919,51 @@ impl StaMacCore {
         }
         self.gtk_rx_pn.fill(0);
         self.active_gtk_id = None;
+        self.igtk = None;
+        self.mgmt_rx_pn = 0;
         self.aid = 0;
+    }
+
+    fn pmf_params_for_akm(&self, akm: u32) -> (u32, u16) {
+        let eff = if akm == WPA_KEY_MGMT_SAE || akm == WPA_KEY_MGMT_OWE {
+            PmfConfig::Required
+        } else {
+            self.config.pmf
+        };
+        match eff {
+            PmfConfig::Disabled => (0, 0),
+            PmfConfig::Capable | PmfConfig::Required => (WPA_CIPHER_AES_128_CMAC, eff.rsn_caps()),
+        }
+    }
+
+    fn send_protected_sa_query_resp(
+        &mut self,
+        bssid: [u8; 6],
+        tx_id: [u8; 2],
+        now_ms: u64,
+        sink: &mut dyn StaTxSink,
+    ) -> Result<(), StaError> {
+        let Some(ptk) = self.ptk else {
+            return Ok(());
+        };
+        let pn = self.ptk_tx_pn.saturating_add(1);
+        if pn > MAX_CCMP_PN {
+            return Err(StaError::InvalidConfig);
+        }
+        self.ptk_tx_pn = pn;
+        let seq = self.next_seq();
+        let mut plain = [0u8; 32];
+        let plen = build_sa_query_resp(&mut plain, bssid, self.sta_mac, bssid, tx_id, seq)?;
+        let mut hdr = [0u8; 24];
+        hdr.copy_from_slice(&plain[..24]);
+        let enc_len =
+            encrypt_protected_mgmt_ccmp(&ptk, pn, &hdr, &plain[24..plen], &mut self.tx_buf)?;
+        sink.send_mpdu(
+            &self.tx_buf[..enc_len],
+            self.rate_ctrl.mgmt_rate(),
+            true,
+            now_ms,
+        )
     }
 
     pub(crate) fn next_seq(&mut self) -> u16 {

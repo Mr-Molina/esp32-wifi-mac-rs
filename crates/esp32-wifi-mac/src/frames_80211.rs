@@ -8,9 +8,8 @@
 use core::fmt;
 use core::sync::atomic::compiler_fence;
 use core::sync::atomic::Ordering;
-use esp32_wpa2::crypto::ccm::ccmp_decrypt_mpdu;
-use esp32_wpa2::crypto::ccm::ccmp_encrypt_mpdu_split;
 use esp32_wpa2::crypto::ccm::CcmpMpduError;
+use esp32_wpa2::crypto::ccm::{ccmp_decrypt_mpdu, ccmp_encrypt_mpdu, ccmp_encrypt_mpdu_split};
 use esp32_wpa2::ie::{
     parse_owe_dh_ie, parse_wpa_or_rsn_ie, RSNXE_CAPA_SAE_H2E, WPA_CIPHER_CCMP, WPA_KEY_MGMT_FT_SAE,
     WPA_KEY_MGMT_OWE, WPA_KEY_MGMT_PSK, WPA_KEY_MGMT_SAE, WPA_KEY_MGMT_SAE_PK,
@@ -967,6 +966,134 @@ pub fn build_assoc_req(
         listen_interval,
         false,
     )
+}
+
+/// IEEE 802.11w Action Category 8: SA Query.
+pub const ACTION_CAT_SA_QUERY: u8 = 8;
+/// SA Query Request action code.
+pub const SA_QUERY_ACTION_REQ: u8 = 0;
+/// SA Query Response action code.
+pub const SA_QUERY_ACTION_RESP: u8 = 1;
+
+/// Builds a generic plaintext 802.11 Management frame.
+pub fn build_mgmt_frame(
+    buf: &mut [u8],
+    subtype: u8,
+    da: [u8; 6],
+    sa: [u8; 6],
+    bssid: [u8; 6],
+    body: &[u8],
+    seq: u16,
+) -> Result<usize, FrameError> {
+    let total_len = 24usize
+        .checked_add(body.len())
+        .ok_or(FrameError::BufferTooSmall)?;
+    if buf.len() < total_len {
+        return Err(FrameError::BufferTooSmall);
+    }
+    buf[0] = (subtype & 0x0F) << 4;
+    buf[1] = 0x00;
+    buf[2] = 0x00;
+    buf[3] = 0x00;
+    buf[4..10].copy_from_slice(&da);
+    buf[10..16].copy_from_slice(&sa);
+    buf[16..22].copy_from_slice(&bssid);
+    buf[22..24].copy_from_slice(&((seq & 0x0FFF) << 4).to_le_bytes());
+    buf[24..total_len].copy_from_slice(body);
+    Ok(total_len)
+}
+
+/// Builds an 802.11 Deauthentication frame with explicit DA, SA, and BSSID.
+pub fn build_deauth_frame(
+    buf: &mut [u8],
+    da: [u8; 6],
+    sa: [u8; 6],
+    bssid: [u8; 6],
+    reason: u16,
+    seq: u16,
+) -> Result<usize, FrameError> {
+    build_mgmt_frame(buf, 0x0C, da, sa, bssid, &reason.to_le_bytes(), seq)
+}
+
+/// Builds an 802.11 Disassociation frame with explicit DA, SA, and BSSID.
+pub fn build_disassoc_frame(
+    buf: &mut [u8],
+    da: [u8; 6],
+    sa: [u8; 6],
+    bssid: [u8; 6],
+    reason: u16,
+    seq: u16,
+) -> Result<usize, FrameError> {
+    build_mgmt_frame(buf, 0x0A, da, sa, bssid, &reason.to_le_bytes(), seq)
+}
+
+/// Builds an IEEE 802.11w SA Query Request Action frame (`Category 8, Action 0`).
+pub fn build_sa_query_req(
+    buf: &mut [u8],
+    da: [u8; 6],
+    sa: [u8; 6],
+    bssid: [u8; 6],
+    tx_id: [u8; 2],
+    seq: u16,
+) -> Result<usize, FrameError> {
+    let body = [ACTION_CAT_SA_QUERY, SA_QUERY_ACTION_REQ, tx_id[0], tx_id[1]];
+    build_mgmt_frame(buf, 0x0D, da, sa, bssid, &body, seq)
+}
+
+/// Builds an IEEE 802.11w SA Query Response Action frame (`Category 8, Action 1`).
+pub fn build_sa_query_resp(
+    buf: &mut [u8],
+    da: [u8; 6],
+    sa: [u8; 6],
+    bssid: [u8; 6],
+    tx_id: [u8; 2],
+    seq: u16,
+) -> Result<usize, FrameError> {
+    let body = [
+        ACTION_CAT_SA_QUERY,
+        SA_QUERY_ACTION_RESP,
+        tx_id[0],
+        tx_id[1],
+    ];
+    build_mgmt_frame(buf, 0x0D, da, sa, bssid, &body, seq)
+}
+
+/// Parses an SA Query Action frame body (`Category 8`), returning `(action, transaction_id)`.
+#[must_use]
+pub fn parse_sa_query(body: &[u8]) -> Option<(u8, [u8; 2])> {
+    if body.len() >= 4
+        && body[0] == ACTION_CAT_SA_QUERY
+        && (body[1] == SA_QUERY_ACTION_REQ || body[1] == SA_QUERY_ACTION_RESP)
+    {
+        Some((body[1], [body[2], body[3]]))
+    } else {
+        None
+    }
+}
+
+/// Encrypts a unicast 802.11 Management frame with CCMP-128.
+pub fn encrypt_protected_mgmt_ccmp(
+    ptk: &[u8; 16],
+    pn: u64,
+    hdr: &[u8; 24],
+    plain_body: &[u8],
+    out_mpdu: &mut [u8],
+) -> Result<usize, FrameError> {
+    ccmp_encrypt_mpdu(ptk, 0, pn, hdr, plain_body, out_mpdu).map_err(|_| FrameError::BufferTooSmall)
+}
+
+/// Decrypts a CCMP-protected unicast 802.11 Management frame, returning `(body_len, pn)`.
+pub fn decrypt_protected_mgmt_ccmp(
+    ptk: &[u8; 16],
+    mpdu: &[u8],
+    out_body: &mut [u8],
+) -> Result<(usize, u64), FrameError> {
+    if mpdu.len() < 24 || (mpdu[1] & 0x40) == 0 {
+        return Err(FrameError::MalformedHeader);
+    }
+    let (body_len, _key_id, pn) =
+        ccmp_decrypt_mpdu(ptk, mpdu, out_body).map_err(|_| FrameError::MalformedHeader)?;
+    Ok((body_len, pn))
 }
 
 /// Builds an 802.11 Deauthentication frame.

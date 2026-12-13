@@ -8,7 +8,7 @@
 
 use core::fmt;
 
-use esp32_wpa2::crypto::aes::aes_wrap;
+use esp32_wpa2::crypto::aes::{aes_wrap, omac1_aes_128, omac1_aes_128_vector};
 use esp32_wpa2::crypto::ccm::{ccmp_decrypt_mpdu, ccmp_encrypt_mpdu};
 use esp32_wpa2::crypto::hash::{ct_eq, hmac_sha1_vector, hmac_sha256_vector, sha256_vector};
 
@@ -24,10 +24,12 @@ fn zeroize_bytes(buf: &mut [u8]) {
 }
 use esp32_wpa2::ie::{
     build_owe_dh_ie, build_rsnxe_h2e, gen_rsn_ie_multi_akm, gen_wpa_ie, RSNXE_CAPA_SAE_H2E,
-    WPA_CIPHER_CCMP, WPA_KEY_MGMT_OWE, WPA_KEY_MGMT_PSK, WPA_KEY_MGMT_SAE, WPA_PROTO_RSN,
+    WPA_CIPHER_AES_128_CMAC, WPA_CIPHER_CCMP, WPA_KEY_MGMT_OWE, WPA_KEY_MGMT_PSK, WPA_KEY_MGMT_SAE,
+    WPA_PROTO_RSN,
 };
 use esp32_wpa2::kdf::{pbkdf2_hmac_sha1, wpa_pmk_to_ptk, Ptk};
 use esp32_wpa2::owe::OweState;
+use esp32_wpa2::pmf::{BipCipher, IgtkState, PmfConfig};
 use esp32_wpa2::sae::{
     compute_anticlog_token, derive_pwe_h2e, derive_pwe_hp, verify_anticlog_token, SaeCommit,
     SaeConfirm, SaeState, SAE_GROUP_P256,
@@ -52,12 +54,17 @@ use crate::frames_80211::build_ap_deauth;
 use crate::frames_80211::build_assoc_resp;
 use crate::frames_80211::build_assoc_resp_with_ie;
 use crate::frames_80211::build_beacon;
+use crate::frames_80211::build_deauth_frame;
+use crate::frames_80211::build_disassoc_frame;
 use crate::frames_80211::build_open_auth_resp;
 use crate::frames_80211::build_probe_resp;
 use crate::frames_80211::build_reassoc_resp;
+use crate::frames_80211::build_sa_query_req;
 use crate::frames_80211::build_sae_anticlog_resp;
 use crate::frames_80211::build_sae_commit_frame;
 use crate::frames_80211::build_sae_confirm_frame;
+use crate::frames_80211::decrypt_protected_mgmt_ccmp;
+use crate::frames_80211::encrypt_protected_mgmt_ccmp;
 use crate::frames_80211::parse_80211_header;
 use crate::frames_80211::parse_addba_req;
 use crate::frames_80211::parse_addba_resp;
@@ -67,8 +74,10 @@ use crate::frames_80211::parse_compressed_block_ack;
 use crate::frames_80211::parse_deauth_or_disassoc;
 use crate::frames_80211::parse_delba;
 use crate::frames_80211::parse_probe_req;
+use crate::frames_80211::parse_sa_query;
 use crate::frames_80211::FrameError;
 use crate::frames_80211::FrameType;
+use crate::frames_80211::SA_QUERY_ACTION_RESP;
 use crate::lmac_mmio::LmacError;
 use crate::phy_bridge::HtSecondaryOffset;
 use crate::rate_ctrl::classify_eth_wmm_tid;
@@ -187,6 +196,8 @@ pub struct ApConfig {
     pub passphrase: [u8; 64],
     /// Active length of [`Self::passphrase`] in bytes (`8..=63` for WPA2-PSK).
     pub passphrase_len: usize,
+    /// IEEE 802.11w Protected Management Frames (PMF) policy.
+    pub pmf: PmfConfig,
 }
 
 impl ApConfig {
@@ -204,6 +215,7 @@ impl ApConfig {
             security: ApSecurity::Open,
             passphrase: [0u8; 64],
             passphrase_len: 0,
+            pmf: PmfConfig::Disabled,
         }
     }
 
@@ -245,6 +257,7 @@ impl ApConfig {
             security: ApSecurity::Open,
             passphrase: [0u8; 64],
             passphrase_len: 0,
+            pmf: PmfConfig::Disabled,
         }
     }
 
@@ -330,6 +343,11 @@ struct ApClient {
     sae: Option<SaeState>,
     pmk: [u8; 32],
     key_mgmt: u32,
+    pmf_active: bool,
+    sa_query_tx_id: Option<[u8; 2]>,
+    sa_query_started_ms: u64,
+    sa_query_last_tx_ms: u64,
+    mgmt_rx_pn: u64,
 }
 
 impl ApClient {
@@ -349,6 +367,11 @@ impl ApClient {
             sae: None,
             pmk: [0u8; 32],
             key_mgmt: WPA_KEY_MGMT_PSK,
+            pmf_active: false,
+            sa_query_tx_id: None,
+            sa_query_started_ms: 0,
+            sa_query_last_tx_ms: 0,
+            mgmt_rx_pn: 0,
         }
     }
 }
@@ -379,6 +402,7 @@ pub struct ApMacCore {
     protocol_mode: WifiProtocolMode,
     sae_anticlog_enabled: bool,
     sae_anticlog_secret: [u8; 32],
+    igtk: IgtkState,
 }
 
 impl Drop for ApMacCore {
@@ -470,6 +494,7 @@ impl ApMacCore {
                 protocol_mode: _,
                 sae_anticlog_enabled: _,
                 sae_anticlog_secret: _,
+                igtk: _,
             } = s;
         };
         // JUSTIFICATION: Initializing `ApMacCore` directly inside a
@@ -503,6 +528,10 @@ impl ApMacCore {
             core::ptr::addr_of_mut!((*ptr).sae_anticlog_enabled).write(false);
             core::ptr::addr_of_mut!((*ptr).sae_anticlog_secret)
                 .write(sha256_vector(&[b"esp32-sae-anticlog", &cfg.ap_mac]));
+            let igtk_key = sha256_vector(&[b"esp32-ap-igtk", &cfg.ap_mac, &pmk]);
+            let igtk = IgtkState::new(4, &igtk_key[..16], BipCipher::Cmac128, 1)
+                .unwrap_or_else(|_| unreachable!());
+            core::ptr::addr_of_mut!((*ptr).igtk).write(igtk);
             Ok(slot.assume_init_mut())
         }
     }
@@ -537,6 +566,11 @@ impl ApMacCore {
             protocol_mode: WifiProtocolMode::BGN,
             sae_anticlog_enabled: false,
             sae_anticlog_secret: sha256_vector(&[b"esp32-sae-anticlog", &cfg.ap_mac]),
+            igtk: {
+                let igtk_key = sha256_vector(&[b"esp32-ap-igtk", &cfg.ap_mac, &pmk]);
+                IgtkState::new(4, &igtk_key[..16], BipCipher::Cmac128, 1)
+                    .unwrap_or_else(|_| unreachable!())
+            },
         })
     }
 
@@ -590,10 +624,11 @@ impl ApMacCore {
         self.last_activity_ms
     }
 
-    /// Advances SoftAP timers: expires idle stations (>= 60 s) and emits
-    /// periodic Beacons every 100 ms (`Rate1mL`, `wait_ack = false`).
+    /// Advances SoftAP timers: expires idle stations (>= 60 s), drives SA Query
+    /// retries (200 ms) / timeouts (1000 ms), and emits periodic Beacons.
     pub fn poll_tick(&mut self, now_ms: u64, sink: &mut impl ApTxSink) {
         self.expire_idle_clients(now_ms);
+        self.poll_sa_queries(now_ms, sink);
         self.rx_ba.flush_aged(now_ms, BA_STALL_TIMEOUT_MS);
 
         let should_beacon = match self.last_beacon_ms {
@@ -1309,6 +1344,21 @@ impl ApMacCore {
         let Some(slot_idx) = self.find_client_slot(&parsed.addr2) else {
             return;
         };
+        if let Some(existing) = self.clients[slot_idx].as_mut() {
+            if existing.state == ApClientState::Authorized && existing.pmf_active {
+                if existing.sa_query_tx_id.is_none() {
+                    let tx_id = [
+                        ((self.tx_seq >> 8) as u8) ^ 0xA5,
+                        (self.tx_seq as u8) ^ 0x5A,
+                    ];
+                    existing.sa_query_tx_id = Some(tx_id);
+                    existing.sa_query_started_ms = now_ms;
+                    existing.sa_query_last_tx_ms = now_ms;
+                    self.send_sa_query_req(slot_idx, tx_id, sink);
+                }
+                return;
+            }
+        }
         let aid = (slot_idx as u16) + 1;
         let is_encrypted = self.config.security != ApSecurity::Open;
         let prev_pmk = self.clients[slot_idx].as_ref().map_or([0u8; 32], |c| c.pmk);
@@ -1320,6 +1370,8 @@ impl ApMacCore {
         client.aid = aid;
         client.pmk = prev_pmk;
         client.key_mgmt = prev_key_mgmt;
+        client.pmf_active = self.config.pmf != PmfConfig::Disabled
+            || matches!(self.config.security, ApSecurity::Wpa3Sae | ApSecurity::Owe);
 
         let mut owe_ie_buf = [0u8; 40];
         let mut owe_ie_len = 0usize;
@@ -1408,10 +1460,23 @@ impl ApMacCore {
         if parsed.addr1 != self.config.ap_mac || parsed.addr3 != self.config.ap_mac {
             return;
         }
-        if parse_deauth_or_disassoc(raw_mpdu).is_err() {
-            return;
-        }
         if let Some(idx) = self.find_client_slot(&parsed.addr2) {
+            if let Some(client) = self.clients[idx].as_mut() {
+                if client.state == ApClientState::Authorized && client.pmf_active {
+                    let mut plain = [0u8; 64];
+                    let Ok((plen, pn)) =
+                        decrypt_protected_mgmt_ccmp(&client.ptk.tk, raw_mpdu, &mut plain)
+                    else {
+                        return;
+                    };
+                    if plen < 2 || pn <= client.mgmt_rx_pn {
+                        return;
+                    }
+                    client.mgmt_rx_pn = pn;
+                } else if parse_deauth_or_disassoc(raw_mpdu).is_err() {
+                    return;
+                }
+            }
             self.clients[idx] = None;
         }
     }
@@ -1572,10 +1637,33 @@ impl ApMacCore {
         &mut self,
         raw_mpdu: &[u8],
         parsed: &crate::frames_80211::ParsedFrame<'_>,
-        _now_ms: u64,
+        now_ms: u64,
         sink: &mut impl ApTxSink,
     ) {
         if parsed.addr1 != self.config.ap_mac {
+            return;
+        }
+        if parsed.is_protected {
+            if let Some(idx) = self.find_client_slot(&parsed.addr2) {
+                if let Some(client) = self.clients[idx].as_mut() {
+                    let mut plain = [0u8; 128];
+                    if let Ok((plen, pn)) =
+                        decrypt_protected_mgmt_ccmp(&client.ptk.tk, raw_mpdu, &mut plain)
+                    {
+                        if pn > client.mgmt_rx_pn {
+                            client.mgmt_rx_pn = pn;
+                            if let Some((SA_QUERY_ACTION_RESP, rx_tx_id)) =
+                                parse_sa_query(&plain[..plen])
+                            {
+                                if client.sa_query_tx_id == Some(rx_tx_id) {
+                                    client.sa_query_tx_id = None;
+                                    client.last_seen_ms = now_ms;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             return;
         }
         if let Ok((dialog_token, tid_param_set, _, start_seq)) = parse_addba_req(raw_mpdu) {
@@ -1624,6 +1712,11 @@ impl ApMacCore {
     }
 
     fn write_rsn_ie(&self, out: &mut [u8]) -> Option<usize> {
+        let mgmt_cipher = if self.config.pmf != PmfConfig::Disabled {
+            WPA_CIPHER_AES_128_CMAC
+        } else {
+            0
+        };
         match self.config.security {
             ApSecurity::Open => Some(0),
             ApSecurity::Wpa2Psk => gen_wpa_ie(
@@ -1631,8 +1724,8 @@ impl ApMacCore {
                 WPA_CIPHER_CCMP,
                 WPA_CIPHER_CCMP,
                 WPA_KEY_MGMT_PSK,
-                0,
-                0,
+                self.config.pmf.rsn_caps(),
+                mgmt_cipher,
                 out,
             )
             .ok(),
@@ -1642,7 +1735,7 @@ impl ApMacCore {
                 WPA_CIPHER_CCMP,
                 WPA_KEY_MGMT_SAE,
                 0x00C0, // MFPR | MFPC
-                0,
+                mgmt_cipher,
                 out,
             )
             .ok(),
@@ -1650,8 +1743,8 @@ impl ApMacCore {
                 WPA_CIPHER_CCMP,
                 WPA_CIPHER_CCMP,
                 &[WPA_KEY_MGMT_PSK, WPA_KEY_MGMT_SAE],
-                0x0080, // MFPC
-                0,
+                self.config.pmf.rsn_caps() | 0x0080, // MFPC
+                mgmt_cipher,
                 out,
             )
             .ok(),
@@ -1661,7 +1754,7 @@ impl ApMacCore {
                 WPA_CIPHER_CCMP,
                 WPA_KEY_MGMT_OWE,
                 0x00C0, // MFPR | MFPC
-                0,
+                mgmt_cipher,
                 out,
             )
             .ok(),
@@ -1734,7 +1827,7 @@ impl ApMacCore {
         else {
             return;
         };
-        let kver: u16 = if key_mgmt == WPA_KEY_MGMT_PSK { 2 } else { 0 };
+        let kver = self.eapol_kver(key_mgmt);
         let mut eapol = [0u8; 99];
         eapol[0] = 2; // EAPOL version
         eapol[1] = 3; // EAPOL-Key
@@ -1748,7 +1841,7 @@ impl ApMacCore {
     }
 
     fn send_eapol_m3(&mut self, slot_idx: usize, sink: &mut impl ApTxSink) {
-        let Some((sta_mac, anonce, replay, kck, kek, key_mgmt)) =
+        let Some((sta_mac, anonce, replay, kck, kek, key_mgmt, pmf_active)) =
             self.clients[slot_idx].as_ref().map(|c| {
                 (
                     c.mac,
@@ -1757,13 +1850,14 @@ impl ApMacCore {
                     c.ptk.kck,
                     c.ptk.kek,
                     c.key_mgmt,
+                    c.pmf_active,
                 )
             })
         else {
             return;
         };
-        let kver: u16 = if key_mgmt == WPA_KEY_MGMT_PSK { 2 } else { 0 };
-        let mut kd_plain = [0u8; 56];
+        let kver = self.eapol_kver(key_mgmt);
+        let mut kd_plain = [0u8; 96];
         let Some(rsn_len) = self.write_rsn_ie(&mut kd_plain) else {
             return;
         };
@@ -1779,12 +1873,31 @@ impl ApMacCore {
         kd_plain[gtk_off + 7] = 0x00;
         kd_plain[gtk_off + 8..gtk_off + 24].copy_from_slice(&self.gtk);
         let mut kd_len = gtk_off + 24;
+        if pmf_active {
+            // IGTK KDE: 0xDD, len=28, OUI=00:0F:AC, type=0x09, KeyID(2 LE), IPN(6 LE), IGTK(16).
+            if kd_len + 30 > kd_plain.len() {
+                return;
+            }
+            kd_plain[kd_len] = 0xDD;
+            kd_plain[kd_len + 1] = 28;
+            kd_plain[kd_len + 2..kd_len + 6].copy_from_slice(&[0x00, 0x0F, 0xAC, 0x09]);
+            kd_plain[kd_len + 6..kd_len + 8].copy_from_slice(&self.igtk.key_id.to_le_bytes());
+            let ipn = self.igtk.last_ipn;
+            kd_plain[kd_len + 8] = (ipn & 0xFF) as u8;
+            kd_plain[kd_len + 9] = ((ipn >> 8) & 0xFF) as u8;
+            kd_plain[kd_len + 10] = ((ipn >> 16) & 0xFF) as u8;
+            kd_plain[kd_len + 11] = ((ipn >> 24) & 0xFF) as u8;
+            kd_plain[kd_len + 12] = ((ipn >> 32) & 0xFF) as u8;
+            kd_plain[kd_len + 13] = ((ipn >> 40) & 0xFF) as u8;
+            kd_plain[kd_len + 14..kd_len + 30].copy_from_slice(&self.igtk.key[..16]);
+            kd_len += 30;
+        }
         if !kd_len.is_multiple_of(8) {
             kd_plain[kd_len] = 0xDD;
             kd_len = (kd_len + 7) & !7;
         }
 
-        let mut kd_wrapped = [0u8; 64];
+        let mut kd_wrapped = [0u8; 104];
         let wrapped_len = kd_len + 8;
         if aes_wrap(&kek, &kd_plain[..kd_len], &mut kd_wrapped[..wrapped_len]).is_err() {
             zeroize_bytes(&mut kd_plain);
@@ -1793,7 +1906,7 @@ impl ApMacCore {
         zeroize_bytes(&mut kd_plain);
 
         let total_eapol = 99 + wrapped_len;
-        let mut eapol = [0u8; 168];
+        let mut eapol = [0u8; 224];
         eapol[0] = 2;
         eapol[1] = 3;
         eapol[2..4].copy_from_slice(&((95 + wrapped_len) as u16).to_be_bytes());
@@ -1805,8 +1918,11 @@ impl ApMacCore {
         eapol[97..99].copy_from_slice(&(wrapped_len as u16).to_be_bytes());
         eapol[99..total_eapol].copy_from_slice(&kd_wrapped[..wrapped_len]);
 
-        if key_mgmt == WPA_KEY_MGMT_PSK {
+        if kver == 2 {
             let mic = hmac_sha1_vector(&kck, &[&eapol[..total_eapol]]);
+            eapol[81..97].copy_from_slice(&mic[..16]);
+        } else if kver == 3 {
+            let mic = omac1_aes_128(&kck, &eapol[..total_eapol]);
             eapol[81..97].copy_from_slice(&mic[..16]);
         } else {
             let mic = hmac_sha256_vector(&kck, &[&eapol[..total_eapol]]);
@@ -1816,13 +1932,28 @@ impl ApMacCore {
         self.send_eapol_frame(&sta_mac, &eapol[..total_eapol], sink);
     }
 
-    fn verify_eapol_mic_with_akm(kck: &[u8; 16], key_mgmt: u32, eapol: &[u8]) -> bool {
+    const fn eapol_kver(&self, key_mgmt: u32) -> u16 {
+        if key_mgmt != WPA_KEY_MGMT_PSK {
+            0
+        } else if matches!(self.config.pmf, PmfConfig::Required) {
+            3
+        } else {
+            2
+        }
+    }
+
+    fn verify_eapol_mic_with_akm(&self, kck: &[u8; 16], key_mgmt: u32, eapol: &[u8]) -> bool {
         if eapol.len() < 99 {
             return false;
         }
         let mut zero_mic = [0u8; 16];
-        if key_mgmt == WPA_KEY_MGMT_PSK {
+        let kver = self.eapol_kver(key_mgmt);
+        if kver == 2 {
             let computed = hmac_sha1_vector(kck, &[&eapol[..81], &zero_mic, &eapol[97..]]);
+            zeroize_bytes(&mut zero_mic);
+            ct_eq(&computed[..16], &eapol[81..97])
+        } else if kver == 3 {
+            let computed = omac1_aes_128_vector(kck, &[&eapol[..81], &zero_mic, &eapol[97..]]);
             zeroize_bytes(&mut zero_mic);
             ct_eq(&computed[..16], &eapol[81..97])
         } else {
@@ -1830,6 +1961,153 @@ impl ApMacCore {
             zeroize_bytes(&mut zero_mic);
             ct_eq(&computed[..16], &eapol[81..97])
         }
+    }
+
+    fn send_sa_query_req(&mut self, slot_idx: usize, tx_id: [u8; 2], sink: &mut impl ApTxSink) {
+        let Some((sta_mac, tk, pn)) = self.clients[slot_idx].as_mut().map(|c| {
+            let pn = c.tx_pn;
+            c.tx_pn = c.tx_pn.saturating_add(1);
+            (c.mac, c.ptk.tk, pn)
+        }) else {
+            return;
+        };
+        let seq = self.next_seq();
+        let mut plain = [0u8; 32];
+        let Ok(plen) = build_sa_query_req(
+            &mut plain,
+            sta_mac,
+            self.config.ap_mac,
+            self.config.ap_mac,
+            tx_id,
+            seq,
+        ) else {
+            return;
+        };
+        let mut hdr = [0u8; 24];
+        hdr.copy_from_slice(&plain[..24]);
+        let mut mpdu = [0u8; 96];
+        if let Ok(len) = encrypt_protected_mgmt_ccmp(&tk, pn, &hdr, &plain[24..plen], &mut mpdu) {
+            let _ = sink.send_mpdu(&mpdu[..len], WifiPhyRate::Rate1mL, true);
+        }
+    }
+
+    fn poll_sa_queries(&mut self, now_ms: u64, sink: &mut impl ApTxSink) {
+        for idx in 0..MAX_AP_CLIENTS {
+            let action = self.clients[idx].as_ref().and_then(|c| {
+                c.sa_query_tx_id.map(|tx_id| {
+                    if now_ms.saturating_sub(c.sa_query_started_ms) >= 1_000 {
+                        (true, tx_id)
+                    } else if now_ms.saturating_sub(c.sa_query_last_tx_ms) >= 200 {
+                        (false, tx_id)
+                    } else {
+                        (false, [0; 2])
+                    }
+                })
+            });
+            if let Some((expired, tx_id)) = action {
+                if expired {
+                    self.clients[idx] = None;
+                } else if tx_id != [0; 2] {
+                    if let Some(c) = self.clients[idx].as_mut() {
+                        c.sa_query_last_tx_ms = now_ms;
+                    }
+                    self.send_sa_query_req(idx, tx_id, sink);
+                }
+            }
+        }
+    }
+
+    /// Builds a BIP-CMAC-128 protected broadcast Deauthentication frame.
+    pub fn build_broadcast_deauth(
+        &mut self,
+        out: &mut [u8],
+        reason: u16,
+        seq: u16,
+    ) -> Result<usize, FrameError> {
+        let len = build_deauth_frame(
+            out,
+            BROADCAST_MAC,
+            self.config.ap_mac,
+            self.config.ap_mac,
+            reason,
+            seq,
+        )?;
+        let fc = [out[0], out[1]];
+        let new_body_len = self
+            .igtk
+            .append_mmie(
+                fc,
+                BROADCAST_MAC,
+                self.config.ap_mac,
+                self.config.ap_mac,
+                &mut out[24..],
+                len - 24,
+            )
+            .map_err(|_| FrameError::BufferTooSmall)?;
+        Ok(24 + new_body_len)
+    }
+
+    /// Builds a BIP-CMAC-128 protected broadcast Deauthentication frame with an explicit IPN.
+    pub fn build_broadcast_deauth_with_ipn(
+        &mut self,
+        out: &mut [u8],
+        reason: u16,
+        seq: u16,
+        ipn: u64,
+    ) -> Result<usize, FrameError> {
+        let len = build_deauth_frame(
+            out,
+            BROADCAST_MAC,
+            self.config.ap_mac,
+            self.config.ap_mac,
+            reason,
+            seq,
+        )?;
+        let fc = [out[0], out[1]];
+        let mut temp_igtk = self.igtk.clone();
+        temp_igtk.last_ipn = ipn;
+        let new_body_len = temp_igtk
+            .append_mmie(
+                fc,
+                BROADCAST_MAC,
+                self.config.ap_mac,
+                self.config.ap_mac,
+                &mut out[24..],
+                len - 24,
+            )
+            .map_err(|_| FrameError::BufferTooSmall)?;
+        Ok(24 + new_body_len)
+    }
+
+    /// Builds a CCMP-encrypted unicast Disassociation frame for an authorized client.
+    pub fn build_protected_unicast_disassoc(
+        &mut self,
+        sta_mac: &[u8; 6],
+        out: &mut [u8],
+        reason: u16,
+    ) -> Result<usize, FrameError> {
+        let idx = self
+            .find_client_slot(sta_mac)
+            .ok_or(FrameError::MalformedHeader)?;
+        let client = self.clients[idx]
+            .as_mut()
+            .ok_or(FrameError::MalformedHeader)?;
+        let tk = client.ptk.tk;
+        let pn = client.tx_pn;
+        client.tx_pn = client.tx_pn.saturating_add(1);
+        let seq = self.next_seq();
+        let mut plain = [0u8; 32];
+        let plen = build_disassoc_frame(
+            &mut plain,
+            *sta_mac,
+            self.config.ap_mac,
+            self.config.ap_mac,
+            reason,
+            seq,
+        )?;
+        let mut hdr = [0u8; 24];
+        hdr.copy_from_slice(&plain[..24]);
+        encrypt_protected_mgmt_ccmp(&tk, pn, &hdr, &plain[24..plen], out)
     }
 
     fn handle_eapol_rx(
@@ -1893,7 +2171,7 @@ impl ApMacCore {
                 } else {
                     &client_pmk
                 };
-                let sha = key_mgmt != WPA_KEY_MGMT_PSK;
+                let sha = self.eapol_kver(key_mgmt) != 2;
                 let ptk = wpa_pmk_to_ptk(
                     active_pmk,
                     b"Pairwise key expansion",
@@ -1903,7 +2181,7 @@ impl ApMacCore {
                     &snonce,
                     sha,
                 );
-                if !Self::verify_eapol_mic_with_akm(&ptk.kck, key_mgmt, frame) {
+                if !self.verify_eapol_mic_with_akm(&ptk.kck, key_mgmt, frame) {
                     return;
                 }
                 if let Some(client) = self.clients[slot_idx].as_mut() {
@@ -1918,7 +2196,7 @@ impl ApMacCore {
             ApClientState::FourWayM3Sent if sec => {
                 let kck_ok = self.clients[slot_idx]
                     .as_ref()
-                    .is_some_and(|c| Self::verify_eapol_mic_with_akm(&c.ptk.kck, key_mgmt, frame));
+                    .is_some_and(|c| self.verify_eapol_mic_with_akm(&c.ptk.kck, key_mgmt, frame));
                 if !kck_ok {
                     return;
                 }

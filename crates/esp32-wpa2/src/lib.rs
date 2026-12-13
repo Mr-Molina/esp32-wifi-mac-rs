@@ -13,6 +13,8 @@
 #[deny(unsafe_code)]
 pub mod crypto;
 #[deny(unsafe_code)]
+pub mod gcmp;
+#[deny(unsafe_code)]
 pub mod handshake;
 #[deny(unsafe_code)]
 pub mod ie;
@@ -20,6 +22,8 @@ pub mod ie;
 pub mod kdf;
 #[deny(unsafe_code)]
 pub mod owe;
+#[deny(unsafe_code)]
+pub mod pmf;
 #[deny(unsafe_code)]
 pub mod sae;
 
