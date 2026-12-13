@@ -1294,6 +1294,24 @@ impl<B: WifiMmioBus> WifiController<B> {
         self.tx.get_mut().sta.set_power_save_mode(mode);
     }
 
+    /// Sets the Modem Sleep listen interval in beacon intervals (`PowerSaveMode::Maximum`).
+    pub fn set_ps_listen_interval(&mut self, listen_interval: u16) {
+        self.tx
+            .get_mut()
+            .sta
+            .set_ps_listen_interval(listen_interval);
+    }
+
+    /// Configures WMM-PS `U-APSD` enabled Access Categories bitmask (`0..=0x0F`).
+    pub fn set_uapsd_ac_mask(&mut self, mask: u8) {
+        self.tx.get_mut().sta.set_uapsd_ac_mask(mask);
+    }
+
+    /// Sets the active-traffic holdoff in milliseconds before entering Modem Sleep.
+    pub fn set_ps_active_hold_ms(&mut self, hold_ms: u32) {
+        self.tx.get_mut().sta.set_ps_active_hold_ms(hold_ms);
+    }
+
     /// Programs the hardware multicast MAC address filter slots.
     pub fn set_multicast_filter(&mut self, addrs: &[[u8; 6]]) -> Result<(), DriverError> {
         self.tx

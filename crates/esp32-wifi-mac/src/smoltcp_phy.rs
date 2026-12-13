@@ -641,6 +641,26 @@ impl<'a, B: WifiMmioBus> StaTxSink for DriverTxSink<'a, B> {
         self.lmac.clear_vif_keys(crate::lmac_mmio::VifId::Sta);
         Ok(())
     }
+
+    fn on_phy_rx_enable(&mut self, enabled: bool) {
+        if enabled {
+            crate::phy_bridge::phy_enable_rx();
+        } else {
+            crate::phy_bridge::phy_disable_rx();
+        }
+    }
+
+    fn read_tsf_us(&self) -> u64 {
+        self.lmac.read_tsf_us()
+    }
+
+    fn arm_tbtt_timer_us(&mut self, target_tsf_us: u64) {
+        self.lmac.arm_tbtt_timer_us(target_tsf_us);
+    }
+
+    fn is_tbtt_due(&self) -> bool {
+        self.lmac.is_tbtt_due()
+    }
 }
 
 /// Bridge adapter fulfilling [`ApTxSink`] via the driver's LMAC and TX slot.
