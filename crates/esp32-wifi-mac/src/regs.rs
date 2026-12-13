@@ -401,12 +401,203 @@ pub const AUTOACK_RATE_INIT_REGS: [u32; 8] = [
     0x3FF7_341C,
 ];
 
-// --- TX Slot 0 & Transmission Status Registers ---
+// --- TX Slots 0..=4 & Transmission Status Registers ---
 
-/// TX EDCA timeout register.
+/// Hardware TX EDCA queue slot (`0..=4`), matching ESP32 LMAC hardware slots.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HwTxSlot {
+    /// WMM Voice (AC_VO), highest priority (hardware slot 0).
+    AcVo = 0,
+    /// WMM Video (AC_VI), hardware slot 1.
+    AcVi = 1,
+    /// WMM Best Effort (AC_BE), hardware slot 2.
+    AcBe = 2,
+    /// WMM Background (AC_BK), hardware slot 3.
+    AcBk = 3,
+    /// Management / Beacon TX queue, hardware slot 4.
+    MgmtBeacon = 4,
+}
+
+impl HwTxSlot {
+    /// Total number of hardware TX slots (`0..=4`).
+    pub const COUNT: usize = 5;
+
+    /// All 5 hardware TX slots in index order `0..=4`.
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::AcVo,
+        Self::AcVi,
+        Self::AcBe,
+        Self::AcBk,
+        Self::MgmtBeacon,
+    ];
+
+    /// Converts a raw slot index (`0..=4`) into [`HwTxSlot`].
+    #[inline]
+    #[must_use]
+    pub const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::AcVo),
+            1 => Some(Self::AcVi),
+            2 => Some(Self::AcBe),
+            3 => Some(Self::AcBk),
+            4 => Some(Self::MgmtBeacon),
+            _ => None,
+        }
+    }
+
+    /// Returns the zero-based hardware slot index (`0..=4`).
+    #[inline]
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// IEEE 802.11 Table 9-137 WMM EDCA parameters for a hardware TX slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdcaParams {
+    /// Arbitration Inter-Frame Space Number (`AIFSN`, bits `[27:24]`).
+    pub aifsn: u8,
+    /// Minimum contention window (`CWmin`, `2^ECWmin - 1`).
+    pub cw_min: u16,
+    /// Maximum contention window (`CWmax`, `2^ECWmax - 1`).
+    pub cw_max: u16,
+    /// TXOP limit in 32-microsecond units (`0` = single MPDU).
+    pub txop_limit_32us: u16,
+}
+
+impl EdcaParams {
+    /// Returns default IEEE 802.11 Table 9-137 WMM EDCA parameters for `slot`.
+    #[inline]
+    #[must_use]
+    pub const fn for_slot(slot: HwTxSlot) -> Self {
+        match slot {
+            HwTxSlot::AcVo => Self {
+                aifsn: 2,
+                cw_min: 3,
+                cw_max: 7,
+                txop_limit_32us: 47,
+            },
+            HwTxSlot::AcVi => Self {
+                aifsn: 2,
+                cw_min: 7,
+                cw_max: 15,
+                txop_limit_32us: 94,
+            },
+            HwTxSlot::AcBe => Self {
+                aifsn: 3,
+                cw_min: 15,
+                cw_max: 1023,
+                txop_limit_32us: 0,
+            },
+            HwTxSlot::AcBk => Self {
+                aifsn: 7,
+                cw_min: 15,
+                cw_max: 1023,
+                txop_limit_32us: 0,
+            },
+            HwTxSlot::MgmtBeacon => Self {
+                aifsn: 2,
+                cw_min: 3,
+                cw_max: 7,
+                txop_limit_32us: 0,
+            },
+        }
+    }
+
+    /// Encodes `timeout`, `cw_min`, and `aifsn` into the lower 28 bits of
+    /// `TX_TIMEOUT_EDCA_REG(slot)` (`hal_mac_tx_config_edca` / `hal_mac_tx_config_timeout`).
+    #[inline]
+    #[must_use]
+    pub const fn encode_timeout_edca(self, timeout: u16) -> u32 {
+        (timeout as u32 & 0x0FFF)
+            | ((self.cw_min as u32 & 0x03FF) << 12)
+            | ((self.aifsn as u32 & 0x0F) << 24)
+    }
+}
+
+/// Stride between consecutive TX slot `TX_TIMEOUT_EDCA_REG` / `TX_PLCP0_TRIG_REG`
+/// registers in `libpp.a` (`hal_mac_tx_config_edca`, `hal_mac_tx_config_timeout`: `-0x08 * slot`).
+pub const TX_SLOT_TRIG_STRIDE: u32 = 0x08;
+/// Stride between consecutive TX slot `PLCP1..=PMD` register blocks in `libpp.a`
+/// (`mac_tx_set_duration`, `hal_mac_get_txq_pmd`, `hal_mac_tx_is_cbw40`: `-0x3C * slot`).
+pub const TX_SLOT_PLCP_STRIDE: u32 = 0x3C;
+
+/// TX EDCA timeout register (slot 0).
 pub const TX_TIMEOUT_EDCA_REG: u32 = 0x3FF7_3D1C;
-/// TX PLCP0 and trigger register.
+/// TX PLCP0 and trigger register (slot 0).
 pub const TX_PLCP0_TRIG_REG: u32 = 0x3FF7_3D20;
+
+/// Returns `TX_TIMEOUT_EDCA_REG` for `slot` (`0x3FF7_3D1C - 0x08 * slot`).
+#[inline]
+#[must_use]
+pub const fn tx_timeout_edca_reg(slot: HwTxSlot) -> u32 {
+    TX_TIMEOUT_EDCA_REG - (slot as u32) * TX_SLOT_TRIG_STRIDE
+}
+
+/// Returns `TX_PLCP0_TRIG_REG` for `slot` (`0x3FF7_3D20 - 0x08 * slot`).
+#[inline]
+#[must_use]
+pub const fn tx_plcp0_trig_reg(slot: HwTxSlot) -> u32 {
+    TX_PLCP0_TRIG_REG - (slot as u32) * TX_SLOT_TRIG_STRIDE
+}
+
+/// Returns `TX_PLCP1_REG` for `slot` (`0x3FF7_4258 - 0x3C * slot`).
+#[inline]
+#[must_use]
+pub const fn tx_plcp1_reg(slot: HwTxSlot) -> u32 {
+    TX_PLCP1_REG - (slot as u32) * TX_SLOT_PLCP_STRIDE
+}
+
+/// Returns `TX_PLCP2_REG` for `slot` (`0x3FF7_425C - 0x3C * slot`).
+#[inline]
+#[must_use]
+pub const fn tx_plcp2_reg(slot: HwTxSlot) -> u32 {
+    TX_PLCP2_REG - (slot as u32) * TX_SLOT_PLCP_STRIDE
+}
+
+/// Returns `TX_HTSIG1_REG` for `slot` (`0x3FF7_4260 - 0x3C * slot`).
+#[inline]
+#[must_use]
+pub const fn tx_htsig1_reg(slot: HwTxSlot) -> u32 {
+    TX_HTSIG1_REG - (slot as u32) * TX_SLOT_PLCP_STRIDE
+}
+
+/// Returns `TX_HTSIG2_REG` for `slot` (`0x3FF7_4264 - 0x3C * slot`).
+#[inline]
+#[must_use]
+pub const fn tx_htsig2_reg(slot: HwTxSlot) -> u32 {
+    TX_HTSIG2_REG - (slot as u32) * TX_SLOT_PLCP_STRIDE
+}
+
+/// Returns `TX_DURATION_REG` for `slot` (`0x3FF7_4268 - 0x3C * slot`).
+#[inline]
+#[must_use]
+pub const fn tx_duration_reg(slot: HwTxSlot) -> u32 {
+    TX_DURATION_REG - (slot as u32) * TX_SLOT_PLCP_STRIDE
+}
+
+/// Returns `TX_PMD_REG` for `slot` (`0x3FF7_4270 - 0x3C * slot`).
+#[inline]
+#[must_use]
+pub const fn tx_pmd_reg(slot: HwTxSlot) -> u32 {
+    TX_PMD_REG - (slot as u32) * TX_SLOT_PLCP_STRIDE
+}
+
+/// Returns the `TX_DONE_STATUS_REG` / `TX_DONE_CLEAR_REG` bit mask for `slot`.
+#[inline]
+#[must_use]
+pub const fn tx_done_slot_mask(slot: HwTxSlot) -> u32 {
+    1u32 << (slot as u32)
+}
+
+/// Returns the `TX_ERR_STATUS_REG` / `TX_ERR_CLEAR_REG` dual-field mask for `slot`.
+#[inline]
+#[must_use]
+pub const fn tx_err_slot_mask(slot: HwTxSlot) -> u32 {
+    0x0001_0001u32 << (slot as u32)
+}
 /// Trigger bits for TX initiation (`0xC000_0000`).
 pub const TX_PLCP0_TRIGGER_BITS: u32 = 0xC000_0000;
 /// Mode flag for 802.11n HT transmission (`0x0020_0000`).
@@ -701,5 +892,44 @@ mod tests {
         assert!(!is_valid_xtensa_dma_addr(0x3FFA_DFFC));
         assert!(!is_valid_xtensa_dma_addr(0x3F80_0000));
         assert!(!is_valid_xtensa_dma_addr(0x0000_0000));
+    }
+
+    #[test]
+    fn test_edca_slot_register_strides_match_libpp() {
+        // Verified against libpp.a:
+        // - hal_mac_tx_config_edca / hal_mac_tx_config_timeout: 0x3FF7_3D1C - (slot << 3)
+        // - mac_tx_set_duration / hal_mac_get_txq_pmd / hal_mac_tx_is_cbw40: base - 0x3C * slot
+        assert_eq!(tx_timeout_edca_reg(HwTxSlot::AcVo), 0x3FF7_3D1C);
+        assert_eq!(tx_timeout_edca_reg(HwTxSlot::AcVi), 0x3FF7_3D14);
+        assert_eq!(tx_timeout_edca_reg(HwTxSlot::AcBe), 0x3FF7_3D0C);
+        assert_eq!(tx_timeout_edca_reg(HwTxSlot::AcBk), 0x3FF7_3D04);
+        assert_eq!(tx_timeout_edca_reg(HwTxSlot::MgmtBeacon), 0x3FF7_3CFC);
+
+        assert_eq!(tx_plcp0_trig_reg(HwTxSlot::AcVo), 0x3FF7_3D20);
+        assert_eq!(tx_plcp0_trig_reg(HwTxSlot::AcBe), 0x3FF7_3D10);
+        assert_eq!(tx_plcp0_trig_reg(HwTxSlot::MgmtBeacon), 0x3FF7_3D00);
+
+        assert_eq!(tx_plcp1_reg(HwTxSlot::AcVo), 0x3FF7_4258);
+        assert_eq!(tx_plcp1_reg(HwTxSlot::AcVi), 0x3FF7_421C);
+        assert_eq!(tx_plcp1_reg(HwTxSlot::AcBe), 0x3FF7_41E0);
+        assert_eq!(tx_plcp1_reg(HwTxSlot::AcBk), 0x3FF7_41A4);
+        assert_eq!(tx_plcp1_reg(HwTxSlot::MgmtBeacon), 0x3FF7_4168);
+
+        assert_eq!(tx_duration_reg(HwTxSlot::AcVo), 0x3FF7_4268);
+        assert_eq!(tx_duration_reg(HwTxSlot::MgmtBeacon), 0x3FF7_4178);
+        assert_eq!(tx_pmd_reg(HwTxSlot::AcVo), 0x3FF7_4270);
+        assert_eq!(tx_pmd_reg(HwTxSlot::MgmtBeacon), 0x3FF7_4180);
+
+        for slot in HwTxSlot::ALL {
+            assert!(is_valid_wifi_mmio_write_addr(tx_timeout_edca_reg(slot)));
+            assert!(is_valid_wifi_mmio_write_addr(tx_plcp0_trig_reg(slot)));
+            assert!(is_valid_wifi_mmio_write_addr(tx_plcp1_reg(slot)));
+            assert!(is_valid_wifi_mmio_write_addr(tx_pmd_reg(slot)));
+        }
+
+        assert_eq!(tx_done_slot_mask(HwTxSlot::AcVo), 0x01);
+        assert_eq!(tx_done_slot_mask(HwTxSlot::AcBe), 0x04);
+        assert_eq!(tx_done_slot_mask(HwTxSlot::MgmtBeacon), 0x10);
+        assert_eq!(tx_err_slot_mask(HwTxSlot::AcBe), 0x0004_0004);
     }
 }

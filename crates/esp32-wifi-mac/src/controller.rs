@@ -329,6 +329,7 @@ impl<B: WifiMmioBus> WifiController<B> {
             crate::phy_bridge::phy_disable_rx();
             return Err(DriverError::Lmac(err));
         }
+        tx.lmac.configure_default_edca_slots();
         crate::phy_bridge::phy_enable_rx();
         if let Err(err) = crate::phy_bridge::phy_switch_channel_20mhz(1) {
             crate::phy_bridge::phy_disable_rx();
@@ -342,6 +343,18 @@ impl<B: WifiMmioBus> WifiController<B> {
         crate::phy_bridge::phy_run_tx_pwctrl_bg();
         tx.initialized = true;
         Ok(mac)
+    }
+
+    /// Maps a WMM Access Category to its hardware LMAC TX queue slot (`0..=3`).
+    #[inline]
+    #[must_use]
+    pub const fn hw_tx_slot_for_ac(ac: crate::rate_ctrl::WmmAc) -> crate::regs::HwTxSlot {
+        match ac {
+            crate::rate_ctrl::WmmAc::Vo => crate::regs::HwTxSlot::AcVo,
+            crate::rate_ctrl::WmmAc::Vi => crate::regs::HwTxSlot::AcVi,
+            crate::rate_ctrl::WmmAc::Be => crate::regs::HwTxSlot::AcBe,
+            crate::rate_ctrl::WmmAc::Bk => crate::regs::HwTxSlot::AcBk,
+        }
     }
 
     /// Precomputes and caches the WPA2 PMK for `config` ahead of [`Self::connect`].
