@@ -850,11 +850,22 @@ fn sha256_compress_pool(state: &mut [u32; 8], input: &[u32; 16]) {
     state[7] = state[7].wrapping_add(h);
 }
 
+/// Hardware virtual interface (VIF) identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum VifId {
+    /// Station interface (VIF 0, BSSID filter slot 0).
+    Sta = 0,
+    /// SoftAP interface (VIF 1, BSSID filter slot 1).
+    Ap = 1,
+}
+
 /// Hardware Abstraction Layer for the ESP32 Wi-Fi Low-Level MAC (LMAC).
 pub struct LmacHal<B: WifiMmioBus> {
     bus: B,
     mac_initialized: bool,
     vif0_crypto_ctrl: u32,
+    vif1_crypto_ctrl: u32,
     rng_pool: [u32; 8],
     rng_counter: u64,
     last_raw_rng: u32,
@@ -868,6 +879,7 @@ impl<B: WifiMmioBus> LmacHal<B> {
             bus,
             mac_initialized: false,
             vif0_crypto_ctrl: 0x0003_0000,
+            vif1_crypto_ctrl: 0x0003_0000,
             rng_pool: SHA256_IV,
             rng_counter: 0,
             last_raw_rng: 0,
@@ -887,6 +899,16 @@ impl<B: WifiMmioBus> LmacHal<B> {
     #[must_use]
     pub const fn is_sta_hw_crypto_enabled(&self) -> bool {
         self.vif0_crypto_ctrl != 0x0003_0000
+    }
+
+    /// Returns `true` if hardware CCMP RX decryption is enabled for `vif`.
+    #[inline]
+    #[must_use]
+    pub const fn is_vif_hw_crypto_enabled(&self, vif: VifId) -> bool {
+        match vif {
+            VifId::Sta => self.vif0_crypto_ctrl != 0x0003_0000,
+            VifId::Ap => self.vif1_crypto_ctrl != 0x0003_0000,
+        }
     }
 
     /// Returns an immutable reference to the underlying bus.
@@ -916,6 +938,7 @@ impl<B: WifiMmioBus> LmacHal<B> {
 
         self.mac_initialized = false;
         self.vif0_crypto_ctrl = 0x0003_0000;
+        self.vif1_crypto_ctrl = 0x0003_0000;
 
         // 1. hal_mac_init: un-gate MAC clocks
         let r_clk = self.bus.read_reg(regs::MAC_CLK_RST_REG);
@@ -1263,6 +1286,7 @@ impl<B: WifiMmioBus> LmacHal<B> {
 
         self.mac_initialized = false;
         self.vif0_crypto_ctrl = 0x0003_0000;
+        self.vif1_crypto_ctrl = 0x0003_0000;
     }
 
     /// Configures RX policy for passive scanning (promiscuous BSSID bypass).
@@ -1280,29 +1304,56 @@ impl<B: WifiMmioBus> LmacHal<B> {
             .write_reg(pol_reg, pol | regs::RX_POLICY_PROMISC_BYPASS);
     }
 
+    /// Sets or clears the hardware BSSID filter for `vif` (`slot 0` for
+    /// [`VifId::Sta`], `slot 1` for [`VifId::Ap`]).
+    ///
+    /// When `bssid` is `Some`, programs the corresponding BSSID filter slot,
+    /// enables `BSSID_BIT_ENABLE`, and clears `RX_POLICY_PROMISC_BYPASS` when
+    /// programming `VifId::Sta`. When `None`, disables and zeroes that slot.
+    pub fn set_vif_bssid(&mut self, vif: VifId, bssid: Option<[u8; 6]>) {
+        let slot = vif as usize;
+        let ctrl_reg = regs::bssid_mask_high_ctrl_reg(slot);
+        let ctrl = self.bus.read_reg(ctrl_reg);
+        self.bus.write_reg(ctrl_reg, ctrl & !regs::BSSID_BIT_ENABLE);
+
+        match bssid {
+            Some(addr) => {
+                let low = u32::from_le_bytes([addr[0], addr[1], addr[2], addr[3]]);
+                self.bus.write_reg(regs::bssid_filter_low_reg(slot), low);
+
+                let high_cur = self.bus.read_reg(regs::bssid_filter_high_reg(slot));
+                let high_val =
+                    (high_cur & 0xFFFF_0000) | u32::from(addr[4]) | (u32::from(addr[5]) << 8);
+                self.bus
+                    .write_reg(regs::bssid_filter_high_reg(slot), high_val);
+
+                self.bus
+                    .write_reg(regs::bssid_mask_low_reg(slot), 0xFFFF_FFFF);
+                self.bus.write_reg(ctrl_reg, 0x0001_FFFF);
+
+                if matches!(vif, VifId::Sta) {
+                    let pol_reg = regs::RX_POLICY_BASE_REG;
+                    let pol = self.bus.read_reg(pol_reg);
+                    self.bus
+                        .write_reg(pol_reg, pol & !regs::RX_POLICY_PROMISC_BYPASS);
+                }
+            }
+            None => {
+                self.bus.write_reg(regs::bssid_filter_low_reg(slot), 0);
+                let high_cur = self.bus.read_reg(regs::bssid_filter_high_reg(slot));
+                self.bus
+                    .write_reg(regs::bssid_filter_high_reg(slot), high_cur & 0xFFFF_0000);
+                self.bus.write_reg(regs::bssid_mask_low_reg(slot), 0);
+                self.bus.write_reg(ctrl_reg, 0);
+            }
+        }
+    }
+
     /// Sets the hardware BSSID filter address in slot 0 and enforces
     /// BSSID checking through the BSSID mask enable bit (bit 16 of
     /// `0x3FF7_3024`) and by clearing the promiscuous bypass (`0x110`).
     pub fn set_associated_bssid(&mut self, bssid: [u8; 6]) {
-        let ctrl_reg = regs::bssid_mask_high_ctrl_reg(0);
-        let ctrl = self.bus.read_reg(ctrl_reg);
-        self.bus.write_reg(ctrl_reg, ctrl & !regs::BSSID_BIT_ENABLE);
-
-        let low = u32::from_le_bytes([bssid[0], bssid[1], bssid[2], bssid[3]]);
-        self.bus.write_reg(regs::bssid_filter_low_reg(0), low);
-
-        let high_cur = self.bus.read_reg(regs::bssid_filter_high_reg(0));
-        let high_val = (high_cur & 0xFFFF_0000) | u32::from(bssid[4]) | (u32::from(bssid[5]) << 8);
-        self.bus.write_reg(regs::bssid_filter_high_reg(0), high_val);
-
-        self.bus.write_reg(regs::bssid_mask_low_reg(0), 0xFFFF_FFFF);
-        self.bus
-            .write_reg(regs::bssid_mask_high_ctrl_reg(0), 0x0001_FFFF);
-
-        let pol_reg = regs::RX_POLICY_BASE_REG;
-        let pol = self.bus.read_reg(pol_reg);
-        self.bus
-            .write_reg(pol_reg, pol & !regs::RX_POLICY_PROMISC_BYPASS);
+        self.set_vif_bssid(VifId::Sta, Some(bssid));
     }
 
     /// Programs hardware multicast MAC address filter slots (`STA_MAC` slots
@@ -1351,18 +1402,31 @@ impl<B: WifiMmioBus> LmacHal<B> {
         Ok(())
     }
 
-    /// Programs a hardware CCMP key into MAC key table `slot` (`0..=3` for GTK,
-    /// `4` for STA PTK) and enables STA VIF 0 hardware CCMP RX decryption.
-    pub fn install_sta_ccmp_key(&mut self, slot: u8, key_idx: u8, bssid: [u8; 6], key: &[u8; 16]) {
-        if usize::from(slot) >= regs::KEY_SLOT_COUNT {
+    /// Programs a hardware CCMP key into the partitioned MAC key table for `vif`:
+    /// - [`VifId::Sta`]: GTK slots `0..=1`, PTK slot `4`.
+    /// - [`VifId::Ap`]: GTK slots `2..=3`, PTK slots `5..=19`.
+    pub fn install_vif_ccmp_key(
+        &mut self,
+        vif: VifId,
+        slot: u8,
+        peer_mac: Option<[u8; 6]>,
+        key_id: u8,
+        key: &[u8; 16],
+    ) {
+        let valid_slot = match vif {
+            VifId::Sta => matches!(slot, 0..=1 | 4),
+            VifId::Ap => matches!(slot, 2..=3 | 5..=19),
+        };
+        if !valid_slot || usize::from(slot) >= regs::KEY_SLOT_COUNT {
             return;
         }
+        let addr = peer_mac.unwrap_or([0u8; 6]);
         let slot_base = regs::KEY_TABLE_BASE_REG + u32::from(slot) * regs::KEY_SLOT_STRIDE;
-        let word0 = u32::from_le_bytes([bssid[0], bssid[1], bssid[2], bssid[3]]);
-        let mac_hi = u32::from(u16::from_le_bytes([bssid[4], bssid[5]]));
+        let word0 = u32::from_le_bytes([addr[0], addr[1], addr[2], addr[3]]);
+        let mac_hi = u32::from(u16::from_le_bytes([addr[4], addr[5]]));
         let alg_bits = 3u32 << 18;
         let mode_bits = if slot < 4 { 6u32 << 21 } else { 3u32 << 21 };
-        let key_id_bits = u32::from(key_idx & 0x03) << 30;
+        let key_id_bits = u32::from(key_id & 0x03) << 30;
         let word1 = mac_hi | alg_bits | mode_bits | key_id_bits;
 
         self.bus.write_reg(slot_base, word0);
@@ -1393,10 +1457,62 @@ impl<B: WifiMmioBus> LmacHal<B> {
         let r3810 = self.bus.read_reg(r3810_addr);
         self.bus.write_reg(r3810_addr, r3810 & 0xFF00_00FF);
 
-        self.vif0_crypto_ctrl = 0x0003_0103;
-        self.bus
-            .write_reg(regs::HW_CRYPTO_DISABLE_START, self.vif0_crypto_ctrl);
+        match vif {
+            VifId::Sta => {
+                self.vif0_crypto_ctrl = 0x0003_0103;
+                self.bus
+                    .write_reg(regs::HW_CRYPTO_DISABLE_START, self.vif0_crypto_ctrl);
+            }
+            VifId::Ap => {
+                self.vif1_crypto_ctrl = 0x0003_0103;
+                self.bus
+                    .write_reg(regs::HW_CRYPTO_DISABLE_START + 4, self.vif1_crypto_ctrl);
+            }
+        }
         self.bus.mem_barrier();
+    }
+
+    /// Clears hardware CCMP key slots belonging to `vif`:
+    /// - [`VifId::Sta`]: slots `0..=1` and `4`
+    /// - [`VifId::Ap`]: slots `2..=3` and `5..=19`
+    pub fn clear_vif_keys(&mut self, vif: VifId) {
+        let mask: u32 = match vif {
+            VifId::Sta => {
+                self.vif0_crypto_ctrl = 0x0003_0000;
+                self.bus
+                    .write_reg(regs::HW_CRYPTO_DISABLE_START, 0x0003_0000);
+                (1 << 0) | (1 << 1) | (1 << 4)
+            }
+            VifId::Ap => {
+                self.vif1_crypto_ctrl = 0x0003_0000;
+                self.bus
+                    .write_reg(regs::HW_CRYPTO_DISABLE_START + 4, 0x0003_0000);
+                (1 << 2) | (1 << 3) | (((1u32 << 15) - 1) << 5)
+            }
+        };
+
+        let slot_mask = self.bus.read_reg(regs::HW_CRYPTO_DISABLE_END);
+        self.bus
+            .write_reg(regs::HW_CRYPTO_DISABLE_END, slot_mask & !mask);
+
+        for slot in 0..20u32 {
+            if (mask & (1u32 << slot)) != 0 {
+                let slot_base = regs::KEY_TABLE_BASE_REG + slot * regs::KEY_SLOT_STRIDE;
+                let mut word_idx = 0u32;
+                while word_idx < 10 {
+                    self.bus.write_reg(slot_base + word_idx * 4, 0);
+                    word_idx += 1;
+                }
+            }
+        }
+
+        self.bus.mem_barrier();
+    }
+
+    /// Programs a hardware CCMP key into MAC key table `slot` (`0..=1` for STA
+    /// GTK, `4` for STA PTK) and enables STA VIF 0 hardware CCMP RX decryption.
+    pub fn install_sta_ccmp_key(&mut self, slot: u8, key_idx: u8, bssid: [u8; 6], key: &[u8; 16]) {
+        self.install_vif_ccmp_key(VifId::Sta, slot, Some(bssid), key_idx, key);
     }
 
     /// Clears STA VIF 0 hardware CCMP key slots (`0..=4`) and restores
@@ -1710,13 +1826,37 @@ impl<B: WifiMmioBus> LmacHal<B> {
         wait_ack: bool,
         tx_crypto: TxCrypto,
     ) -> Result<(), LmacError> {
+        self.submit_tx_async_for_vif(
+            desc_addr,
+            mpdu,
+            rate,
+            dur_us,
+            wait_ack,
+            tx_crypto,
+            VifId::Sta,
+        )
+    }
+
+    /// Programs TX DMA/PLCP registers for a specific [`VifId`] (`vif as u8` as
+    /// `interface_id` in `TX_PLCP1_REG`) and triggers hardware transmission.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_tx_async_for_vif(
+        &mut self,
+        desc_addr: u32,
+        mpdu: &[u8],
+        rate: WifiPhyRate,
+        dur_us: u16,
+        wait_ack: bool,
+        tx_crypto: TxCrypto,
+        vif: VifId,
+    ) -> Result<(), LmacError> {
         let mpdu_len = mpdu.len();
         if mpdu_len == 0 || mpdu_len > 1600 {
             return Err(LmacError::InvalidPayloadLength);
         }
         // M-073: Validate alignment and ESP32 internal DRAM bounds on Xtensa.
         validate_dma_desc_addr(desc_addr)?;
-        let plcp1 = build_tx_plcp1(mpdu_len, rate, tx_crypto, 0, !rate.is_ofdm())?;
+        let plcp1 = build_tx_plcp1(mpdu_len, rate, tx_crypto, vif as u8, !rate.is_ofdm())?;
 
         // 1. Program EDCA transmission timeout via RMW preserving upper bits.
         let r_edca = self.bus.read_reg(regs::TX_TIMEOUT_EDCA_REG);
@@ -1880,6 +2020,19 @@ impl<B: WifiMmioBus> LmacHal<B> {
         cfg: TxSubmitCfg,
         max_polls: u32,
     ) -> Result<(), LmacError> {
+        self.submit_and_poll_tx_for_vif(desc_addr, mpdu, cfg, max_polls, VifId::Sta)
+    }
+
+    /// Submits a frame for transmission on a specific [`VifId`] (`vif as u8` as
+    /// `interface_id` in `TX_PLCP1_REG`) and polls until completion, error, or timeout.
+    pub fn submit_and_poll_tx_for_vif(
+        &mut self,
+        desc_addr: u32,
+        mpdu: &[u8],
+        cfg: TxSubmitCfg,
+        max_polls: u32,
+        vif: VifId,
+    ) -> Result<(), LmacError> {
         if mpdu.is_empty() || mpdu.len() > 1600 {
             return Err(LmacError::InvalidPayloadLength);
         }
@@ -1887,13 +2040,14 @@ impl<B: WifiMmioBus> LmacHal<B> {
         if max_polls == 0 || max_polls > MAX_TX_POLLS {
             return Err(LmacError::InvalidPollCount);
         }
-        self.submit_tx_async_with_crypto(
+        self.submit_tx_async_for_vif(
             desc_addr,
             mpdu,
             cfg.rate,
             cfg.dur_us,
             cfg.wait_ack,
             cfg.tx_crypto,
+            vif,
         )?;
 
         let mut poll = 0;

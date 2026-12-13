@@ -6,6 +6,7 @@
 pub mod ap_fsm;
 pub mod chip_hal;
 pub mod coex;
+pub mod controller;
 pub mod dma_ring;
 pub mod frames_80211;
 pub mod irq;
@@ -43,11 +44,17 @@ pub use crate::irq::on_wifi_mac_isr;
 pub use crate::irq::WifiIrqNotify;
 pub use crate::irq::WIFI_IRQ_NOTIFY;
 
+pub use crate::controller::ApNetDevice;
+pub use crate::controller::StaNetDevice;
+pub use crate::controller::VifTxToken;
+pub use crate::controller::WifiController;
+
 pub use crate::lmac_mmio::HardwareWifiMmioBus;
 pub use crate::lmac_mmio::LmacError;
 pub use crate::lmac_mmio::LmacHal;
 pub use crate::lmac_mmio::LmacIrqEvents;
 pub use crate::lmac_mmio::MockWifiMmioBus;
+pub use crate::lmac_mmio::VifId;
 pub use crate::lmac_mmio::WifiMmioBus;
 
 pub use crate::phy_bridge::PhyBridgeError;
