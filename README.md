@@ -25,6 +25,23 @@ esp32-wifi-mac = { git = "https://github.com/Mr-Molina/esp32-wifi-mac-rs", tag =
 esp-wifi-sys-esp32 = { git = "https://github.com/Mr-Molina/esp32-wifi-mac-rs", tag = "v0.1.0" }
 ```
 
+### Recommended Consumer Cargo Profiles
+
+Software AES, CCMP, and PBKDF2-HMAC-SHA1 run orders of magnitude slower at `opt-level = 0`. Add these profile overrides in your consumer `Cargo.toml`:
+
+```toml
+[profile.dev.package.esp32-wpa2]
+opt-level = 3
+
+[profile.dev.package.esp32-wifi-mac]
+opt-level = "s"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+```
+
 ## Development Setup
 
 ```bash

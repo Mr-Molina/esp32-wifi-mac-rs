@@ -48,8 +48,40 @@ const INV_SBOX: [u8; 256] = [
 
 const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
 
-fn gmul2(x: u8) -> u8 {
+const fn const_gmul2(x: u8) -> u8 {
     (x << 1) ^ (0u8.wrapping_sub(x >> 7) & 0x1b)
+}
+
+const fn gen_te0() -> [u32; 256] {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let s = SBOX[i];
+        let s2 = const_gmul2(s);
+        let s3 = s2 ^ s;
+        t[i] = ((s2 as u32) << 24) | ((s as u32) << 16) | ((s as u32) << 8) | (s3 as u32);
+        i += 1;
+    }
+    t
+}
+
+const fn rot_table(src: &[u32; 256], shift: u32) -> [u32; 256] {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = src[i].rotate_right(shift);
+        i += 1;
+    }
+    t
+}
+
+const TE0: [u32; 256] = gen_te0();
+const TE1: [u32; 256] = rot_table(&TE0, 8);
+const TE2: [u32; 256] = rot_table(&TE0, 16);
+const TE3: [u32; 256] = rot_table(&TE0, 24);
+
+fn gmul2(x: u8) -> u8 {
+    const_gmul2(x)
 }
 
 fn gmul(b: u8, x: u8) -> u8 {
@@ -104,55 +136,63 @@ impl Aes128Key {
         Self { round_keys: w }
     }
 
-    /// Encrypts a single 16-byte block.
+    /// Encrypts a single 16-byte block using 32-bit T-table lookups.
     pub fn encrypt_block(&self, block: &[u8; 16], out: &mut [u8; 16]) {
-        let mut s = *block;
-        let mut new_s = [0u8; 16];
-        for c in 0..4 {
-            let kw = self.round_keys[c].to_be_bytes();
-            for r in 0..4 {
-                s[r + 4 * c] ^= kw[r];
-            }
-        }
-        for rnd in 1..10 {
-            for b in &mut s {
-                *b = SBOX[*b as usize];
-            }
-            s = [
-                s[0], s[5], s[10], s[15], s[4], s[9], s[14], s[3], s[8], s[13], s[2], s[7], s[12],
-                s[1], s[6], s[11],
-            ];
-            for c in 0..4 {
-                let (a, b, cv, d) = (s[4 * c], s[4 * c + 1], s[4 * c + 2], s[4 * c + 3]);
-                new_s[4 * c] = gmul(2, a) ^ gmul(3, b) ^ cv ^ d;
-                new_s[4 * c + 1] = a ^ gmul(2, b) ^ gmul(3, cv) ^ d;
-                new_s[4 * c + 2] = a ^ b ^ gmul(2, cv) ^ gmul(3, d);
-                new_s[4 * c + 3] = gmul(3, a) ^ b ^ cv ^ gmul(2, d);
-            }
-            s = new_s;
-            for c in 0..4 {
-                let kw = self.round_keys[rnd * 4 + c].to_be_bytes();
-                for r in 0..4 {
-                    s[r + 4 * c] ^= kw[r];
-                }
-            }
-        }
-        for b in &mut s {
-            *b = SBOX[*b as usize];
-        }
-        s = [
-            s[0], s[5], s[10], s[15], s[4], s[9], s[14], s[3], s[8], s[13], s[2], s[7], s[12],
-            s[1], s[6], s[11],
+        let mut s = [
+            u32::from_be_bytes([block[0], block[1], block[2], block[3]]) ^ self.round_keys[0],
+            u32::from_be_bytes([block[4], block[5], block[6], block[7]]) ^ self.round_keys[1],
+            u32::from_be_bytes([block[8], block[9], block[10], block[11]]) ^ self.round_keys[2],
+            u32::from_be_bytes([block[12], block[13], block[14], block[15]]) ^ self.round_keys[3],
         ];
-        for c in 0..4 {
-            let kw = self.round_keys[40 + c].to_be_bytes();
-            for r in 0..4 {
-                s[r + 4 * c] ^= kw[r];
-            }
+        for rnd in 1..10 {
+            let rk = rnd * 4;
+            let t0 = TE0[(s[0] >> 24) as usize]
+                ^ TE1[((s[1] >> 16) & 0xff) as usize]
+                ^ TE2[((s[2] >> 8) & 0xff) as usize]
+                ^ TE3[(s[3] & 0xff) as usize]
+                ^ self.round_keys[rk];
+            let t1 = TE0[(s[1] >> 24) as usize]
+                ^ TE1[((s[2] >> 16) & 0xff) as usize]
+                ^ TE2[((s[3] >> 8) & 0xff) as usize]
+                ^ TE3[(s[0] & 0xff) as usize]
+                ^ self.round_keys[rk + 1];
+            let t2 = TE0[(s[2] >> 24) as usize]
+                ^ TE1[((s[3] >> 16) & 0xff) as usize]
+                ^ TE2[((s[0] >> 8) & 0xff) as usize]
+                ^ TE3[(s[1] & 0xff) as usize]
+                ^ self.round_keys[rk + 2];
+            let t3 = TE0[(s[3] >> 24) as usize]
+                ^ TE1[((s[0] >> 16) & 0xff) as usize]
+                ^ TE2[((s[1] >> 8) & 0xff) as usize]
+                ^ TE3[(s[2] & 0xff) as usize]
+                ^ self.round_keys[rk + 3];
+            s = [t0, t1, t2, t3];
         }
-        *out = s;
-        zeroize_bytes(&mut s);
-        zeroize_bytes(&mut new_s);
+        let o0 = ((u32::from(SBOX[(s[0] >> 24) as usize]) << 24)
+            | (u32::from(SBOX[((s[1] >> 16) & 0xff) as usize]) << 16)
+            | (u32::from(SBOX[((s[2] >> 8) & 0xff) as usize]) << 8)
+            | u32::from(SBOX[(s[3] & 0xff) as usize]))
+            ^ self.round_keys[40];
+        let o1 = ((u32::from(SBOX[(s[1] >> 24) as usize]) << 24)
+            | (u32::from(SBOX[((s[2] >> 16) & 0xff) as usize]) << 16)
+            | (u32::from(SBOX[((s[3] >> 8) & 0xff) as usize]) << 8)
+            | u32::from(SBOX[(s[0] & 0xff) as usize]))
+            ^ self.round_keys[41];
+        let o2 = ((u32::from(SBOX[(s[2] >> 24) as usize]) << 24)
+            | (u32::from(SBOX[((s[3] >> 16) & 0xff) as usize]) << 16)
+            | (u32::from(SBOX[((s[0] >> 8) & 0xff) as usize]) << 8)
+            | u32::from(SBOX[(s[1] & 0xff) as usize]))
+            ^ self.round_keys[42];
+        let o3 = ((u32::from(SBOX[(s[3] >> 24) as usize]) << 24)
+            | (u32::from(SBOX[((s[0] >> 16) & 0xff) as usize]) << 16)
+            | (u32::from(SBOX[((s[1] >> 8) & 0xff) as usize]) << 8)
+            | u32::from(SBOX[(s[2] & 0xff) as usize]))
+            ^ self.round_keys[43];
+        out[0..4].copy_from_slice(&o0.to_be_bytes());
+        out[4..8].copy_from_slice(&o1.to_be_bytes());
+        out[8..12].copy_from_slice(&o2.to_be_bytes());
+        out[12..16].copy_from_slice(&o3.to_be_bytes());
+        zeroize_u32s(&mut s);
     }
 
     /// Decrypts a single 16-byte block.

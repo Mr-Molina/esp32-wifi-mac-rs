@@ -174,6 +174,15 @@ pub struct BeaconInfo<'a> {
     pub has_ccmp: bool,
     /// True if WPA2-PSK (Pre-Shared Key) authentication is advertised.
     pub has_psk: bool,
+    /// Bitmask of AP-advertised legacy rates (Tag 1 and Tag 50), indexed via
+    /// [`crate::rate_ctrl::rate_ie_byte_to_mask_bit`].
+    pub supported_rates_mask: u16,
+    /// True if the AP advertises 802.11n HT Capabilities (Tag 45).
+    pub ht_capable: bool,
+    /// AP-advertised Rx MCS bitmask for MCS 0..=7 (byte 3 of Tag 45 payload).
+    pub ht_mcs_mask: u8,
+    /// True if the AP advertises Short GI for 20 MHz (bit 5 of HT Capabilities Info).
+    pub ht_sgi_20: bool,
 }
 
 /// Action frame category and kind.
@@ -413,6 +422,10 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
     let mut ht_channel: Option<u8> = None;
     let mut rsn_ie: Option<&[u8]> = None;
     let mut wpa_ie: Option<&[u8]> = None;
+    let mut supported_rates_mask: u16 = 0;
+    let mut ht_capable = false;
+    let mut ht_mcs_mask: u8 = 0;
+    let mut ht_sgi_20 = false;
 
     let mut pos = body_off + 12;
     while pos < mpdu.len() {
@@ -437,10 +450,25 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
                     ssid = Some(s);
                 }
             }
+            1 | 50 => {
+                // Supported Rates (Tag 1) and Extended Supported Rates (Tag 50).
+                for &rate_byte in &elem[2..] {
+                    supported_rates_mask |= crate::rate_ctrl::rate_ie_byte_to_mask_bit(rate_byte);
+                }
+            }
             3 => {
                 // First-wins DS Parameter Set (1-byte channel 1..=14).
                 if ds_channel.is_none() && len == 1 && (1..=14).contains(&elem[2]) {
                     ds_channel = Some(elem[2]);
+                }
+            }
+            45 => {
+                // First-wins HT Capabilities IE (802.11n Tag 45, >= 26-byte payload).
+                if !ht_capable && len >= 26 {
+                    ht_capable = true;
+                    let ht_cap_info = u16::from_le_bytes([elem[2], elem[3]]);
+                    ht_sgi_20 = (ht_cap_info & 0x0020) != 0;
+                    ht_mcs_mask = elem[5];
                 }
             }
             48 => {
@@ -497,6 +525,10 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
         wpa_ie,
         has_ccmp,
         has_psk,
+        supported_rates_mask,
+        ht_capable,
+        ht_mcs_mask,
+        ht_sgi_20,
     })
 }
 
@@ -658,8 +690,23 @@ pub fn build_open_auth_req(
     Ok(TOTAL_LEN)
 }
 
-/// Builds an 802.11 Association Request frame.
-pub fn build_assoc_req(
+/// IEEE 802.11n HT Capabilities Information Element (Tag 45, 26-byte payload):
+/// HT20, SM Power Save disabled, Short GI for 20 MHz, MCS 0..=7 supported.
+const HT_CAPABILITIES_IE: [u8; 28] = [
+    45, 26, // Tag 45, Length 26
+    0x2C, 0x00, // HT Cap Info: SMPS disabled (0x000C) + SGI20 (0x0020), HT20
+    0x17, // A-MPDU Parameters: Max Rx 64 KB (3), Min MPDU spacing 4 us (5)
+    0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // Supported MCS Set: MCS 0..=7
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // Supported MCS Set (cont.)
+    0x00, 0x00, // HT Extended Capabilities
+    0x00, 0x00, 0x00, 0x00, // Transmit Beamforming Capabilities
+    0x00, // ASEL Capabilities
+];
+
+/// Builds an 802.11 Association Request frame, optionally appending HT
+/// Capabilities (Tag 45).
+#[allow(clippy::too_many_arguments)]
+pub fn build_assoc_req_ht(
     buf: &mut [u8],
     bssid: [u8; 6],
     sta_mac: [u8; 6],
@@ -667,6 +714,7 @@ pub fn build_assoc_req(
     rsn_ie: &[u8],
     seq: u16,
     listen_interval: u16,
+    include_ht: bool,
 ) -> Result<usize, FrameError> {
     if ssid.len() > 32 {
         return Err(FrameError::InvalidPayload);
@@ -677,12 +725,18 @@ pub fn build_assoc_req(
         return Err(FrameError::InvalidPayload);
     }
     let rates_ie_len = 10usize + EXT_SUPPORTED_RATES_IE.len();
+    let ht_ie_len = if include_ht {
+        HT_CAPABILITIES_IE.len()
+    } else {
+        0
+    };
     let total_len = 28usize
         .checked_add(2)
         .and_then(|v| v.checked_add(ssid.len()))
         .and_then(|v| v.checked_add(rates_ie_len))
         .and_then(|v| v.checked_add(rsn_ie.len()))
         .and_then(|v| v.checked_add(WMM_INFO_IE.len()))
+        .and_then(|v| v.checked_add(ht_ie_len))
         .ok_or(FrameError::BufferTooSmall)?;
     if buf.len() < total_len {
         return Err(FrameError::BufferTooSmall);
@@ -729,7 +783,35 @@ pub fn build_assoc_req(
     buf[pos..pos + WMM_INFO_IE.len()].copy_from_slice(&WMM_INFO_IE);
     pos += WMM_INFO_IE.len();
 
+    // HT Capabilities IE (Tag 45) when requested
+    if include_ht {
+        buf[pos..pos + HT_CAPABILITIES_IE.len()].copy_from_slice(&HT_CAPABILITIES_IE);
+        pos += HT_CAPABILITIES_IE.len();
+    }
+
     Ok(pos)
+}
+
+/// Builds an 802.11 Association Request frame.
+pub fn build_assoc_req(
+    buf: &mut [u8],
+    bssid: [u8; 6],
+    sta_mac: [u8; 6],
+    ssid: &[u8],
+    rsn_ie: &[u8],
+    seq: u16,
+    listen_interval: u16,
+) -> Result<usize, FrameError> {
+    build_assoc_req_ht(
+        buf,
+        bssid,
+        sta_mac,
+        ssid,
+        rsn_ie,
+        seq,
+        listen_interval,
+        false,
+    )
 }
 
 /// Builds an 802.11 Deauthentication frame.
@@ -791,6 +873,44 @@ pub fn build_addba_decline(
     Ok(TOTAL_LEN)
 }
 
+/// Builds an ADDBA Response Action frame (Block Ack negotiation).
+#[allow(clippy::too_many_arguments)]
+pub fn build_addba_resp(
+    out: &mut [u8],
+    bssid: [u8; 6],
+    sta_mac: [u8; 6],
+    dialog_token: u8,
+    tid_param_set: u16,
+    status: u16,
+    buf_size: u16,
+    seq: u16,
+) -> Result<usize, FrameError> {
+    const TOTAL_LEN: usize = 24 + 9;
+    if out.len() < TOTAL_LEN {
+        return Err(FrameError::BufferTooSmall);
+    }
+
+    // Frame Control: Type=0 (Mgmt), Subtype=13 (Action) -> 0x00D0
+    out[0] = 0xD0;
+    out[1] = 0x00;
+    out[2] = 0x00;
+    out[3] = 0x00;
+    out[4..10].copy_from_slice(&bssid); // DA
+    out[10..16].copy_from_slice(&sta_mac); // SA
+    out[16..22].copy_from_slice(&bssid); // BSSID
+    out[22..24].copy_from_slice(&((seq & 0x0FFF) << 4).to_le_bytes());
+
+    out[24] = 3; // Block ACK Category
+    out[25] = 1; // ADDBA Response Action
+    out[26] = dialog_token;
+    out[27..29].copy_from_slice(&status.to_le_bytes());
+    // Immediate BA policy (bit 1) + TID ([5:2]) + Buffer Size ([15:6]).
+    let ba_param_set = (tid_param_set & 0x003C) | 0x0002 | ((buf_size & 0x03FF) << 6);
+    out[29..31].copy_from_slice(&ba_param_set.to_le_bytes());
+    out[31..33].copy_from_slice(&[0x00, 0x00]); // BA Timeout = 0
+    Ok(TOTAL_LEN)
+}
+
 /// Builds an 802.11 Null Data keepalive frame.
 pub fn build_null_data_keepalive(
     buf: &mut [u8],
@@ -814,6 +934,88 @@ pub fn build_null_data_keepalive(
     buf[10..16].copy_from_slice(&sta_mac); // TA / SA
     buf[16..22].copy_from_slice(&bssid); // DA
     buf[22..24].copy_from_slice(&((seq & 0x0FFF) << 4).to_le_bytes());
+    Ok(TOTAL_LEN)
+}
+
+/// Wi-Fi station power save mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerSaveMode {
+    /// Power save disabled (station stays awake).
+    None,
+    /// Minimum power save (short sleep / listen interval).
+    Minimum,
+    /// Maximum power save (deep sleep / DTIM aligned).
+    Maximum,
+}
+
+/// Parses the IEEE 802.11 Traffic Indication Map (TIM) IE (Element ID 5) from `ies`.
+///
+/// Returns `(dtim_count, dtim_period, unicast_buffered_for_aid)` if a valid TIM IE
+/// (minimum payload length 4 bytes) is present.
+pub fn parse_tim_ie(ies: &[u8], aid: u16) -> Option<(u8, u8, bool)> {
+    const IE_TIM: u8 = 5;
+    let mut pos = 0usize;
+    while pos + 2 <= ies.len() {
+        let id = ies[pos];
+        let len = ies[pos + 1] as usize;
+        let end = pos + 2 + len;
+        if end > ies.len() {
+            return None;
+        }
+        if id == IE_TIM {
+            if len < 4 {
+                return None;
+            }
+            let payload = &ies[pos + 2..end];
+            let dtim_count = payload[0];
+            let dtim_period = payload[1];
+            let bitmap_ctrl = payload[2];
+            let pvb = &payload[3..];
+
+            let unicast_buffered = if aid == 0 || aid > 2007 {
+                false
+            } else {
+                let n1 = (bitmap_ctrl & 0xFE) as usize;
+                let byte_idx = (aid / 8) as usize;
+                let bit_mask = 1u8 << (aid % 8);
+                if byte_idx >= n1 && (byte_idx - n1) < pvb.len() {
+                    (pvb[byte_idx - n1] & bit_mask) != 0
+                } else {
+                    false
+                }
+            };
+            return Some((dtim_count, dtim_period, unicast_buffered));
+        }
+        pos = end;
+    }
+    None
+}
+
+/// Builds an IEEE 802.11 PS-Poll control frame (16 bytes, excluding FCS).
+///
+/// Sets Frame Control to Control / PS-Poll (`0xA4`) with Power Management=1 (`0x10`),
+/// AID in the Duration/ID field (`0xC000 | aid`), RA=`bssid`, and TA=`sta_mac`.
+pub fn build_ps_poll(
+    out: &mut [u8],
+    bssid: [u8; 6],
+    sta_mac: [u8; 6],
+    aid: u16,
+) -> Result<usize, FrameError> {
+    const TOTAL_LEN: usize = 16;
+    if out.len() < TOTAL_LEN {
+        return Err(FrameError::BufferTooSmall);
+    }
+    if aid == 0 || aid > 2007 {
+        return Err(FrameError::InvalidPayload);
+    }
+
+    // Control (Type=1) / PS-Poll (Subtype=10) -> 0xA4, Power Management=1 -> 0x10.
+    out[0] = 0xA4;
+    out[1] = 0x10;
+    let aid_field = 0xC000u16 | aid;
+    out[2..4].copy_from_slice(&aid_field.to_le_bytes());
+    out[4..10].copy_from_slice(&bssid);
+    out[10..16].copy_from_slice(&sta_mac);
     Ok(TOTAL_LEN)
 }
 
@@ -1823,6 +2025,52 @@ mod tests {
             .expect("valid addba decline");
         assert_eq!(len, 33);
         assert_eq!(buf[27..29], 37u16.to_le_bytes()); // Status Code 37
+    }
+
+    #[test]
+    fn test_build_addba_resp() {
+        let mut buf = [0u8; 64];
+        let bssid = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let sta = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        // TID = 3 -> bits [5:2] = 0x000C; buf_size = 8 -> (8 << 6) = 0x0200; Immediate BA = 0x0002
+        let len = build_addba_resp(&mut buf, bssid, sta, 0x09, 0x000C, 0, 8, 12)
+            .expect("valid addba resp");
+        assert_eq!(len, 33);
+        assert_eq!(buf[24], 3);
+        assert_eq!(buf[25], 1);
+        assert_eq!(buf[26], 0x09);
+        assert_eq!(buf[27..29], 0u16.to_le_bytes());
+        assert_eq!(buf[29..31], 0x020Eu16.to_le_bytes());
+    }
+
+    #[test]
+    fn test_build_assoc_req_ht_and_parse_beacon_ht() {
+        let mut buf = [0u8; 160];
+        let bssid = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let sta = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        let len = build_assoc_req_ht(&mut buf, bssid, sta, b"HtNet", &[], 2, 10, true)
+            .expect("valid assoc req ht");
+        let ht_ie = &buf[len - HT_CAPABILITIES_IE.len()..len];
+        assert_eq!(ht_ie[0], 45);
+        assert_eq!(ht_ie[1], 26);
+        assert_eq!(ht_ie[5], 0xFF); // MCS 0..=7
+
+        // Build a minimal Beacon with SSID and Tag 45 (HT Capabilities).
+        let mut bcn = [0u8; 128];
+        bcn[0] = 0x80; // Beacon
+        bcn[16..22].copy_from_slice(&bssid);
+        let mut p = 24 + 12;
+        bcn[p] = 0;
+        bcn[p + 1] = 5;
+        bcn[p + 2..p + 7].copy_from_slice(b"HtNet");
+        p += 7;
+        bcn[p..p + HT_CAPABILITIES_IE.len()].copy_from_slice(&HT_CAPABILITIES_IE);
+        p += HT_CAPABILITIES_IE.len();
+
+        let info = parse_beacon_or_probe_resp(&bcn[..p], -42).expect("valid ht beacon");
+        assert!(info.ht_capable);
+        assert!(info.ht_sgi_20);
+        assert_eq!(info.ht_mcs_mask, 0xFF);
     }
 
     #[test]
@@ -3158,6 +3406,51 @@ mod tests {
         assert_eq!(
             eth_to_80211_data_hw_ccmp(&mut short, &eth, &bssid, &src_mac, seq, 0, 1),
             Err(FrameError::BufferTooSmall)
+        );
+    }
+
+    #[test]
+    fn test_parse_tim_ie_and_build_ps_poll() {
+        // Other IE (SSID len 3) followed by TIM IE:
+        // dtim_count=1, dtim_period=3, bitmap_ctrl=0x02 (N1=2), pvb=[0x01, 0x04]
+        // Byte 2 bit 0 => AID 16 buffered; Byte 3 bit 2 => AID 26 buffered.
+        let ies = [
+            0x00, 0x03, b'a', b'p', b'1', // SSID IE
+            0x05, 0x05, 1, 3, 0x02, 0x01, 0x04, // TIM IE
+        ];
+        assert_eq!(parse_tim_ie(&ies, 16), Some((1, 3, true)));
+        assert_eq!(parse_tim_ie(&ies, 26), Some((1, 3, true)));
+        assert_eq!(parse_tim_ie(&ies, 17), Some((1, 3, false)));
+        assert_eq!(parse_tim_ie(&ies, 1), Some((1, 3, false)));
+        assert_eq!(parse_tim_ie(&ies, 0), Some((1, 3, false)));
+        assert_eq!(parse_tim_ie(&ies, 2008), Some((1, 3, false)));
+
+        // Truncated TIM IE returns None.
+        let bad_tim = [0x05, 0x03, 0, 1, 0];
+        assert_eq!(parse_tim_ie(&bad_tim, 1), None);
+
+        let bssid = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let sta = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        let mut ps_poll = [0u8; 16];
+        let len = build_ps_poll(&mut ps_poll, bssid, sta, 16).expect("build ps-poll");
+        assert_eq!(len, 16);
+        assert_eq!(&ps_poll[0..2], &[0xA4, 0x10]);
+        assert_eq!(&ps_poll[2..4], &(0xC000u16 | 16).to_le_bytes());
+        assert_eq!(&ps_poll[4..10], &bssid);
+        assert_eq!(&ps_poll[10..16], &sta);
+
+        let mut short = [0u8; 15];
+        assert_eq!(
+            build_ps_poll(&mut short, bssid, sta, 16),
+            Err(FrameError::BufferTooSmall)
+        );
+        assert_eq!(
+            build_ps_poll(&mut ps_poll, bssid, sta, 0),
+            Err(FrameError::InvalidPayload)
+        );
+        assert_eq!(
+            build_ps_poll(&mut ps_poll, bssid, sta, 2008),
+            Err(FrameError::InvalidPayload)
         );
     }
 }

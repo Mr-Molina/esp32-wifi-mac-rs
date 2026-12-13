@@ -1024,6 +1024,18 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
     /// Release barrier, and advances the head pointer to the next slot in the
     /// ring.
     pub fn recycle_current(&mut self) -> Result<usize, DmaRingError> {
+        let curr = self.head;
+        self.recycle_current_scrub(true)?;
+        Ok(curr)
+    }
+
+    /// Re-arms the current head descriptor back to hardware DMA (`OWNER_HW = 1`,
+    /// `EOF_BIT = 0`) with a Release barrier and advances the head pointer.
+    ///
+    /// When `scrub` is `true`, zeroes the consumed header/payload region via
+    /// volatile 32-bit stores before re-arming. Callers dropping an unmatched
+    /// frame may pass `false` to skip zero-scrubbing.
+    pub fn recycle_current_scrub(&mut self, scrub: bool) -> Result<(), DmaRingError> {
         if !self.armed {
             return Err(DmaRingError::NotArmed);
         }
@@ -1046,31 +1058,33 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
             return Err(DmaRingError::RingEmpty);
         }
 
-        // Scrub the consumed region (at least RX_CTRL_LEN) to prevent stale
-        // frame disclosure if a future descriptor reports a short length.
-        let prev_len = ((word0 >> 12) & 0xFFF) as usize;
-        let scrub_len = prev_len.max(RX_CTRL_LEN).min(BUF_LEN);
-        let scrub_words = scrub_len.div_ceil(4);
-        // JUSTIFICATION: Volatile 32-bit word scrubbing prevents dead-store
-        // elimination of buffer sanitization before re-arming the slot for DMA
-        // while avoiding byte-by-byte volatile stores.
-        // SAFETY: `curr < N`, `DmaBuffer<BUF_LEN>` and `WifiRxRing` are
-        // `#[repr(C, align(4))]`, and `(BUF_LEN & 0x3) == 0` is verified above,
-        // so `scrub_len <= BUF_LEN` implies `scrub_words * 4 <= BUF_LEN`. Slot
-        // `curr` is either hardware-completed (`EOF_BIT == 1` / `has_data`) or
-        // SW-owned (`OWNER_HW == 0`), so DMA will not write until `EOF_BIT` is
-        // cleared.
-        unsafe {
-            let wptr = self
-                .buffers
-                .get()
-                .cast::<DmaBuffer<BUF_LEN>>()
-                .add(curr)
-                .cast::<u32>();
-            let mut w = 0;
-            while w < scrub_words {
-                ptr::write_volatile(wptr.add(w), 0u32);
-                w += 1;
+        if scrub {
+            // Scrub the consumed region (at least RX_CTRL_LEN) to prevent stale
+            // frame disclosure if a future descriptor reports a short length.
+            let prev_len = ((word0 >> 12) & 0xFFF) as usize;
+            let scrub_len = prev_len.max(RX_CTRL_LEN).min(BUF_LEN);
+            let scrub_words = scrub_len.div_ceil(4);
+            // JUSTIFICATION: Volatile 32-bit word scrubbing prevents dead-store
+            // elimination of buffer sanitization before re-arming the slot for DMA
+            // while avoiding byte-by-byte volatile stores.
+            // SAFETY: `curr < N`, `DmaBuffer<BUF_LEN>` and `WifiRxRing` are
+            // `#[repr(C, align(4))]`, and `(BUF_LEN & 0x3) == 0` is verified above,
+            // so `scrub_len <= BUF_LEN` implies `scrub_words * 4 <= BUF_LEN`. Slot
+            // `curr` is either hardware-completed (`EOF_BIT == 1` / `has_data`) or
+            // SW-owned (`OWNER_HW == 0`), so DMA will not write until `EOF_BIT` is
+            // cleared.
+            unsafe {
+                let wptr = self
+                    .buffers
+                    .get()
+                    .cast::<DmaBuffer<BUF_LEN>>()
+                    .add(curr)
+                    .cast::<u32>();
+                let mut w = 0;
+                while w < scrub_words {
+                    ptr::write_volatile(wptr.add(w), 0u32);
+                    w += 1;
+                }
             }
         }
 
@@ -1090,7 +1104,7 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
         dma_release_barrier();
 
         self.head = (self.head + 1) % N;
-        Ok(curr)
+        Ok(())
     }
 }
 
@@ -2136,5 +2150,70 @@ mod tests {
         }
         assert_eq!(ring.head_index(), 2);
         assert_eq!(ring.pop_received(), RxPop::Empty);
+    }
+
+    #[test]
+    fn test_recycle_current_scrub_flag_controls_zeroing() {
+        let mut ring: WifiRxRing<2, 128> = WifiRxRing::new();
+        // JUSTIFICATION: `ring` stays pinned in place for the duration of the test.
+        // SAFETY: `arm_ring` initializes descriptor links to `ring`'s own buffers.
+        unsafe {
+            ring.arm_ring().expect("arm_ring");
+        }
+
+        // Slot 0: populate payload and recycle with `scrub = false`.
+        let payload = [0xABu8; 16];
+        let mut ctrl = [0u8; RX_CTRL_LEN];
+        ctrl[0] = 0x5A;
+        let total_len = RX_CTRL_LEN + payload.len();
+        // JUSTIFICATION: Simulating hardware DMA completion on slot 0.
+        // SAFETY: Slot 0 is valid (`0 < 2`) and test has exclusive access to `ring`.
+        unsafe {
+            let buf = &mut (*ring.buffers.get())[0].0;
+            buf[..RX_CTRL_LEN].copy_from_slice(&ctrl);
+            buf[RX_CTRL_LEN..total_len].copy_from_slice(&payload);
+            let dptr = ring.desc_ptr(0);
+            ptr::write_volatile(
+                ptr::addr_of_mut!((*dptr).word0),
+                WifiRxDmaDesc::EOF_BIT | ((total_len as u32) << 12) | 128,
+            );
+        }
+
+        assert_eq!(ring.recycle_current_scrub(false), Ok(()));
+        let desc0 = ring.desc(0).expect("desc0");
+        assert!(desc0.is_owner_hw());
+        assert!(!desc0.is_eof());
+        // JUSTIFICATION: Inspecting buffer contents after non-scrubbed recycle.
+        // SAFETY: Slot 0 is valid (`0 < 2`) and no hardware DMA is active.
+        unsafe {
+            let buf = &(*ring.buffers.get())[0].0;
+            assert_eq!(buf[0], 0x5A);
+            assert_eq!(&buf[RX_CTRL_LEN..total_len], &payload);
+        }
+
+        // Slot 1: populate payload and recycle with `scrub = true`.
+        // JUSTIFICATION: Simulating hardware DMA completion on slot 1.
+        // SAFETY: Slot 1 is valid (`1 < 2`) and test has exclusive access to `ring`.
+        unsafe {
+            let buf = &mut (*ring.buffers.get())[1].0;
+            buf[..RX_CTRL_LEN].copy_from_slice(&ctrl);
+            buf[RX_CTRL_LEN..total_len].copy_from_slice(&payload);
+            let dptr = ring.desc_ptr(1);
+            ptr::write_volatile(
+                ptr::addr_of_mut!((*dptr).word0),
+                WifiRxDmaDesc::EOF_BIT | ((total_len as u32) << 12) | 128,
+            );
+        }
+
+        assert_eq!(ring.recycle_current_scrub(true), Ok(()));
+        let desc1 = ring.desc(1).expect("desc1");
+        assert!(desc1.is_owner_hw());
+        assert!(!desc1.is_eof());
+        // JUSTIFICATION: Inspecting buffer contents after scrubbed recycle.
+        // SAFETY: Slot 1 is valid (`1 < 2`) and no hardware DMA is active.
+        unsafe {
+            let buf = &(*ring.buffers.get())[1].0;
+            assert!(buf[..total_len].iter().all(|&b| b == 0));
+        }
     }
 }

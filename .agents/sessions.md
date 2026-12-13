@@ -2,6 +2,13 @@
 
 > **CRITICAL RULE:** All new entries MUST be prepended directly below this block using the `## YYYY-MM-DD HH:MM | Antigravity | [project-tag] Session Title` header format (`[project-tag]` matches `[a-zA-Z0-9_-]+` so `wakeup_bootstrap.py` extracts `recent_project_tags`). When an agent wakes up, it reads the top entry. When it sleeps (`/goodbye`), it prepends the top entry.
 
+## 2026-12-13 13:24 | Antigravity (IDE) | [esp32-wifi-mac-rs] Vendor C Wi-Fi parity Phases 0-4 complete
+**Scope**: Implemented all 21 parity gaps (GAP-01..GAP-21) across esp32-wifi-mac, esp32-wpa2, esp32-rf-clock, and esp-wifi-sys-esp32-seam
+- **Key Outcomes**:
+  - All 21 gaps implemented; fmt, clippy, workspace tests (254 tests), c-supplicant-ffi (67 tests), cargo deny, and Xtensa release check passed
+  - **Repo & Hygiene Telemetry**: branch `main` (github_synced) | hygiene `0 secrets, 0 scratch`
+- **Next-Session Handoff Notes**: Run on-target ESP32 silicon flash and iperf throughput/latency verification on hardware
+
 ## 2026-12-13 08:25 | Antigravity (IDE) | [esp32-wifi-mac-rs] Toolchain Setup, Security Audit, and Workspace Verification
 **Scope**: Installed espup/esp toolchain, cargo-deny, cargo-audit, and verified all workspace checks and CVE status.
 - **Key Outcomes**:

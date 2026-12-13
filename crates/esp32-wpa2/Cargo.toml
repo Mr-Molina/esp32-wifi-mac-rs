@@ -9,10 +9,14 @@ description = "Pure-Rust WPA2 supplicant and crypto primitives for ESP32-WROVER"
 [dependencies]
 
 [features]
-default = ["c-supplicant-ffi"]
+default = []
 c-supplicant-ffi = []
 
 [dev-dependencies]
+
+[[bench]]
+name = "crypto_bench"
+harness = false
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

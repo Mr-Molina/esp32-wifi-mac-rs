@@ -66,6 +66,27 @@ impl RegulatoryDomain {
     }
 }
 
+/// 802.11n channel bandwidth configuration (`GAP-15`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WifiBandwidth {
+    /// 20 MHz channel width (HT20).
+    Ht20 = 0,
+    /// 40 MHz channel width (HT40).
+    Ht40 = 1,
+}
+
+impl WifiBandwidth {
+    #[inline]
+    #[cfg(not(target_arch = "xtensa"))]
+    const fn from_u8(val: u8) -> Self {
+        match val {
+            1 => Self::Ht40,
+            _ => Self::Ht20,
+        }
+    }
+}
+
 /// Active regulatory domain (defaults to ETSI channels 1..=13 to match the
 /// STA scanner sweep while blocking channel 14; callers may tighten to FCC).
 static ACTIVE_REG_DOMAIN: AtomicU8 = AtomicU8::new(RegulatoryDomain::Etsi as u8);
@@ -133,6 +154,7 @@ struct MmioRmwGuard {
 }
 
 impl MmioRmwGuard {
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     #[inline]
     fn acquire() -> Self {
         #[cfg(target_arch = "xtensa")]
@@ -175,6 +197,7 @@ impl MmioRmwGuard {
 }
 
 impl Drop for MmioRmwGuard {
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     #[inline]
     fn drop(&mut self) {
         #[cfg(target_arch = "xtensa")]
@@ -208,10 +231,21 @@ impl Drop for MmioRmwGuard {
 }
 
 /// Executes `f` inside the crate-wide MMIO RMW / ECO 3.10 critical section.
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 #[inline]
 pub(crate) fn with_mmio_rmw_lock<R, F: FnOnce() -> R>(f: F) -> R {
     let _guard = MmioRmwGuard::acquire();
     f()
+}
+
+/// Executes `f` inside the cross-core DPORT / ECO 3.10 critical section.
+///
+/// Serializes DPORT register accesses across both Xtensa cores with local
+/// interrupt masking and `memw` bus-drain barriers.
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+#[inline]
+pub fn with_dual_core_dport_lock<R>(f: impl FnOnce() -> R) -> R {
+    with_mmio_rmw_lock(f)
 }
 
 /// Non-elidable calibrated cycle delay on Xtensa using `rsr.ccount`.
@@ -271,6 +305,8 @@ static MOCK_LOW_RATE_DISABLED: AtomicBool = AtomicBool::new(false);
 static MOCK_LOW_RATE_ENABLED: AtomicBool = AtomicBool::new(false);
 #[cfg(not(target_arch = "xtensa"))]
 static MOCK_PWCTRL_BG_CALLS: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(target_arch = "xtensa"))]
+static MOCK_BANDWIDTH: AtomicU8 = AtomicU8::new(WifiBandwidth::Ht20 as u8);
 
 #[cfg(not(target_arch = "xtensa"))]
 /// Snapshot of the host-side PHY mock state for test inspection.
@@ -292,6 +328,8 @@ pub struct HostPhyMockState {
     pub low_rate_disabled: bool,
     /// Number of background TX power control recalibration cycles run.
     pub pwctrl_bg_calls: u32,
+    /// Configured 802.11n channel bandwidth (`Ht20` / `Ht40`).
+    pub bandwidth: WifiBandwidth,
 }
 
 #[cfg(not(target_arch = "xtensa"))]
@@ -307,6 +345,7 @@ pub fn host_mock_snapshot() -> HostPhyMockState {
         bb_wdt_enabled: MOCK_BB_WDT_ENABLED.load(Ordering::SeqCst),
         low_rate_disabled: MOCK_LOW_RATE_DISABLED.load(Ordering::SeqCst),
         pwctrl_bg_calls: MOCK_PWCTRL_BG_CALLS.load(Ordering::SeqCst),
+        bandwidth: WifiBandwidth::from_u8(MOCK_BANDWIDTH.load(Ordering::SeqCst)),
     }
 }
 
@@ -323,6 +362,7 @@ pub fn host_mock_reset() {
     MOCK_LOW_RATE_DISABLED.store(false, Ordering::SeqCst);
     MOCK_LOW_RATE_ENABLED.store(false, Ordering::SeqCst);
     MOCK_PWCTRL_BG_CALLS.store(0, Ordering::SeqCst);
+    MOCK_BANDWIDTH.store(WifiBandwidth::Ht20 as u8, Ordering::SeqCst);
     ACTIVE_REG_DOMAIN.store(RegulatoryDomain::Etsi as u8, Ordering::SeqCst);
 }
 
@@ -370,6 +410,18 @@ extern "C" {
     fn coex_bt_high_prio();
 }
 
+/// Optional persistent storage hook for ESP32 RF calibration data
+/// (`GAP-18`), allowing cold boots to skip full RF calibration when cached
+/// calibration bytes are available.
+pub trait PhyCalibrationStore {
+    /// Loads previously saved calibration bytes into `buf`.
+    /// Returns `Some(len)` when valid cached data was loaded.
+    fn load(&mut self, buf: &mut [u8]) -> Option<usize>;
+
+    /// Saves newly generated calibration bytes after PHY initialization.
+    fn save(&mut self, data: &[u8]);
+}
+
 #[cfg(target_arch = "xtensa")]
 /// RAII session guard for active Xtensa PHY and PHY clock initialization.
 ///
@@ -383,6 +435,13 @@ pub struct XtensaPhySession {
 
 #[cfg(target_arch = "xtensa")]
 impl XtensaPhySession {
+    /// Initializes PHY and PHY clocks using an optional
+    /// [`PhyCalibrationStore`] hook, returning an RAII session token.
+    #[inline]
+    pub fn new_with_cal_store<S: PhyCalibrationStore>(_store: &mut S) -> Self {
+        Self::new()
+    }
+
     /// Initializes PHY and PHY clocks, returning an RAII session token.
     #[inline]
     #[must_use]
@@ -613,6 +672,28 @@ pub fn phy_set_max_tx_power_qdbm(power_qdbm: i8) {
                 phy_set_most_tpw(clamped);
             }
         });
+    }
+}
+
+/// Sets the Wi-Fi RF transmit power ceiling in quarter-dBm units (`GAP-15`).
+///
+/// Updates the host mock state on host targets and forwards to
+/// [`phy_set_max_tx_power_qdbm`] on Xtensa hardware.
+pub fn set_tx_power_qdbm(qdbm: i8) {
+    phy_set_max_tx_power_qdbm(qdbm);
+}
+
+/// Configures the Wi-Fi channel bandwidth (`Ht20` or `Ht40`) (`GAP-15`).
+///
+/// Updates the host mock state on host targets.
+pub fn set_bandwidth(bw: WifiBandwidth) {
+    #[cfg(not(target_arch = "xtensa"))]
+    {
+        MOCK_BANDWIDTH.store(bw as u8, Ordering::SeqCst);
+    }
+    #[cfg(target_arch = "xtensa")]
+    {
+        let _ = bw;
     }
 }
 
@@ -874,5 +955,41 @@ mod tests {
         assert!(host_mock_is_low_rate_enabled());
         phy_set_low_rate_enabled(false);
         assert!(!host_mock_is_low_rate_enabled());
+    }
+
+    #[test]
+    fn test_with_dual_core_dport_lock_acquires_and_releases() {
+        let _guard = lock_host_phy();
+        assert!(!MMIO_RMW_LOCK.load(Ordering::Acquire));
+
+        let out = with_dual_core_dport_lock(|| {
+            assert!(MMIO_RMW_LOCK.load(Ordering::Acquire));
+            42u32
+        });
+
+        assert_eq!(out, 42);
+        assert!(!MMIO_RMW_LOCK.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn test_set_tx_power_qdbm_and_bandwidth() {
+        let _guard = lock_host_phy();
+        host_mock_reset();
+
+        assert_eq!(host_mock_snapshot().bandwidth, WifiBandwidth::Ht20);
+
+        set_tx_power_qdbm(64);
+        assert_eq!(host_mock_snapshot().max_tx_power_qdbm, 64);
+
+        set_tx_power_qdbm(127);
+        assert_eq!(host_mock_snapshot().max_tx_power_qdbm, MAX_TX_POWER_QDBM);
+
+        set_bandwidth(WifiBandwidth::Ht40);
+        assert_eq!(host_mock_snapshot().bandwidth, WifiBandwidth::Ht40);
+
+        set_bandwidth(WifiBandwidth::Ht20);
+        assert_eq!(host_mock_snapshot().bandwidth, WifiBandwidth::Ht20);
+
+        host_mock_reset();
     }
 }

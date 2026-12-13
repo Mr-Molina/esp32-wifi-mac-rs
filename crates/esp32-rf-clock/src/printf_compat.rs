@@ -1,11 +1,15 @@
 //! Pure-Rust C ABI `printf`/`vsnprintf`/`syslog` compatibility shims and
 //! Xtensa Call8 assembly trampolines for `esp-wifi-sys-esp32` blobs.
+#![allow(unexpected_cfgs)]
 
 #[cfg(target_arch = "xtensa")]
 use core::arch::global_asm;
 use core::hint;
 
-use crate::printf_fmt::{format_syslog_line, rust_vsnprintf, XtensaVaList};
+#[allow(unexpected_cfgs)]
+#[cfg(feature = "sys-logs")]
+use crate::printf_fmt::format_syslog_line;
+use crate::printf_fmt::{rust_vsnprintf, XtensaVaList};
 
 /// Default syslog tag emitted by `*_printf` shims (`"ESP_RADIO\0"`).
 #[no_mangle]
@@ -24,33 +28,42 @@ pub static ESP_RADIO_TAG: [u8; 10] = *b"ESP_RADIO\0";
 // SAFETY: `buf` is an 80-byte stack array; `format_syslog_line` guarantees NUL
 // termination within 80 bytes; caller guarantees `tag`, `fmt`, and `va`.
 #[no_mangle]
+#[allow(unexpected_cfgs)]
 pub unsafe extern "C" fn rust_syslog(tag: *const u8, fmt: *const u8, va: *mut XtensaVaList) {
-    let mut buf = [0_u8; 80];
-    // JUSTIFICATION: Formats the bounded syslog line into a fixed stack array.
-    // SAFETY: `buf` is a valid `&mut [u8; 80]`; `fmt` and `va` satisfy the
-    // caller's `# Safety` contract.
-    let len = unsafe { format_syslog_line(&mut buf, fmt, va) };
-
-    #[cfg(target_arch = "xtensa")]
-    if len > 0 && !tag.is_null() {
-        // JUSTIFICATION: Declares the ESP-IDF radio logging callback linked from
-        // `esp-wifi-sys-esp32` on Xtensa targets.
-        // SAFETY: `__esp_radio_printf` follows the C ABI `(tag, msg)` signature
-        // taking two NUL-terminated C strings and never unwinds.
-        extern "C" {
-            fn __esp_radio_printf(tag: *const core::ffi::c_char, msg: *const core::ffi::c_char);
-        }
-        // JUSTIFICATION: Calls the ESP-IDF radio logging hook provided by
-        // `esp-wifi-sys-esp32`.
-        // SAFETY: `tag` is non-null and NUL-terminated per caller contract, and
-        // `buf` is NUL-terminated within 80 bytes by `format_syslog_line`.
-        unsafe {
-            __esp_radio_printf(tag.cast(), buf.as_ptr().cast());
-        }
+    #[cfg(not(feature = "sys-logs"))]
+    {
+        let _ = (tag, fmt, va);
     }
 
-    #[cfg(not(target_arch = "xtensa"))]
-    let _ = (len, tag);
+    #[cfg(feature = "sys-logs")]
+    {
+        let mut buf = [0_u8; 80];
+        // JUSTIFICATION: Formats the bounded syslog line into a fixed stack array.
+        // SAFETY: `buf` is a valid `&mut [u8; 80]`; `fmt` and `va` satisfy the
+        // caller's `# Safety` contract.
+        let len = unsafe { format_syslog_line(&mut buf, fmt, va) };
+
+        #[cfg(target_arch = "xtensa")]
+        if len > 0 && !tag.is_null() {
+            // JUSTIFICATION: Declares the ESP-IDF radio logging callback linked from
+            // `esp-wifi-sys-esp32` on Xtensa targets.
+            // SAFETY: `__esp_radio_printf` follows the C ABI `(tag, msg)` signature
+            // taking two NUL-terminated C strings and never unwinds.
+            extern "C" {
+                fn __esp_radio_printf(tag: *const core::ffi::c_char, msg: *const core::ffi::c_char);
+            }
+            // JUSTIFICATION: Calls the ESP-IDF radio logging hook provided by
+            // `esp-wifi-sys-esp32`.
+            // SAFETY: `tag` is non-null and NUL-terminated per caller contract, and
+            // `buf` is NUL-terminated within 80 bytes by `format_syslog_line`.
+            unsafe {
+                __esp_radio_printf(tag.cast(), buf.as_ptr().cast());
+            }
+        }
+
+        #[cfg(not(target_arch = "xtensa"))]
+        let _ = (len, tag);
+    }
 }
 
 /// Unmangled C ABI wrapper forwarding to [`rust_vsnprintf`] for assembly

@@ -2,6 +2,7 @@
 //! `vsnprintf` / syslog line formatter for `esp32-rf-clock`.
 // JUSTIFICATION: Bare-metal `#![no_std]` C ABI varargs and `vsnprintf` require
 // raw pointer reads/writes into caller buffers and ABI register/stack frames.
+#![allow(unexpected_cfgs)]
 
 const F_LEFT: u8 = 1;
 const F_PLUS: u8 = 2;
@@ -432,6 +433,8 @@ unsafe fn emit_int(out: &mut FmtBuf, s: &FmtSpec, conv: u8, va: &mut XtensaVaLis
     emit_pad(out, s, pfx, prec_pad, body, s.prec.is_none());
 }
 
+#[cfg(feature = "sys-logs")]
+#[allow(unexpected_cfgs)]
 // SAFETY: `va` must hold a promoted IEEE-754 `f64` argument.
 unsafe fn emit_float_fixed(out: &mut FmtBuf, s: &FmtSpec, upper: bool, va: &mut XtensaVaList) {
     // SAFETY: Caller guarantees `va` holds an `f64` argument.
@@ -614,8 +617,14 @@ pub unsafe fn rust_vsnprintf(
                 b'd' | b'i' | b'u' | b'x' | b'X' | b'o' | b'p' => {
                     emit_int(&mut out, &spec, conv, va_ref);
                 }
+                #[allow(unexpected_cfgs)]
                 b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
+                    #[cfg(feature = "sys-logs")]
                     emit_float_fixed(&mut out, &spec, conv.is_ascii_uppercase(), va_ref);
+                    #[cfg(not(feature = "sys-logs"))]
+                    {
+                        let _ = va_arg_u64(va_ref);
+                    }
                 }
                 b'c' | b's' => emit_str_char(&mut out, &spec, conv == b's', va_ref),
                 // Safely consume `%n` pointer slot as a strict no-op (never
@@ -647,6 +656,8 @@ pub unsafe fn rust_vsnprintf(
 /// `fmt` must be NUL-terminated, `va` must be properly aligned for
 /// [`XtensaVaList`] and match `fmt` specifiers, and neither `fmt`, `va`, nor
 /// `%s` strings may overlap `out`.
+#[cfg_attr(not(feature = "sys-logs"), allow(dead_code))]
+#[allow(unexpected_cfgs)]
 pub unsafe fn format_syslog_line(
     out: &mut [u8; 80],
     fmt: *const u8,
@@ -732,7 +743,10 @@ mod tests {
         pack64(&mut s64.0, 10, (-1.2_f64).to_bits());
         // SAFETY: `r64` and `s64` hold paired 64-bit values matching format.
         let (b3, l3, _) = unsafe { run_fmt::<64, 6, 14>(b"%lld %llu %.4f %-6.2f\0", &r64, &s64) };
+        #[cfg(feature = "sys-logs")]
         assert_eq!(&b3[..l3], b"-123456789012345 9876543210987 12.3456 -1.20 ");
+        #[cfg(not(feature = "sys-logs"))]
+        assert_eq!(&b3[..l3], b"-123456789012345 9876543210987  ");
     }
 
     #[test]
@@ -887,7 +901,10 @@ mod tests {
         let fmt_f = b"%.1e %.0E %.2g %.1Lf %d\0";
         // SAFETY: Four `f64` slots followed by one `i32` slot match format.
         let (bf, lf, _) = unsafe { run_fmt::<64, 6, 16>(fmt_f, &rf, &sf) };
+        #[cfg(feature = "sys-logs")]
         assert_eq!(&bf[..lf], b"1.5 INF 2.25 3.5 77");
+        #[cfg(not(feature = "sys-logs"))]
+        assert_eq!(&bf[..lf], b"    77");
 
         // C99 `%zu`, `%td`, `%jd` consume 32/32/64-bit slots without desync.
         let mut rm = AlignedWords([0u32; 6]);

@@ -31,8 +31,12 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (esp32-wpa2 c-supplicant-ffi)
+        run: cargo clippy -p esp32-wpa2 --all-targets --features c-supplicant-ffi -- -D warnings
       - name: Test
         run: cargo test --workspace
+      - name: Test (esp32-wpa2 c-supplicant-ffi)
+        run: cargo test -p esp32-wpa2 --features c-supplicant-ffi
       - name: Cargo Deny
         uses: EmbarkStudios/cargo-deny-action@v2
         with:

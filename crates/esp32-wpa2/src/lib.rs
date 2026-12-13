@@ -18,6 +18,8 @@ pub mod handshake;
 pub mod ie;
 #[deny(unsafe_code)]
 pub mod kdf;
+#[deny(unsafe_code)]
+pub mod sae;
 
 #[cfg(feature = "c-supplicant-ffi")]
 pub mod crypto_ffi;

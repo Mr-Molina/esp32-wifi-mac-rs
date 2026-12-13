@@ -6,6 +6,8 @@
 //! initialization, BSSID filtering, interrupt handling, conditioned hardware
 //! RNG, and TX sequencing.
 
+use crate::dma_ring::DmaRingError;
+use crate::dma_ring::WifiTxSlot;
 use crate::regs;
 use crate::regs::WifiPhyRate;
 use core::cell::Cell;
@@ -164,6 +166,7 @@ pub fn build_tx_plcp1(
     } else {
         0
     };
+    let sgi_bit = if rate.is_sgi() { 1u32 << 24 } else { 0 };
     let bw_bit = if bandwidth {
         regs::TX_PLCP1_BANDWIDTH_BIT
     } else {
@@ -176,6 +179,7 @@ pub fn build_tx_plcp1(
         | rate_bits
         | crypto_bits
         | ht_bit
+        | sgi_bit
         | bw_bit
         | iface_bits)
 }
@@ -189,6 +193,72 @@ pub(crate) const fn default_tx_crypto(mpdu: &[u8]) -> TxCrypto {
     } else {
         TxCrypto::None
     }
+}
+
+/// Espressif OUI (`18:FE:34`) for vendor-specific ESP-NOW Action frames (`GAP-20`).
+pub const ESPNOW_OUI: [u8; 3] = [0x18, 0xFE, 0x34];
+
+/// IEEE 802.11 Vendor-Specific Action frame category (`127`) (`GAP-20`).
+pub const ACTION_CATEGORY_VENDOR_SPECIFIC: u8 = 127;
+
+/// Builds an IEEE 802.11 Vendor-Specific Action frame carrying an ESP-NOW payload (`GAP-20`).
+///
+/// Writes a 24-byte 802.11 Management Action header (`FC = 0x00D0`, `Addr1 = peer`,
+/// `Addr2 = src`, `Addr3 = FF:FF:FF:FF:FF:FF`), category `127`, Espressif OUI
+/// `[0x18, 0xFE, 0x34]`, and `payload` into `out`, returning the total MPDU length.
+pub fn build_espnow_action_frame(
+    out: &mut [u8],
+    peer: [u8; 6],
+    src: [u8; 6],
+    payload: &[u8],
+    seq: u16,
+) -> Result<usize, LmacError> {
+    const HDR_LEN: usize = 24 + 1 + 3;
+    let total_len = HDR_LEN
+        .checked_add(payload.len())
+        .filter(|&n| n <= 1600)
+        .ok_or(LmacError::InvalidPayloadLength)?;
+    if out.len() < total_len {
+        return Err(LmacError::InvalidPayloadLength);
+    }
+
+    // Frame Control: Type=0 (Mgmt), Subtype=13 (Action) -> 0x00D0.
+    out[0] = 0xD0;
+    out[1] = 0x00;
+    out[2] = 0x00;
+    out[3] = 0x00;
+    out[4..10].copy_from_slice(&peer);
+    out[10..16].copy_from_slice(&src);
+    out[16..22].copy_from_slice(&[0xFF; 6]);
+    out[22..24].copy_from_slice(&((seq & 0x0FFF) << 4).to_le_bytes());
+
+    out[24] = ACTION_CATEGORY_VENDOR_SPECIFIC;
+    out[25..28].copy_from_slice(&ESPNOW_OUI);
+    out[28..total_len].copy_from_slice(payload);
+
+    Ok(total_len)
+}
+
+/// Parses an IEEE 802.11 Vendor-Specific ESP-NOW Action frame MPDU (`GAP-20`).
+///
+/// Verifies Management Action frame control (`0xD0`, unprotected), category `127`,
+/// and Espressif OUI `[0x18, 0xFE, 0x34]`, returning the trailing payload slice.
+#[must_use]
+pub fn parse_espnow_action_frame(mpdu: &[u8]) -> Option<&[u8]> {
+    const HDR_LEN: usize = 24 + 1 + 3;
+    if mpdu.len() < HDR_LEN {
+        return None;
+    }
+    if (mpdu[0] & 0xFC) != 0xD0 || (mpdu[1] & 0x40) != 0 {
+        return None;
+    }
+    if mpdu[24] != ACTION_CATEGORY_VENDOR_SPECIFIC {
+        return None;
+    }
+    if mpdu[25..28] != ESPNOW_OUI {
+        return None;
+    }
+    Some(&mpdu[HDR_LEN..])
 }
 
 /// Decoded status flags from MAC interrupt status register.
@@ -489,6 +559,23 @@ impl MockWifiMmioBus {
     fn tx_triggered(&self) -> bool {
         (self.reg(regs::TX_PLCP0_TRIG_REG) & regs::TX_PLCP0_TRIGGER_BITS)
             == regs::TX_PLCP0_TRIGGER_BITS
+    }
+
+    /// Reads back a programmed multicast MAC filter slot (`0..2`, mapped to
+    /// hardware `STA_MAC` slots `1..=2`) if enabled (`GAP-20`).
+    #[must_use]
+    pub fn multicast_filter_slot(&self, idx: usize) -> Option<[u8; 6]> {
+        if idx >= regs::STA_MAC_SLOT_COUNT - 1 {
+            return None;
+        }
+        let slot = idx + 1;
+        let ctrl = self.reg(regs::sta_mac_mask_high_ctrl_reg(slot));
+        if (ctrl & regs::STA_MAC_BIT_ENABLE) == 0 {
+            return None;
+        }
+        let low = self.reg(regs::sta_mac_low_reg(slot)).to_le_bytes();
+        let high = self.reg(regs::sta_mac_high_reg(slot)).to_le_bytes();
+        Some([low[0], low[1], low[2], low[3], high[0], high[1]])
     }
 }
 
@@ -1218,6 +1305,52 @@ impl<B: WifiMmioBus> LmacHal<B> {
             .write_reg(pol_reg, pol & !regs::RX_POLICY_PROMISC_BYPASS);
     }
 
+    /// Programs hardware multicast MAC address filter slots (`STA_MAC` slots
+    /// `1..=2`, leaving slot 0 for the primary STA MAC) (`GAP-20`).
+    ///
+    /// Accepts up to `STA_MAC_SLOT_COUNT - 1` (`2`) multicast MAC addresses
+    /// (I/G bit `addr[0] & 1 == 1`). Passing an empty slice disables all
+    /// multicast filter slots.
+    pub fn set_multicast_filter(&mut self, addrs: &[[u8; 6]]) -> Result<(), LmacError> {
+        let max_slots = regs::STA_MAC_SLOT_COUNT - 1;
+        if addrs.len() > max_slots {
+            return Err(LmacError::InvalidParam);
+        }
+        for addr in addrs {
+            if (addr[0] & 0x01) == 0 {
+                return Err(LmacError::InvalidParam);
+            }
+        }
+
+        let mut idx = 0usize;
+        while idx < max_slots {
+            let slot = idx + 1;
+            let ctrl_reg = regs::sta_mac_mask_high_ctrl_reg(slot);
+            let ctrl = self.bus.read_reg(ctrl_reg);
+            self.bus
+                .write_reg(ctrl_reg, ctrl & !regs::STA_MAC_BIT_ENABLE);
+
+            if idx < addrs.len() {
+                let mac = addrs[idx];
+                let low = u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]);
+                let high = u32::from(mac[4]) | (u32::from(mac[5]) << 8);
+                self.bus.write_reg(regs::sta_mac_low_reg(slot), low);
+                self.bus.write_reg(regs::sta_mac_high_reg(slot), high);
+                self.bus
+                    .write_reg(regs::sta_mac_mask_low_reg(slot), 0xFFFF_FFFF);
+                self.bus.write_reg(ctrl_reg, 0x0001_FFFF);
+            } else {
+                self.bus.write_reg(regs::sta_mac_low_reg(slot), 0);
+                self.bus.write_reg(regs::sta_mac_high_reg(slot), 0);
+                self.bus.write_reg(regs::sta_mac_mask_low_reg(slot), 0);
+                self.bus.write_reg(ctrl_reg, 0);
+            }
+            idx += 1;
+        }
+        self.bus.mem_barrier();
+        Ok(())
+    }
+
     /// Programs a hardware CCMP key into MAC key table `slot` (`0..=3` for GTK,
     /// `4` for STA PTK) and enables STA VIF 0 hardware CCMP RX decryption.
     pub fn install_sta_ccmp_key(&mut self, slot: u8, key_idx: u8, bssid: [u8; 6], key: &[u8; 16]) {
@@ -1428,6 +1561,7 @@ impl<B: WifiMmioBus> LmacHal<B> {
     /// Reads the interrupt status register, clears only handled asserted
     /// interrupts (W1C) followed by a memory barrier and APB read-back, and
     /// returns decoded [`LmacIrqEvents`] including any unhandled raw bits.
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     pub fn poll_and_clear_irqs(&mut self) -> LmacIrqEvents {
         let status = self.bus.read_reg(regs::INT_STATUS_REG);
         let handled = status & regs::INT_HANDLED_MASK;
@@ -1580,10 +1714,6 @@ impl<B: WifiMmioBus> LmacHal<B> {
         if mpdu_len == 0 || mpdu_len > 1600 {
             return Err(LmacError::InvalidPayloadLength);
         }
-        // M-220: Reject provisional SGI rates until TX_HTSIG1_SHORT_GI verified.
-        if rate.is_sgi() {
-            return Err(LmacError::UnsupportedRate);
-        }
         // M-073: Validate alignment and ESP32 internal DRAM bounds on Xtensa.
         validate_dma_desc_addr(desc_addr)?;
         let plcp1 = build_tx_plcp1(mpdu_len, rate, tx_crypto, 0, !rate.is_ofdm())?;
@@ -1610,10 +1740,16 @@ impl<B: WifiMmioBus> LmacHal<B> {
             (u32::from(dur_us) << 16) | u32::from(dur_us),
         );
 
-        // 5. If 802.11n HT (LGI) rate, program HT-SIG1 and HT-SIG2 (vendor
-        // `mac_tx_set_htsig` parity). SGI rates are rejected above.
+        // 5. If 802.11n HT rate, program HT-SIG1 and HT-SIG2 (vendor
+        // `mac_tx_set_htsig` parity).
         if rate.is_ht() {
+            let sgi_htsig = if rate.is_sgi() {
+                regs::TX_HTSIG1_SHORT_GI
+            } else {
+                0
+            };
             let htsig1 = regs::TX_HTSIG1_FIXED
+                | sgi_htsig
                 | ((psdu_len & 0xFFFF) << 8)
                 | u32::from(rate.hw_code() & 0x07);
             self.bus.write_reg(regs::TX_HTSIG1_REG, htsig1);
@@ -1774,6 +1910,48 @@ impl<B: WifiMmioBus> LmacHal<B> {
         }
 
         Err(self.abort_tx_timeout())
+    }
+
+    /// Transmits a raw 802.11 MPDU using `slot`, polling hardware until
+    /// completion, error, or timeout (`GAP-20`).
+    pub fn send_raw_80211_frame(
+        &mut self,
+        slot: &mut WifiTxSlot<1600>,
+        frame: &[u8],
+        rate: WifiPhyRate,
+        wait_ack: bool,
+        now_ms: u64,
+    ) -> Result<(), LmacError> {
+        let _ = now_ms;
+        if frame.is_empty() || frame.len() > 1600 {
+            return Err(LmacError::InvalidPayloadLength);
+        }
+
+        // JUSTIFICATION: `send_raw_80211_frame` submits and polls synchronously
+        // until completion or abort drain, so `slot` stays at a fixed address
+        // for the entire duration of hardware TX DMA.
+        // SAFETY: `slot` is exclusively borrowed for the synchronous TX cycle.
+        let desc_addr = unsafe { slot.tx_prepare(frame) }.map_err(|err| match err {
+            DmaRingError::TxBusy => LmacError::TxBusy,
+            DmaRingError::BufferTooShort | DmaRingError::BufferTooLarge => {
+                LmacError::InvalidPayloadLength
+            }
+            DmaRingError::InvalidAlignment | DmaRingError::InvalidDmaAddress => {
+                LmacError::InvalidDmaAddress
+            }
+            _ => LmacError::InvalidParam,
+        })?;
+
+        let dur_us = crate::rate_ctrl::estimate_tx_duration_us(frame.len(), rate);
+        let res = self.submit_and_poll_tx(desc_addr, frame, rate, dur_us, wait_ack, 50_000);
+        if !matches!(res, Err(LmacError::TxDrainFailed)) {
+            // JUSTIFICATION: LMAC confirmed TX finished or drained cleanly.
+            // SAFETY: Hardware TX DMA is quiescent (`TX_ACTIVE == 0`).
+            unsafe {
+                slot.mark_completed();
+            }
+        }
+        res
     }
 }
 
@@ -1951,7 +2129,11 @@ mod tests {
         mock.auto_tx_status = 0;
         let mut hal = LmacHal::new(mock);
 
-        // M-220: Provisional Mcs*Sgi rejected until short-GI bit confirmed.
+        let plcp1 = build_tx_plcp1(128, WifiPhyRate::Mcs7Sgi, TxCrypto::None, 0, true)
+            .expect("mcs7 sgi plcp1");
+        assert_eq!(plcp1 & regs::TX_PLCP1_IS_HT, regs::TX_PLCP1_IS_HT);
+        assert_eq!(plcp1 & (1 << 24), 1 << 24);
+
         let res = hal.submit_and_poll_tx(
             0x3FFE_1000,
             &[0u8; 128],
@@ -1960,8 +2142,8 @@ mod tests {
             true,
             100,
         );
-        assert_eq!(res, Err(LmacError::UnsupportedRate));
-        assert_eq!(hal.bus().write_count, 0);
+        assert!(res.is_ok());
+        assert_eq!(hal.bus().read_reg(regs::TX_PLCP1_REG), plcp1);
     }
 
     #[test]
@@ -2611,10 +2793,6 @@ mod tests {
             Err(LmacError::InvalidPayloadLength)
         );
         assert_eq!(
-            hal.submit_tx_async(0x3FFE_1000, &[0u8; 64], WifiPhyRate::Mcs7Sgi, 40, true),
-            Err(LmacError::UnsupportedRate)
-        );
-        assert_eq!(
             hal.submit_tx_async(0, &[0u8; 64], WifiPhyRate::Rate6m, 40, true),
             Err(LmacError::InvalidDmaAddress)
         );
@@ -2858,6 +3036,105 @@ mod tests {
         assert_eq!(
             ht_word & regs::TX_PLCP1_BANDWIDTH_BIT,
             regs::TX_PLCP1_BANDWIDTH_BIT
+        );
+    }
+
+    #[test]
+    fn test_set_multicast_filter_programs_and_clears_slots() {
+        let mut hal = LmacHal::new(MockWifiMmioBus::new());
+        let m1 = [0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB];
+        let m2 = [0x33, 0x33, 0x00, 0x00, 0x00, 0x01];
+
+        assert_eq!(hal.set_multicast_filter(&[m1, m2]), Ok(()));
+        assert_eq!(hal.bus().multicast_filter_slot(0), Some(m1));
+        assert_eq!(hal.bus().multicast_filter_slot(1), Some(m2));
+        assert_eq!(hal.bus().reg(regs::sta_mac_low_reg(1)), 0x005E_0001);
+        assert_eq!(hal.bus().reg(regs::sta_mac_high_reg(1)), 0xFB00);
+        assert_eq!(
+            hal.bus().reg(regs::sta_mac_mask_high_ctrl_reg(1)) & regs::STA_MAC_BIT_ENABLE,
+            regs::STA_MAC_BIT_ENABLE
+        );
+
+        // Clearing disables both slots.
+        assert_eq!(hal.set_multicast_filter(&[]), Ok(()));
+        assert_eq!(hal.bus().multicast_filter_slot(0), None);
+        assert_eq!(hal.bus().multicast_filter_slot(1), None);
+
+        // Rejects unicast addresses and > 2 addresses.
+        let unicast = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        assert_eq!(
+            hal.set_multicast_filter(&[unicast]),
+            Err(LmacError::InvalidParam)
+        );
+        assert_eq!(
+            hal.set_multicast_filter(&[m1, m2, m1]),
+            Err(LmacError::InvalidParam)
+        );
+    }
+
+    #[test]
+    fn test_espnow_action_frame_roundtrip() {
+        let peer = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        let src = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC];
+        let payload = b"espnow-hello";
+        let mut buf = [0u8; 128];
+
+        let len = build_espnow_action_frame(&mut buf, peer, src, payload, 42)
+            .expect("valid espnow frame");
+        assert_eq!(len, 28 + payload.len());
+        assert_eq!(buf[0], 0xD0);
+        assert_eq!(&buf[4..10], &peer);
+        assert_eq!(&buf[10..16], &src);
+        assert_eq!(buf[24], 127);
+        assert_eq!(&buf[25..28], &[0x18, 0xFE, 0x34]);
+
+        let parsed = parse_espnow_action_frame(&buf[..len]).expect("roundtrip parses");
+        assert_eq!(parsed, payload);
+
+        // Rejects non-matching OUI, category, or truncated frame.
+        let mut bad_oui = buf;
+        bad_oui[25] = 0x00;
+        assert_eq!(parse_espnow_action_frame(&bad_oui[..len]), None);
+        assert_eq!(parse_espnow_action_frame(&buf[..27]), None);
+
+        let mut small = [0u8; 16];
+        assert_eq!(
+            build_espnow_action_frame(&mut small, peer, src, payload, 1),
+            Err(LmacError::InvalidPayloadLength)
+        );
+    }
+
+    #[test]
+    fn test_send_raw_80211_frame_tx_and_validation() {
+        let mut mock = MockWifiMmioBus::new();
+        mock.auto_tx_done = true;
+        let mut hal = LmacHal::new(mock);
+        let mut slot = WifiTxSlot::<1600>::new();
+
+        let mut frame = [0u8; 64];
+        let len = build_espnow_action_frame(
+            &mut frame,
+            [0xFF; 6],
+            [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+            b"ping",
+            7,
+        )
+        .expect("espnow frame");
+
+        assert_eq!(
+            hal.send_raw_80211_frame(&mut slot, &frame[..len], WifiPhyRate::Rate6m, false, 1000),
+            Ok(())
+        );
+        assert!(!slot.is_in_flight());
+        assert_ne!(
+            hal.bus().last_tx_plcp0_triggered & regs::TX_PLCP0_TRIGGER_BITS,
+            0
+        );
+
+        // Empty frame rejected before DMA.
+        assert_eq!(
+            hal.send_raw_80211_frame(&mut slot, &[], WifiPhyRate::Rate6m, false, 1001),
+            Err(LmacError::InvalidPayloadLength)
         );
     }
 }

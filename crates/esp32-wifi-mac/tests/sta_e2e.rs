@@ -295,7 +295,7 @@ fn e2e_ap_sta_wpa2_ccmp_and_smoltcp_lifecycle() {
 
     let (best_bcn, best_len) = build_beacon_vec(AP_BEST_BSSID, SSID, 6, ap_rsn);
     for _step in 0..14 {
-        now += 95;
+        now += 115;
         if host_mock_snapshot().channel == 6 {
             driver
                 .push_mock_rx_mpdu(&best_bcn[..best_len], -55)
@@ -519,7 +519,7 @@ fn e2e_rejects_pre_key_plaintext_data_and_post_key_plaintext_eapol() {
         .push_mock_rx_mpdu(&best_bcn[..best_len], -55)
         .expect("beacon");
     for _ in 0..14 {
-        now += 95;
+        now += 115;
         driver.poll(now).expect("scan poll");
         if driver.state() == StaState::AuthWait {
             break;

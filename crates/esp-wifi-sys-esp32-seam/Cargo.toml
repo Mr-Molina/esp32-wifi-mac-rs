@@ -16,6 +16,7 @@ doctest = false
 [features]
 default = []
 sys-logs = []
+libcoexist = []
 defmt = ["dep:defmt"]
 log = ["dep:log"]
 

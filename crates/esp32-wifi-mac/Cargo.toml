@@ -8,11 +8,15 @@ description = "Pure-Rust ESP32 802.11 STA MAC, LMAC DMA, and smoltcp phy adapter
 
 [dependencies]
 esp32-wpa2 = { path = "../esp32-wpa2", default-features = false }
-smoltcp = { version = "0.12.0", default-features = false, features = ["medium-ethernet", "proto-ipv4", "socket-tcp", "socket-dhcpv4", "iface-max-addr-count-2"] }
+smoltcp = { version = "0.13", default-features = false, features = ["medium-ethernet", "proto-ipv4", "socket-raw"] }
 
 [target.'cfg(target_arch = "xtensa")'.dependencies]
 esp-phy = { version = "0.3.0", features = ["esp32"] }
 esp-wifi-sys-esp32 = "0.3.0"
+
+[[bench]]
+name = "frame_bench"
+harness = false
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

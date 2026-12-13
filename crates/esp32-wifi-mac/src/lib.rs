@@ -4,8 +4,11 @@
 #![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
 
 pub mod ap_fsm;
+pub mod chip_hal;
+pub mod coex;
 pub mod dma_ring;
 pub mod frames_80211;
+pub mod irq;
 pub mod lmac_mmio;
 pub mod phy_bridge;
 pub mod rate_ctrl;
@@ -20,10 +23,25 @@ pub use crate::ap_fsm::ApStats;
 pub use crate::ap_fsm::ApTxSink;
 pub use crate::ap_fsm::MAX_AP_CLIENTS;
 
+pub use crate::chip_hal::ChipFamily;
+pub use crate::chip_hal::ChipLmacProfile;
+pub use crate::chip_hal::Esp32C3Profile;
+pub use crate::chip_hal::Esp32C6Profile;
+pub use crate::chip_hal::Esp32Profile;
+pub use crate::chip_hal::Esp32S3Profile;
+
+pub use crate::coex::CoexArbiter;
+pub use crate::coex::CoexOwner;
+pub use crate::coex::CoexPreference;
+
 pub use crate::dma_ring::DmaRingError;
 pub use crate::dma_ring::WifiRxCtrl;
 pub use crate::dma_ring::WifiRxRing;
 pub use crate::dma_ring::WifiTxSlot;
+
+pub use crate::irq::on_wifi_mac_isr;
+pub use crate::irq::WifiIrqNotify;
+pub use crate::irq::WIFI_IRQ_NOTIFY;
 
 pub use crate::lmac_mmio::HardwareWifiMmioBus;
 pub use crate::lmac_mmio::LmacError;

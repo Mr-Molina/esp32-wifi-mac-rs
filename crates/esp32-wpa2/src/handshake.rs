@@ -1,6 +1,6 @@
 //! Pure-Rust STA WPA2 4-Way & Group Key Handshake State Machine.
 
-use crate::crypto::aes::{aes_unwrap, omac1_aes_128};
+use crate::crypto::aes::{aes_unwrap, omac1_aes_128, omac1_aes_128_vector};
 use crate::crypto::ccm::rc4_skip_checked;
 use crate::crypto::hash::{ct_eq, hmac_md5_vector, hmac_sha1_vector, zeroize_bytes};
 use crate::ie::{
@@ -307,6 +307,35 @@ impl WpaStaStateMachine {
     pub fn clear_pmk(&mut self) {
         zeroize_bytes(&mut self.pmk);
         self.has_pmk = false;
+    }
+
+    /// Returns the installed 16-byte IGTK if an IGTK has been installed.
+    pub fn igtk(&self) -> Option<&[u8; 16]> {
+        if self.igtk_installed {
+            self.installed_igtk[..16].try_into().ok()
+        } else {
+            None
+        }
+    }
+
+    /// Returns the installed IGTK key ID if an IGTK has been installed.
+    pub fn igtk_key_id(&self) -> Option<u16> {
+        if self.igtk_installed {
+            Some(self.installed_igtk_idx)
+        } else {
+            None
+        }
+    }
+
+    /// Installs an IGTK (16 or 32 bytes) and its key ID for 802.11w PMF BIP verification.
+    pub fn install_igtk(&mut self, key_id: u16, igtk: &[u8]) {
+        if igtk.len() != 16 && igtk.len() != 32 {
+            return;
+        }
+        zeroize_bytes(&mut self.installed_igtk);
+        self.installed_igtk[..igtk.len()].copy_from_slice(igtk);
+        self.installed_igtk_idx = key_id;
+        self.igtk_installed = true;
     }
 
     pub fn on_connected(&mut self) {
@@ -1075,6 +1104,56 @@ const fn hex_val(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+/// Verifies an IEEE 802.11w BIP-CMAC-128 Management MIC Information Element (MMIE).
+///
+/// Computes AES-128-CMAC (RFC 4493 / IEEE 802.11w Section 12.6.1.3) over the
+/// 20-byte BIP AAD (`masked_fc || a1 || a2 || a3`) followed by `mgmt_body_with_mmie`
+/// with the trailing 8-byte MIC field zeroed, and compares against the MMIE MIC
+/// in constant time.
+pub fn verify_bip_cmac_mmie(
+    igtk: &[u8; 16],
+    fc: [u8; 2],
+    a1: [u8; 6],
+    a2: [u8; 6],
+    a3: [u8; 6],
+    mgmt_body_with_mmie: &[u8],
+) -> bool {
+    const MMIE_ID: u8 = 76;
+    const MMIE_PAYLOAD_LEN: usize = 16;
+    const MMIE_TOTAL_LEN: usize = 2 + MMIE_PAYLOAD_LEN;
+    const MMIE_MIC_LEN: usize = 8;
+
+    if mgmt_body_with_mmie.len() < MMIE_TOTAL_LEN {
+        return false;
+    }
+    let mmie_start = mgmt_body_with_mmie.len() - MMIE_TOTAL_LEN;
+    let mmie = &mgmt_body_with_mmie[mmie_start..];
+    if mmie[0] != MMIE_ID || mmie[1] as usize != MMIE_PAYLOAD_LEN {
+        return false;
+    }
+
+    // IEEE 802.11-2020 Section 12.5.4.4.3: mask Retry (bit 11), PwrMgt (bit 12), MoreData (bit 13).
+    let masked_fc = [fc[0], fc[1] & !(0x08 | 0x10 | 0x20)];
+    let mic_offset = mgmt_body_with_mmie.len() - MMIE_MIC_LEN;
+    let zero_mic = [0u8; MMIE_MIC_LEN];
+
+    let computed = omac1_aes_128_vector(
+        igtk,
+        &[
+            &masked_fc,
+            &a1,
+            &a2,
+            &a3,
+            &mgmt_body_with_mmie[..mic_offset],
+            &zero_mic,
+        ],
+    );
+    ct_eq(
+        &computed[..MMIE_MIC_LEN],
+        &mgmt_body_with_mmie[mic_offset..],
+    )
 }
 
 #[cfg(test)]
@@ -1903,5 +1982,60 @@ mod tests {
             ),
             Err(HandshakeError::InvalidFrame)
         );
+    }
+
+    #[test]
+    fn test_bip_cmac_mmie_verify_and_igtk_accessors() {
+        let mut sm = WpaStaStateMachine::new();
+        assert!(sm.igtk().is_none());
+        assert!(sm.igtk_key_id().is_none());
+
+        let igtk = [0x42u8; 16];
+        sm.install_igtk(4, &igtk);
+        assert_eq!(sm.igtk(), Some(&igtk));
+        assert_eq!(sm.igtk_key_id(), Some(4));
+
+        // Broadcast Deauth management frame (Type=0, Subtype=0xC -> 0xC0)
+        let fc = [0xC0, 0x00];
+        let a1 = [0xFF; 6];
+        let a2 = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+        let a3 = a2;
+
+        // 2-byte reason code (0x0007) + 18-byte MMIE (ID=76, Len=16, KeyID=4, IPN=1..6, MIC=8B)
+        let mut body = [0u8; 20];
+        body[0..2].copy_from_slice(&7u16.to_le_bytes());
+        body[2] = 76;
+        body[3] = 16;
+        body[4..6].copy_from_slice(&4u16.to_le_bytes());
+        body[6..12].copy_from_slice(&[1, 0, 0, 0, 0, 0]);
+        let tag = omac1_aes_128_vector(&igtk, &[&fc, &a1, &a2, &a3, &body[..12], &[0u8; 8]]);
+        body[12..20].copy_from_slice(&tag[..8]);
+
+        assert!(verify_bip_cmac_mmie(&igtk, fc, a1, a2, a3, &body));
+        // Retry/PwrMgt/MoreData bits in FC must be masked and still verify.
+        assert!(verify_bip_cmac_mmie(
+            &igtk,
+            [fc[0], fc[1] | 0x38],
+            a1,
+            a2,
+            a3,
+            &body
+        ));
+
+        // Tampered reason code must be rejected.
+        let mut tampered_body = body;
+        tampered_body[0] ^= 0x01;
+        assert!(!verify_bip_cmac_mmie(&igtk, fc, a1, a2, a3, &tampered_body));
+
+        // Tampered MIC must be rejected.
+        let mut tampered_mic = body;
+        tampered_mic[19] ^= 0x80;
+        assert!(!verify_bip_cmac_mmie(&igtk, fc, a1, a2, a3, &tampered_mic));
+
+        // Wrong MMIE ID or truncated body must be rejected.
+        let mut bad_id = body;
+        bad_id[2] = 75;
+        assert!(!verify_bip_cmac_mmie(&igtk, fc, a1, a2, a3, &bad_id));
+        assert!(!verify_bip_cmac_mmie(&igtk, fc, a1, a2, a3, &body[..17]));
     }
 }

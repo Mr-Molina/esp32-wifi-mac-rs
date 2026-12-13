@@ -5,11 +5,13 @@
 //! replay protection, and keepalives in safe, `#![no_std]` Rust.
 
 use crate::frames_80211::build_addba_decline;
-use crate::frames_80211::build_assoc_req;
+use crate::frames_80211::build_addba_resp;
+use crate::frames_80211::build_assoc_req_ht;
 use crate::frames_80211::build_deauth;
 use crate::frames_80211::build_null_data_keepalive;
 use crate::frames_80211::build_open_auth_req;
 use crate::frames_80211::build_probe_req;
+use crate::frames_80211::build_ps_poll;
 use crate::frames_80211::eth_parts_to_80211_data;
 use crate::frames_80211::eth_to_80211_data;
 use crate::frames_80211::eth_to_80211_data_hw_ccmp;
@@ -19,20 +21,22 @@ use crate::frames_80211::parse_assoc_resp;
 use crate::frames_80211::parse_auth_resp;
 use crate::frames_80211::parse_beacon_or_probe_resp;
 use crate::frames_80211::parse_deauth_or_disassoc;
+use crate::frames_80211::parse_tim_ie;
 use crate::frames_80211::rx_80211_data_decapsulate;
 use crate::frames_80211::volatile_zeroize;
 use crate::frames_80211::CcmpRxMeta;
 use crate::frames_80211::EthTxHeader;
 use crate::frames_80211::FrameError;
 use crate::frames_80211::FrameType;
+use crate::frames_80211::PowerSaveMode;
 use crate::frames_80211::RxDataContext;
 use crate::frames_80211::RxDecapSlice;
 use crate::frames_80211::MAX_CCMP_PN;
 use crate::lmac_mmio::LmacError;
 use crate::lmac_mmio::TxCrypto;
 use crate::phy_bridge::PhyBridgeError;
+use crate::rate_ctrl::next_sta_data_fallback_rate_clamped;
 use crate::rate_ctrl::RateController;
-use crate::rate_ctrl::STA_DATA_FALLBACK_RATES;
 use crate::regs::WifiPhyRate;
 use core::fmt;
 use esp32_wpa2::crypto::hash::ct_eq;
@@ -200,12 +204,43 @@ impl Default for StaConnectConfig {
     }
 }
 
+/// Regulatory domain for 2.4 GHz channel scanning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CountryCode {
+    /// Worldwide / default (channels 1..=13, all active).
+    #[default]
+    World,
+    /// United States / FCC (channels 1..=13, channels 12..=13 passive).
+    Us,
+    /// Europe / ETSI (channels 1..=13, all active).
+    Eu,
+    /// Japan / TELEC (channels 1..=14, all active).
+    Jp,
+}
+
+impl CountryCode {
+    /// Returns the maximum allowed 2.4 GHz channel for this regulatory domain.
+    #[must_use]
+    pub const fn max_channel(self) -> u8 {
+        match self {
+            Self::World | Self::Us | Self::Eu => 13,
+            Self::Jp => 14,
+        }
+    }
+
+    /// Returns `true` if `channel` requires passive scanning (no Probe Request).
+    #[must_use]
+    pub const fn is_passive_channel(self, channel: u8) -> bool {
+        matches!(self, Self::Us) && channel >= 12
+    }
+}
+
 /// Recorded candidate AP discovered during channel scanning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScanCandidate {
     /// BSSID of the candidate AP.
     pub bssid: [u8; 6],
-    /// Channel where candidate was observed (1..=13).
+    /// Channel where candidate was observed (1..=14).
     pub channel: u8,
     /// Received Signal Strength Indicator in dBm.
     pub rssi: i8,
@@ -225,6 +260,12 @@ pub struct ScanCandidate {
     pub ap_ie_len: usize,
     /// Evaluation score for candidate selection ranking.
     pub score: i32,
+    /// Bitmask of AP-advertised supported rates (`RATE_LADDER` bits 0..=9).
+    pub supported_rates_mask: u16,
+    /// Whether the AP advertised 802.11n HT Capabilities.
+    pub ht_capable: bool,
+    /// AP-advertised 802.11n Rx MCS 0..=7 bitmask.
+    pub ht_mcs_mask: u8,
 }
 
 const EMPTY_CANDIDATE: ScanCandidate = ScanCandidate {
@@ -239,6 +280,9 @@ const EMPTY_CANDIDATE: ScanCandidate = ScanCandidate {
     ap_ie: [0u8; 128],
     ap_ie_len: 0,
     score: i32::MIN,
+    supported_rates_mask: 0,
+    ht_capable: false,
+    ht_mcs_mask: 0,
 };
 
 /// Hardware transmit sink and environment interface.
@@ -299,12 +343,17 @@ pub trait StaTxSink {
 const MAX_SCAN_CANDIDATES: usize = 8;
 const MAX_FAILED_BSSIDS: usize = 8;
 const FAILED_BSSID_PENALTY: i32 = 200;
-const SCAN_CHANNEL_DWELL_MS: u64 = 90;
+const SCAN_CHANNEL_DWELL_MS: u64 = 110;
+const SCAN_SECOND_PROBE_MS: u64 = 55;
+const MGMT_RETRY_INTERVAL_MS: u64 = 250;
 const AUTH_TIMEOUT_MS: u64 = 2000;
 const ASSOC_TIMEOUT_MS: u64 = 2000;
 const FOUR_WAY_TIMEOUT_MS: u64 = 5000;
 const KEEPALIVE_INTERVAL_MS: u64 = 30000;
-const INITIAL_BACKOFF_MS: u64 = 500;
+const DEFAULT_BEACON_MISS_TIMEOUT_MS: u64 = 3000;
+const MAX_KEEPALIVE_FAILURES: u8 = 3;
+const INITIAL_BACKOFF_MS: u64 = 0;
+const RECONNECT_BACKOFF_STEP_MS: u64 = 500;
 const MAX_BACKOFF_MS: u64 = 4000;
 
 /// Converts a 6-byte little-endian IEEE 802.11 Key RSC to a 48-bit CCMP PN.
@@ -373,6 +422,18 @@ pub struct StaMacCore {
     data_tx_primary_ok: u32,
     data_tx_fallback_ok: u32,
     use_hw_ccmp_tx: bool,
+    last_beacon_ms: u64,
+    beacon_miss_timeout_ms: u64,
+    consecutive_keepalive_failures: u8,
+    country: CountryCode,
+    scan_order: [u8; 14],
+    scan_order_len: usize,
+    scan_order_idx: usize,
+    last_connected_channel: Option<u8>,
+    scan_second_probe_sent: bool,
+    early_scan_exit: bool,
+    last_mgmt_tx_ms: u64,
+    ps_mode: PowerSaveMode,
 }
 
 impl Drop for StaMacCore {
@@ -431,6 +492,18 @@ impl StaMacCore {
                 data_tx_primary_ok: _,
                 data_tx_fallback_ok: _,
                 use_hw_ccmp_tx: _,
+                last_beacon_ms: _,
+                beacon_miss_timeout_ms: _,
+                consecutive_keepalive_failures: _,
+                country: _,
+                scan_order: _,
+                scan_order_len: _,
+                scan_order_idx: _,
+                last_connected_channel: _,
+                scan_second_probe_sent: _,
+                early_scan_exit: _,
+                last_mgmt_tx_ms: _,
+                ps_mode: _,
             } = s;
         };
 
@@ -491,6 +564,19 @@ impl StaMacCore {
             core::ptr::addr_of_mut!((*ptr).data_tx_primary_ok).write(0);
             core::ptr::addr_of_mut!((*ptr).data_tx_fallback_ok).write(0);
             core::ptr::addr_of_mut!((*ptr).use_hw_ccmp_tx).write(false);
+            core::ptr::addr_of_mut!((*ptr).last_beacon_ms).write(0);
+            core::ptr::addr_of_mut!((*ptr).beacon_miss_timeout_ms)
+                .write(DEFAULT_BEACON_MISS_TIMEOUT_MS);
+            core::ptr::addr_of_mut!((*ptr).consecutive_keepalive_failures).write(0);
+            core::ptr::addr_of_mut!((*ptr).country).write(CountryCode::World);
+            core::ptr::addr_of_mut!((*ptr).scan_order).write([0u8; 14]);
+            core::ptr::addr_of_mut!((*ptr).scan_order_len).write(0);
+            core::ptr::addr_of_mut!((*ptr).scan_order_idx).write(0);
+            core::ptr::addr_of_mut!((*ptr).last_connected_channel).write(None);
+            core::ptr::addr_of_mut!((*ptr).scan_second_probe_sent).write(false);
+            core::ptr::addr_of_mut!((*ptr).early_scan_exit).write(false);
+            core::ptr::addr_of_mut!((*ptr).last_mgmt_tx_ms).write(0);
+            core::ptr::addr_of_mut!((*ptr).ps_mode).write(PowerSaveMode::None);
             slot.assume_init_mut()
         }
     }
@@ -540,6 +626,18 @@ impl StaMacCore {
             data_tx_primary_ok: 0,
             data_tx_fallback_ok: 0,
             use_hw_ccmp_tx: false,
+            last_beacon_ms: 0,
+            beacon_miss_timeout_ms: DEFAULT_BEACON_MISS_TIMEOUT_MS,
+            consecutive_keepalive_failures: 0,
+            country: CountryCode::World,
+            scan_order: [0u8; 14],
+            scan_order_len: 0,
+            scan_order_idx: 0,
+            last_connected_channel: None,
+            scan_second_probe_sent: false,
+            early_scan_exit: false,
+            last_mgmt_tx_ms: 0,
+            ps_mode: PowerSaveMode::None,
         }
     }
 
@@ -585,6 +683,18 @@ impl StaMacCore {
         self.assoc_ie_len = 0;
         self.data_tx_primary_ok = 0;
         self.data_tx_fallback_ok = 0;
+        self.last_beacon_ms = 0;
+        self.beacon_miss_timeout_ms = DEFAULT_BEACON_MISS_TIMEOUT_MS;
+        self.consecutive_keepalive_failures = 0;
+        self.country = CountryCode::World;
+        self.scan_order = [0u8; 14];
+        self.scan_order_len = 0;
+        self.scan_order_idx = 0;
+        self.last_connected_channel = None;
+        self.scan_second_probe_sent = false;
+        self.early_scan_exit = false;
+        self.last_mgmt_tx_ms = 0;
+        self.ps_mode = PowerSaveMode::None;
     }
 
     /// Returns `(data_tx_primary_ok, data_tx_fallback_ok)` counters.
@@ -672,6 +782,60 @@ impl StaMacCore {
         &self.candidates[..self.candidate_count]
     }
 
+    /// Sets the beacon-miss link-loss timeout in milliseconds (`0` disables).
+    pub fn set_beacon_miss_timeout_ms(&mut self, timeout_ms: u64) {
+        self.beacon_miss_timeout_ms = timeout_ms;
+    }
+
+    /// Returns the beacon-miss link-loss timeout in milliseconds.
+    #[must_use]
+    pub const fn beacon_miss_timeout_ms(&self) -> u64 {
+        self.beacon_miss_timeout_ms
+    }
+
+    /// Sets the regulatory domain used for channel scanning.
+    pub fn set_country(&mut self, country: CountryCode) {
+        self.country = country;
+    }
+
+    /// Returns the active regulatory domain used for channel scanning.
+    #[must_use]
+    pub const fn country(&self) -> CountryCode {
+        self.country
+    }
+
+    /// Enables or disables early scan exit once a matching candidate is found.
+    pub fn set_early_scan_exit(&mut self, enabled: bool) {
+        self.early_scan_exit = enabled;
+    }
+
+    /// Returns the AP's supported rates bitmask for the selected candidate, or
+    /// `0` if no candidate is selected.
+    #[must_use]
+    pub fn selected_supported_rates_mask(&self) -> u16 {
+        self.selected_candidate
+            .as_ref()
+            .map_or(0, |c| c.supported_rates_mask)
+    }
+
+    /// Returns the active data rate clamped to the selected AP's supported rates.
+    #[must_use]
+    pub fn current_data_rate(&self) -> WifiPhyRate {
+        self.rate_ctrl
+            .current_data_rate_clamped(self.selected_supported_rates_mask())
+    }
+
+    /// Sets the 802.11 power save mode.
+    pub fn set_power_save_mode(&mut self, mode: PowerSaveMode) {
+        self.ps_mode = mode;
+    }
+
+    /// Returns the active 802.11 power save mode.
+    #[must_use]
+    pub const fn power_save_mode(&self) -> PowerSaveMode {
+        self.ps_mode
+    }
+
     fn apply_connect_config(&mut self, config: StaConnectConfig) -> Result<(), StaError> {
         if config.ssid_len == 0 || config.ssid_len > 32 || config.passphrase_len > 64 {
             return Err(StaError::InvalidConfig);
@@ -738,6 +902,9 @@ impl StaMacCore {
         self.reset_crypto_and_keys();
         let _ = sink.on_clear_crypto_keys();
         self.wpa.on_disconnected();
+        self.rate_ctrl.set_ht_capable(false, 0);
+        self.last_beacon_ms = 0;
+        self.consecutive_keepalive_failures = 0;
         self.state = StaState::Disconnected;
         self.reconnect_due_ms = now_ms.saturating_add(self.backoff_ms);
         Ok(())
@@ -747,37 +914,106 @@ impl StaMacCore {
     pub fn poll_tick(&mut self, now_ms: u64, sink: &mut dyn StaTxSink) -> Result<(), StaError> {
         match self.state {
             StaState::Scanning => {
-                if now_ms.saturating_sub(self.channel_dwell_start_ms) >= SCAN_CHANNEL_DWELL_MS {
-                    if self.current_scan_channel < 13 {
-                        self.current_scan_channel += 1;
+                if self.scan_early_complete() {
+                    self.finish_scan_sweep(now_ms, sink)?;
+                    return Ok(());
+                }
+                let elapsed = now_ms.saturating_sub(self.channel_dwell_start_ms);
+                if elapsed >= SCAN_CHANNEL_DWELL_MS {
+                    if self.scan_order_idx + 1 < self.scan_order_len {
+                        self.scan_order_idx += 1;
+                        let next_ch = self.scan_order[self.scan_order_idx];
+                        self.current_scan_channel = next_ch;
                         self.channel_dwell_start_ms = now_ms;
-                        sink.on_channel_switch(self.current_scan_channel)?;
-                        let seq = self.next_seq();
-                        let len = build_probe_req(
-                            &mut self.tx_buf,
-                            self.sta_mac,
-                            Some(self.config.ssid_bytes()),
-                            seq,
-                        )?;
-                        sink.send_mpdu(
-                            &self.tx_buf[..len],
-                            self.rate_ctrl.mgmt_rate(),
-                            false,
-                            now_ms,
-                        )?;
+                        self.scan_second_probe_sent = false;
+                        sink.on_channel_switch(next_ch)?;
+                        if !self.country.is_passive_channel(next_ch) {
+                            let seq = self.next_seq();
+                            let len = build_probe_req(
+                                &mut self.tx_buf,
+                                self.sta_mac,
+                                Some(self.config.ssid_bytes()),
+                                seq,
+                            )?;
+                            sink.send_mpdu(
+                                &self.tx_buf[..len],
+                                self.rate_ctrl.mgmt_rate(),
+                                false,
+                                now_ms,
+                            )?;
+                        }
                     } else {
                         self.finish_scan_sweep(now_ms, sink)?;
                     }
+                } else if !self.scan_second_probe_sent
+                    && elapsed >= SCAN_SECOND_PROBE_MS
+                    && !self.country.is_passive_channel(self.current_scan_channel)
+                {
+                    self.scan_second_probe_sent = true;
+                    let seq = self.next_seq();
+                    let len = build_probe_req(
+                        &mut self.tx_buf,
+                        self.sta_mac,
+                        Some(self.config.ssid_bytes()),
+                        seq,
+                    )?;
+                    sink.send_mpdu(
+                        &self.tx_buf[..len],
+                        self.rate_ctrl.mgmt_rate(),
+                        false,
+                        now_ms,
+                    )?;
                 }
             }
             StaState::AuthWait => {
                 if now_ms.saturating_sub(self.state_entered_ms) >= AUTH_TIMEOUT_MS {
                     self.handle_disconnection(now_ms, sink)?;
+                } else if now_ms.saturating_sub(self.last_mgmt_tx_ms) >= MGMT_RETRY_INTERVAL_MS {
+                    if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
+                        let seq = self.next_seq();
+                        let len = build_open_auth_req(&mut self.tx_buf, bssid, self.sta_mac, seq)?;
+                        if sink
+                            .send_mpdu(
+                                &self.tx_buf[..len],
+                                self.rate_ctrl.mgmt_rate(),
+                                true,
+                                now_ms,
+                            )
+                            .is_ok()
+                        {
+                            self.last_mgmt_tx_ms = now_ms;
+                        }
+                    }
                 }
             }
             StaState::AssocWait => {
                 if now_ms.saturating_sub(self.state_entered_ms) >= ASSOC_TIMEOUT_MS {
                     self.handle_disconnection(now_ms, sink)?;
+                } else if now_ms.saturating_sub(self.last_mgmt_tx_ms) >= MGMT_RETRY_INTERVAL_MS {
+                    if let Some(cand) = self.selected_candidate {
+                        let seq = self.next_seq();
+                        let len = build_assoc_req_ht(
+                            &mut self.tx_buf,
+                            cand.bssid,
+                            self.sta_mac,
+                            self.config.ssid_bytes(),
+                            &self.assoc_ie[..self.assoc_ie_len],
+                            seq,
+                            10,
+                            cand.ht_capable,
+                        )?;
+                        if sink
+                            .send_mpdu(
+                                &self.tx_buf[..len],
+                                self.rate_ctrl.mgmt_rate(),
+                                true,
+                                now_ms,
+                            )
+                            .is_ok()
+                        {
+                            self.last_mgmt_tx_ms = now_ms;
+                        }
+                    }
                 }
             }
             StaState::FourWayWait => {
@@ -786,6 +1022,13 @@ impl StaMacCore {
                 }
             }
             StaState::Connected => {
+                if self.beacon_miss_timeout_ms > 0
+                    && self.last_beacon_ms > 0
+                    && now_ms.saturating_sub(self.last_beacon_ms) >= self.beacon_miss_timeout_ms
+                {
+                    self.handle_disconnection(now_ms, sink)?;
+                    return Ok(());
+                }
                 if now_ms.saturating_sub(self.last_tx_or_rx_ms) >= KEEPALIVE_INTERVAL_MS {
                     if let Some(bssid) = self.bssid() {
                         let seq = self.next_seq();
@@ -804,9 +1047,18 @@ impl StaMacCore {
                         ) {
                             Ok(()) => {
                                 self.last_tx_or_rx_ms = now_ms;
+                                self.consecutive_keepalive_failures = 0;
                             }
                             Err(StaError::Hardware(LmacError::TxBusy)) => {}
-                            Err(e) => return Err(e),
+                            Err(_) => {
+                                self.last_tx_or_rx_ms = now_ms;
+                                self.consecutive_keepalive_failures =
+                                    self.consecutive_keepalive_failures.saturating_add(1);
+                                if self.consecutive_keepalive_failures >= MAX_KEEPALIVE_FAILURES {
+                                    self.handle_disconnection(now_ms, sink)?;
+                                    return Ok(());
+                                }
+                            }
                         }
                     }
                 }
@@ -975,10 +1227,11 @@ impl StaMacCore {
         if ok {
             if used_fallback {
                 self.data_tx_fallback_ok = self.data_tx_fallback_ok.saturating_add(1);
+                self.rate_ctrl.on_tx_failure();
             } else {
                 self.data_tx_primary_ok = self.data_tx_primary_ok.saturating_add(1);
+                self.rate_ctrl.on_tx_success();
             }
-            self.rate_ctrl.on_tx_success();
             self.last_tx_or_rx_ms = now_ms;
         } else {
             self.rate_ctrl.on_tx_failure();
@@ -1002,25 +1255,12 @@ impl StaMacCore {
             eth_frame,
             &mut self.tx_buf,
         )?;
+        let supported_mask = self.selected_supported_rates_mask();
+        let mut rate = self.rate_ctrl.current_data_rate_clamped(supported_mask);
         let mut used_fallback = false;
-        let mut res = Ok(());
-        let mut idx = 0;
-        while idx < STA_DATA_FALLBACK_RATES.len() {
-            if idx > 0 {
-                // Set 802.11 Retry bit (FC1 bit 3) on fallback retransmission;
-                // FC Retry is masked in CCMP AAD so the MIC remains valid.
-                if let Some(fc1) = self.tx_buf.get_mut(1) {
-                    *fc1 |= 0x08;
-                }
-                used_fallback = true;
-            }
-            match sink.send_mpdu_with_crypto(
-                &self.tx_buf[..len],
-                STA_DATA_FALLBACK_RATES[idx],
-                true,
-                tx_crypto,
-                now_ms,
-            ) {
+        let res;
+        loop {
+            match sink.send_mpdu_with_crypto(&self.tx_buf[..len], rate, true, tx_crypto, now_ms) {
                 Ok(()) => {
                     res = Ok(());
                     break;
@@ -1030,10 +1270,20 @@ impl StaMacCore {
                     break;
                 }
                 Err(e) => {
-                    res = Err(e);
+                    let Some(next_rate) = next_sta_data_fallback_rate_clamped(rate, supported_mask)
+                    else {
+                        res = Err(e);
+                        break;
+                    };
+                    // Set 802.11 Retry bit (FC1 bit 3) on fallback retransmission;
+                    // FC Retry is masked in CCMP AAD so the MIC remains valid.
+                    if let Some(fc1) = self.tx_buf.get_mut(1) {
+                        *fc1 |= 0x08;
+                    }
+                    used_fallback = true;
+                    rate = next_rate;
                 }
             }
-            idx += 1;
         }
         if !matches!(res, Err(StaError::Hardware(LmacError::TxBusy))) {
             self.record_eth_tx_outcome(res.is_ok(), used_fallback, now_ms);
@@ -1054,32 +1304,78 @@ impl StaMacCore {
         Ok(self.ptk_tx_pn)
     }
 
+    fn build_scan_order(&mut self) {
+        let max_ch = self.country.max_channel();
+        let mut len = 0usize;
+        if let Some(last_ch) = self.last_connected_channel {
+            if (1..=max_ch).contains(&last_ch) {
+                self.scan_order[len] = last_ch;
+                len += 1;
+            }
+        }
+        let mut ch = 1u8;
+        while ch <= max_ch {
+            if self.last_connected_channel != Some(ch) {
+                self.scan_order[len] = ch;
+                len += 1;
+            }
+            ch += 1;
+        }
+        self.scan_order_len = len;
+        self.scan_order_idx = 0;
+    }
+
+    const fn scan_early_complete(&self) -> bool {
+        self.early_scan_exit && self.candidate_count > 0
+    }
+
+    const fn next_backoff_ms(current: u64) -> u64 {
+        if current == 0 {
+            RECONNECT_BACKOFF_STEP_MS
+        } else {
+            let doubled = current.saturating_mul(2);
+            if doubled > MAX_BACKOFF_MS {
+                MAX_BACKOFF_MS
+            } else {
+                doubled
+            }
+        }
+    }
+
     fn start_scan(&mut self, now_ms: u64, sink: &mut dyn StaTxSink) -> Result<(), StaError> {
         self.candidate_count = 0;
         self.selected_candidate = None;
         self.reset_crypto_and_keys();
         self.wpa.reset();
-        self.current_scan_channel = 1;
+        self.rate_ctrl.set_ht_capable(false, 0);
+        self.last_beacon_ms = 0;
+        self.consecutive_keepalive_failures = 0;
+        self.build_scan_order();
+        let first_ch = self.scan_order[0];
+        self.current_scan_channel = first_ch;
         self.channel_dwell_start_ms = now_ms;
+        self.scan_second_probe_sent = false;
         self.state = StaState::Scanning;
         self.state_entered_ms = now_ms;
 
         sink.on_scan_rx_policy()?;
-        sink.on_channel_switch(1)?;
+        sink.on_channel_switch(first_ch)?;
 
-        let seq = self.next_seq();
-        let len = build_probe_req(
-            &mut self.tx_buf,
-            self.sta_mac,
-            Some(self.config.ssid_bytes()),
-            seq,
-        )?;
-        sink.send_mpdu(
-            &self.tx_buf[..len],
-            self.rate_ctrl.mgmt_rate(),
-            false,
-            now_ms,
-        )?;
+        if !self.country.is_passive_channel(first_ch) {
+            let seq = self.next_seq();
+            let len = build_probe_req(
+                &mut self.tx_buf,
+                self.sta_mac,
+                Some(self.config.ssid_bytes()),
+                seq,
+            )?;
+            sink.send_mpdu(
+                &self.tx_buf[..len],
+                self.rate_ctrl.mgmt_rate(),
+                false,
+                now_ms,
+            )?;
+        }
         self.last_tx_or_rx_ms = now_ms;
         Ok(())
     }
@@ -1088,7 +1384,7 @@ impl StaMacCore {
         if self.candidate_count == 0 {
             self.state = StaState::Disconnected;
             self.reconnect_due_ms = now_ms.saturating_add(self.backoff_ms);
-            self.backoff_ms = (self.backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
+            self.backoff_ms = Self::next_backoff_ms(self.backoff_ms);
             return Err(StaError::NoSuitableAp);
         }
 
@@ -1166,6 +1462,7 @@ impl StaMacCore {
         self.assoc_ie_len = assoc_ie_len;
         self.state = StaState::AuthWait;
         self.state_entered_ms = now_ms;
+        self.last_mgmt_tx_ms = now_ms;
         self.last_tx_or_rx_ms = now_ms;
         Ok(())
     }
@@ -1182,24 +1479,55 @@ impl StaMacCore {
             8 | 5 => {
                 if self.state == StaState::Scanning {
                     self.record_scan_beacon(raw_mpdu, rssi);
+                } else if parsed.subtype == 8
+                    && matches!(self.state, StaState::FourWayWait | StaState::Connected)
+                {
+                    if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
+                        if parsed.addr2 == bssid {
+                            self.last_beacon_ms = now_ms.max(1);
+                            if self.state == StaState::Connected
+                                && self.ps_mode != PowerSaveMode::None
+                                && self.aid != 0
+                                && raw_mpdu.len() > 36
+                            {
+                                if let Some((_, _, true)) = parse_tim_ie(&raw_mpdu[36..], self.aid)
+                                {
+                                    if let Ok(len) = build_ps_poll(
+                                        &mut self.tx_buf,
+                                        bssid,
+                                        self.sta_mac,
+                                        self.aid,
+                                    ) {
+                                        let _ = sink.send_mpdu(
+                                            &self.tx_buf[..len],
+                                            self.rate_ctrl.mgmt_rate(),
+                                            false,
+                                            now_ms,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             11 => {
                 // Auth Response is unicast-only to our STA MAC.
                 if self.state == StaState::AuthWait && parsed.addr1 == self.sta_mac {
-                    if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
-                        if parsed.addr2 == bssid {
+                    if let Some(cand) = self.selected_candidate {
+                        if parsed.addr2 == cand.bssid {
                             let (seq, status) = parse_auth_resp(raw_mpdu)?;
                             if seq == 2 && status == 0 {
                                 let seq = self.next_seq();
-                                let len = build_assoc_req(
+                                let len = build_assoc_req_ht(
                                     &mut self.tx_buf,
-                                    bssid,
+                                    cand.bssid,
                                     self.sta_mac,
                                     self.config.ssid_bytes(),
                                     &self.assoc_ie[..self.assoc_ie_len],
                                     seq,
                                     10,
+                                    cand.ht_capable,
                                 )?;
                                 sink.send_mpdu(
                                     &self.tx_buf[..len],
@@ -1209,6 +1537,7 @@ impl StaMacCore {
                                 )?;
                                 self.state = StaState::AssocWait;
                                 self.state_entered_ms = now_ms;
+                                self.last_mgmt_tx_ms = now_ms;
                                 self.last_tx_or_rx_ms = now_ms;
                             } else {
                                 self.handle_disconnection(now_ms, sink)?;
@@ -1220,12 +1549,14 @@ impl StaMacCore {
             1 => {
                 // Assoc Response is unicast-only to our STA MAC.
                 if self.state == StaState::AssocWait && parsed.addr1 == self.sta_mac {
-                    if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
-                        if parsed.addr2 == bssid {
+                    if let Some(cand) = self.selected_candidate {
+                        if parsed.addr2 == cand.bssid {
                             let (status, aid) = parse_assoc_resp(raw_mpdu)?;
                             if status == 0 {
                                 self.aid = aid;
-                                sink.on_associated_bssid(bssid)?;
+                                self.rate_ctrl
+                                    .set_ht_capable(cand.ht_capable, cand.ht_mcs_mask);
+                                sink.on_associated_bssid(cand.bssid)?;
                                 self.state = StaState::FourWayWait;
                                 self.state_entered_ms = now_ms;
                                 self.last_tx_or_rx_ms = now_ms;
@@ -1257,17 +1588,30 @@ impl StaMacCore {
             // Action/ADDBA Request is unicast-only and valid only when Connected.
             13 if self.state == StaState::Connected && parsed.addr1 == self.sta_mac => {
                 if let Ok((dialog_token, tid_param_set, _, _)) = parse_addba_req(raw_mpdu) {
-                    if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
-                        if parsed.addr2 == bssid {
+                    if let Some(cand) = self.selected_candidate {
+                        if parsed.addr2 == cand.bssid {
                             let seq = self.next_seq();
-                            let len = build_addba_decline(
-                                &mut self.tx_buf,
-                                bssid,
-                                self.sta_mac,
-                                dialog_token,
-                                tid_param_set,
-                                seq,
-                            )?;
+                            let len = if cand.ht_capable {
+                                build_addba_resp(
+                                    &mut self.tx_buf,
+                                    cand.bssid,
+                                    self.sta_mac,
+                                    dialog_token,
+                                    tid_param_set,
+                                    0,
+                                    4,
+                                    seq,
+                                )?
+                            } else {
+                                build_addba_decline(
+                                    &mut self.tx_buf,
+                                    cand.bssid,
+                                    self.sta_mac,
+                                    dialog_token,
+                                    tid_param_set,
+                                    seq,
+                                )?
+                            };
                             let _ = sink.send_mpdu(
                                 &self.tx_buf[..len],
                                 self.rate_ctrl.mgmt_rate(),
@@ -1292,7 +1636,7 @@ impl StaMacCore {
         let Some(channel) = info.channel else {
             return;
         };
-        if !(1..=13).contains(&channel) {
+        if channel == 0 || channel > self.country.max_channel() {
             return;
         }
         if info.ssid != self.config.ssid_bytes() {
@@ -1358,6 +1702,9 @@ impl StaMacCore {
             ap_ie: ap_ie_buf,
             ap_ie_len,
             score,
+            supported_rates_mask: info.supported_rates_mask,
+            ht_capable: info.ht_capable,
+            ht_mcs_mask: info.ht_mcs_mask,
         };
 
         let mut existing_idx = None;
@@ -1507,6 +1854,8 @@ impl StaMacCore {
                     return Err(StaError::Frame(FrameError::UnencryptedPayloadRejected));
                 }
                 self.last_tx_or_rx_ms = now_ms;
+                self.last_beacon_ms = now_ms.max(1);
+                self.consecutive_keepalive_failures = 0;
                 let total_eth_len = 14usize
                     .checked_add(body.len())
                     .ok_or(StaError::Frame(FrameError::BufferTooSmall))?;
@@ -1733,6 +2082,9 @@ impl StaMacCore {
                     }
                     self.wpa.on_connected();
                     self.state = StaState::Connected;
+                    self.last_beacon_ms = now_ms.max(1);
+                    self.consecutive_keepalive_failures = 0;
+                    self.last_connected_channel = self.selected_candidate.map(|c| c.channel);
                     self.backoff_ms = INITIAL_BACKOFF_MS;
                 }
                 Ok(())
@@ -1757,9 +2109,17 @@ impl StaMacCore {
         self.reset_crypto_and_keys();
         let _ = sink.on_clear_crypto_keys();
         self.wpa.on_disconnected();
+        self.rate_ctrl.set_ht_capable(false, 0);
+        self.last_beacon_ms = 0;
+        self.consecutive_keepalive_failures = 0;
         self.state = StaState::Disconnected;
-        self.reconnect_due_ms = now_ms.saturating_add(self.backoff_ms);
-        self.backoff_ms = (self.backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
+        let delay = if self.backoff_ms == 0 {
+            RECONNECT_BACKOFF_STEP_MS
+        } else {
+            self.backoff_ms
+        };
+        self.reconnect_due_ms = now_ms.saturating_add(delay);
+        self.backoff_ms = Self::next_backoff_ms(delay);
         Ok(())
     }
 
@@ -1839,7 +2199,7 @@ impl StaMacCore {
         self.aid = 0;
     }
 
-    fn next_seq(&mut self) -> u16 {
+    pub(crate) fn next_seq(&mut self) -> u16 {
         let s = self.seq_num;
         self.seq_num = (self.seq_num + 1) & 0x0FFF;
         s
@@ -2045,6 +2405,7 @@ mod tests {
             ap_ie: [0u8; 128],
             ap_ie_len: 0,
             score: -60,
+            ..EMPTY_CANDIDATE
         };
         let cand_rsn = ScanCandidate {
             bssid: bssid_b,
@@ -2058,6 +2419,7 @@ mod tests {
             ap_ie: [0u8; 128],
             ap_ie_len: 0,
             score: -60 + 500,
+            ..EMPTY_CANDIDATE
         };
         assert!(cand_rsn.score > cand_wpa.score);
     }
@@ -2082,6 +2444,7 @@ mod tests {
             ap_ie: [0u8; 128],
             ap_ie_len: 0,
             score: 0,
+            ..EMPTY_CANDIDATE
         });
 
         let mut addba_req = [0u8; 33];
@@ -2128,6 +2491,7 @@ mod tests {
             ap_ie: [0u8; 128],
             ap_ie_len: 0,
             score: 0,
+            ..EMPTY_CANDIDATE
         });
 
         let mut install = PendingKeyInstall::empty();
@@ -2186,6 +2550,7 @@ mod tests {
             ap_ie: [0u8; 128],
             ap_ie_len: 0,
             score: 0,
+            ..EMPTY_CANDIDATE
         });
         fsm.ptk = Some(tk);
         fsm.gtk[1] = Some(gtk1);
@@ -2267,6 +2632,7 @@ mod tests {
             ap_ie: [0u8; 128],
             ap_ie_len: 0,
             score: 0,
+            ..EMPTY_CANDIDATE
         });
 
         // Malformed Deauth (Protected bit set without decryption) must be ignored.
@@ -2402,17 +2768,17 @@ mod tests {
         // Channel dwell ticks up to channel 13
         let mut time = 1000;
         for _ in 1..13 {
-            time += 95;
+            time += 115;
             let _ = fsm.poll_tick(time, &mut sink);
         }
         assert_eq!(fsm.current_scan_channel, 13);
 
         // Sweep finish with 0 candidates triggers Disconnected + backoff
-        time += 95;
+        time += 115;
         let sweep_res = fsm.poll_tick(time, &mut sink);
         assert_eq!(sweep_res, Err(StaError::NoSuitableAp));
         assert_eq!(fsm.state(), StaState::Disconnected);
-        assert_eq!(fsm.backoff_ms, 1000);
+        assert_eq!(fsm.backoff_ms, 500);
     }
 
     #[test]
@@ -2473,6 +2839,7 @@ mod tests {
             ap_ie: [0u8; 128],
             ap_ie_len: 0,
             score: 0,
+            ..EMPTY_CANDIDATE
         });
 
         // Construct valid FromDS EAPOL-Key M1 frame.
@@ -2579,6 +2946,7 @@ mod tests {
             ap_ie: [0u8; 128],
             ap_ie_len: 0,
             score: 0,
+            ..EMPTY_CANDIDATE
         });
 
         let mut eth_frame = [0u8; 24];
@@ -2587,7 +2955,7 @@ mod tests {
         eth_frame[12..14].copy_from_slice(&[0x08, 0x00]);
         eth_frame[14..24].copy_from_slice(b"DHCP-DISCO");
 
-        // Fallback chain: Rate11mL -> Rate11mS -> Rate6m.
+        // Fallback chain: Rate24m -> Rate12m -> Rate6m.
         let mut sink = RetryRecordingSink::new([
             Some(StaError::Hardware(LmacError::TxTimeout)),
             Some(StaError::Hardware(LmacError::TxTimeout)),
@@ -2595,11 +2963,11 @@ mod tests {
             None,
         ]);
         fsm.transmit_eth(&eth_frame, 4_200, &mut sink)
-            .expect("Rate11mL and Rate11mS failures should retry at Rate6m");
+            .expect("Rate24m and Rate12m failures should retry at Rate6m");
 
         assert_eq!(sink.call_count, 3);
-        assert_eq!(sink.calls[0].0, WifiPhyRate::Rate11mL);
-        assert_eq!(sink.calls[1].0, WifiPhyRate::Rate11mS);
+        assert_eq!(sink.calls[0].0, WifiPhyRate::Rate24m);
+        assert_eq!(sink.calls[1].0, WifiPhyRate::Rate12m);
         assert_eq!(sink.calls[2].0, WifiPhyRate::Rate6m);
         assert_eq!(fsm.data_tx_counts(), (0, 1));
 
@@ -2623,15 +2991,15 @@ mod tests {
         assert_eq!(&plain[6..8], &[0x08, 0x00]);
         assert_eq!(&plain[8..pt_len], b"DHCP-DISCO");
 
-        // Primary Rate11mL success increments data_tx_primary_ok.
+        // Primary Rate24m success increments data_tx_primary_ok.
         let mut ok_sink = RetryRecordingSink::new([None, None, None, None]);
         fsm.transmit_eth(&eth_frame, 4_250, &mut ok_sink)
-            .expect("primary Rate11mL should succeed");
+            .expect("primary Rate24m should succeed");
         assert_eq!(ok_sink.call_count, 1);
-        assert_eq!(ok_sink.calls[0].0, WifiPhyRate::Rate11mL);
+        assert_eq!(ok_sink.calls[0].0, WifiPhyRate::Rate24m);
         assert_eq!(fsm.data_tx_counts(), (1, 1));
 
-        // TxDrainFailed on Rate11mL must not retry at Rate11mS or Rate6m.
+        // TxDrainFailed on Rate24m must not retry at Rate12m or Rate6m.
         let mut drain_sink = RetryRecordingSink::new([
             Some(StaError::Hardware(LmacError::TxDrainFailed)),
             None,
@@ -2641,27 +3009,27 @@ mod tests {
         let drain_res = fsm.transmit_eth(&eth_frame, 4_300, &mut drain_sink);
         assert_eq!(drain_res, Err(StaError::Hardware(LmacError::TxDrainFailed)));
         assert_eq!(drain_sink.call_count, 1);
-        assert_eq!(drain_sink.calls[0].0, WifiPhyRate::Rate11mL);
+        assert_eq!(drain_sink.calls[0].0, WifiPhyRate::Rate24m);
         assert_eq!(fsm.data_tx_counts(), (1, 1));
 
-        // TxDrainFailed on Rate11mS must not retry at Rate6m.
-        let mut drain11s_sink = RetryRecordingSink::new([
+        // TxDrainFailed on Rate12m must not retry at Rate6m.
+        let mut drain12m_sink = RetryRecordingSink::new([
             Some(StaError::Hardware(LmacError::TxTimeout)),
             Some(StaError::Hardware(LmacError::TxDrainFailed)),
             None,
             None,
         ]);
-        let drain11s_res = fsm.transmit_eth(&eth_frame, 4_400, &mut drain11s_sink);
+        let drain12m_res = fsm.transmit_eth(&eth_frame, 4_400, &mut drain12m_sink);
         assert_eq!(
-            drain11s_res,
+            drain12m_res,
             Err(StaError::Hardware(LmacError::TxDrainFailed))
         );
-        assert_eq!(drain11s_sink.call_count, 2);
-        assert_eq!(drain11s_sink.calls[0].0, WifiPhyRate::Rate11mL);
-        assert_eq!(drain11s_sink.calls[1].0, WifiPhyRate::Rate11mS);
+        assert_eq!(drain12m_sink.call_count, 2);
+        assert_eq!(drain12m_sink.calls[0].0, WifiPhyRate::Rate24m);
+        assert_eq!(drain12m_sink.calls[1].0, WifiPhyRate::Rate12m);
         assert_eq!(fsm.data_tx_counts(), (1, 1));
 
-        // PERF-040: LmacError::TxBusy backpressure on Rate11mL or Rate11mS must
+        // PERF-040: LmacError::TxBusy backpressure on Rate24m or Rate12m must
         // short-circuit immediately without retrying lower rates or penalizing rate_ctrl.
         let mut busy_sink = RetryRecordingSink::new([
             Some(StaError::Hardware(LmacError::TxBusy)),
@@ -2673,21 +3041,21 @@ mod tests {
         let busy_res = fsm.transmit_eth(&eth_frame, 4_500, &mut busy_sink);
         assert_eq!(busy_res, Err(StaError::Hardware(LmacError::TxBusy)));
         assert_eq!(busy_sink.call_count, 1);
-        assert_eq!(busy_sink.calls[0].0, WifiPhyRate::Rate11mL);
+        assert_eq!(busy_sink.calls[0].0, WifiPhyRate::Rate12m);
         assert_eq!(fsm.data_tx_counts(), (1, 1));
         assert_eq!(fsm.rate_controller().current_data_rate(), rate_before);
 
-        let mut busy11s_sink = RetryRecordingSink::new([
+        let mut busy12m_sink = RetryRecordingSink::new([
             Some(StaError::Hardware(LmacError::TxTimeout)),
             Some(StaError::Hardware(LmacError::TxBusy)),
             None,
             None,
         ]);
-        let busy11s_res = fsm.transmit_eth(&eth_frame, 4_600, &mut busy11s_sink);
-        assert_eq!(busy11s_res, Err(StaError::Hardware(LmacError::TxBusy)));
-        assert_eq!(busy11s_sink.call_count, 2);
-        assert_eq!(busy11s_sink.calls[0].0, WifiPhyRate::Rate11mL);
-        assert_eq!(busy11s_sink.calls[1].0, WifiPhyRate::Rate11mS);
+        let busy12m_res = fsm.transmit_eth(&eth_frame, 4_600, &mut busy12m_sink);
+        assert_eq!(busy12m_res, Err(StaError::Hardware(LmacError::TxBusy)));
+        assert_eq!(busy12m_sink.call_count, 2);
+        assert_eq!(busy12m_sink.calls[0].0, WifiPhyRate::Rate12m);
+        assert_eq!(busy12m_sink.calls[1].0, WifiPhyRate::Rate6m);
         assert_eq!(fsm.data_tx_counts(), (1, 1));
     }
 
@@ -2781,6 +3149,7 @@ mod tests {
             ap_ie: [0u8; 128],
             ap_ie_len: 0,
             score: 0,
+            ..EMPTY_CANDIDATE
         });
 
         // Short frames (< 10 bytes) are safely ignored.
@@ -2835,6 +3204,7 @@ mod tests {
             ap_ie: [0u8; 128],
             ap_ie_len: 0,
             score: 0,
+            ..EMPTY_CANDIDATE
         });
 
         let mut hdr = [0u8; 24];
@@ -2964,7 +3334,7 @@ mod tests {
             sink.calls[0],
             (
                 TxCrypto::Hardware { key_slot: 4 },
-                WifiPhyRate::Rate11mL,
+                WifiPhyRate::Rate24m,
                 0x41,
                 60
             )
@@ -2973,7 +3343,7 @@ mod tests {
             sink.calls[1],
             (
                 TxCrypto::Hardware { key_slot: 4 },
-                WifiPhyRate::Rate11mS,
+                WifiPhyRate::Rate12m,
                 0x49,
                 60
             )
@@ -3055,8 +3425,8 @@ mod tests {
         assert_eq!(
             &sink.rates[..sink.count],
             &[
-                WifiPhyRate::Rate11mL,
-                WifiPhyRate::Rate11mS,
+                WifiPhyRate::Rate24m,
+                WifiPhyRate::Rate12m,
                 WifiPhyRate::Rate6m,
             ]
         );
@@ -3064,5 +3434,408 @@ mod tests {
         assert_eq!(sink.fc1_bytes[1] & 0x08, 0x08);
         assert_eq!(sink.fc1_bytes[2] & 0x08, 0x08);
         assert_eq!(fsm.data_tx_counts(), (0, 0));
+    }
+
+    #[test]
+    fn test_gap12_beacon_miss_and_keepalive_failures() {
+        struct FailKeepaliveSink {
+            err: Option<StaError>,
+            sent: usize,
+        }
+        impl StaTxSink for FailKeepaliveSink {
+            fn send_mpdu(
+                &mut self,
+                _mpdu: &[u8],
+                _rate: WifiPhyRate,
+                _wait_ack: bool,
+                _now_ms: u64,
+            ) -> Result<(), StaError> {
+                self.sent += 1;
+                if let Some(e) = self.err {
+                    return Err(e);
+                }
+                Ok(())
+            }
+            fn on_channel_switch(&mut self, _channel: u8) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_scan_rx_policy(&mut self) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_associated_bssid(&mut self, _bssid: [u8; 6]) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn hw_random_u32(&mut self) -> Result<u32, StaError> {
+                Ok(0x1234_5678)
+            }
+        }
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0x66, 0x77, 0x88, 0x99, 0xAA];
+        let mut fsm = StaMacCore::new(sta_mac);
+        assert_eq!(fsm.beacon_miss_timeout_ms(), DEFAULT_BEACON_MISS_TIMEOUT_MS);
+        fsm.set_beacon_miss_timeout_ms(2000);
+        assert_eq!(fsm.beacon_miss_timeout_ms(), 2000);
+
+        fsm.state = StaState::Connected;
+        fsm.last_beacon_ms = 1000;
+        fsm.last_tx_or_rx_ms = 1000;
+        fsm.selected_candidate = Some(ScanCandidate {
+            bssid,
+            channel: 6,
+            rssi: -50,
+            privacy: true,
+            has_ccmp: true,
+            has_psk: true,
+            group_cipher: WPA_CIPHER_CCMP,
+            proto: WPA_PROTO_RSN,
+            ..EMPTY_CANDIDATE
+        });
+
+        let mut sink = FailKeepaliveSink { err: None, sent: 0 };
+
+        // Beacon from associated BSSID refreshes last_beacon_ms.
+        let mut bcn = [0u8; 40];
+        bcn[0] = 0x80;
+        bcn[4..10].fill(0xFF);
+        bcn[10..16].copy_from_slice(&bssid);
+        bcn[16..22].copy_from_slice(&bssid);
+        fsm.handle_rx_mpdu(&bcn, -50, 1500, &mut sink, |_| {})
+            .expect("beacon rx");
+        assert_eq!(fsm.last_beacon_ms, 1500);
+
+        // Before 2000 ms elapsed: stays Connected.
+        fsm.poll_tick(3499, &mut sink).expect("poll");
+        assert_eq!(fsm.state(), StaState::Connected);
+
+        // At 3500 ms (2000 ms since last_beacon_ms=1500): disconnects.
+        fsm.poll_tick(3500, &mut sink).expect("poll disconnect");
+        assert_eq!(fsm.state(), StaState::Disconnected);
+
+        // Keepalive failure threshold (3 consecutive non-TxBusy failures).
+        fsm.state = StaState::Connected;
+        fsm.selected_candidate = Some(ScanCandidate {
+            bssid,
+            channel: 6,
+            rssi: -50,
+            privacy: true,
+            has_ccmp: true,
+            has_psk: true,
+            group_cipher: WPA_CIPHER_CCMP,
+            proto: WPA_PROTO_RSN,
+            ..EMPTY_CANDIDATE
+        });
+        fsm.set_beacon_miss_timeout_ms(0);
+        fsm.last_tx_or_rx_ms = 10_000;
+
+        sink.err = Some(StaError::Hardware(LmacError::TxBusy));
+        fsm.poll_tick(40_000, &mut sink).expect("txbusy");
+        assert_eq!(fsm.consecutive_keepalive_failures, 0);
+        assert_eq!(fsm.state(), StaState::Connected);
+
+        sink.err = Some(StaError::Hardware(LmacError::TxTimeout));
+        fsm.poll_tick(40_000, &mut sink).expect("fail 1");
+        assert_eq!(fsm.consecutive_keepalive_failures, 1);
+        assert_eq!(fsm.state(), StaState::Connected);
+
+        fsm.poll_tick(70_000, &mut sink).expect("fail 2");
+        assert_eq!(fsm.consecutive_keepalive_failures, 2);
+        assert_eq!(fsm.state(), StaState::Connected);
+
+        fsm.poll_tick(100_000, &mut sink).expect("fail 3");
+        assert_eq!(fsm.state(), StaState::Disconnected);
+    }
+
+    #[test]
+    fn test_gap13_regulatory_scan_dual_probe_early_exit_and_mgmt_retry() {
+        assert_eq!(CountryCode::World.max_channel(), 13);
+        assert_eq!(CountryCode::Us.max_channel(), 13);
+        assert_eq!(CountryCode::Eu.max_channel(), 13);
+        assert_eq!(CountryCode::Jp.max_channel(), 14);
+        assert!(!CountryCode::World.is_passive_channel(12));
+        assert!(CountryCode::Us.is_passive_channel(12));
+        assert!(CountryCode::Us.is_passive_channel(13));
+        assert!(!CountryCode::Jp.is_passive_channel(14));
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0x66, 0x77, 0x88, 0x99, 0xAA];
+        let mut fsm = StaMacCore::new(sta_mac);
+        fsm.set_country(CountryCode::Us);
+        assert_eq!(fsm.country(), CountryCode::Us);
+        fsm.last_connected_channel = Some(6);
+
+        let mut sink = MockSink::new();
+        let cfg = StaConnectConfig::from_slices(b"FastNet", b"secret123", None, -90).expect("cfg");
+        fsm.start_connect(cfg, 1000, &mut sink).expect("start");
+        // First scanned channel is last_connected_channel (6), 1 probe sent.
+        assert_eq!(fsm.current_scan_channel, 6);
+        assert_eq!(sink.sent_frames, 1);
+
+        // At +55 ms, second probe is sent on active channel 6.
+        fsm.poll_tick(1055, &mut sink).expect("second probe");
+        assert_eq!(sink.sent_frames, 2);
+
+        // Advance to channel 12 (passive in US): no probes sent.
+        let mut t = 1000u64;
+        while fsm.current_scan_channel != 12 {
+            t += 110;
+            fsm.poll_tick(t, &mut sink).expect("advance");
+        }
+        let sent_before_passive = sink.sent_frames;
+        fsm.poll_tick(t + 55, &mut sink).expect("passive mid dwell");
+        assert_eq!(sink.sent_frames, sent_before_passive);
+
+        // Test early scan exit when candidate is found.
+        fsm.set_early_scan_exit(true);
+        let mut rsn = [0u8; 32];
+        let rsn_len = gen_wpa_ie(
+            WPA_PROTO_RSN,
+            WPA_CIPHER_CCMP,
+            WPA_CIPHER_CCMP,
+            WPA_KEY_MGMT_PSK,
+            0,
+            0,
+            &mut rsn,
+        )
+        .expect("rsn");
+        let mut bcn = [0u8; 128];
+        bcn[0] = 0x80;
+        bcn[4..10].fill(0xFF);
+        bcn[10..16].copy_from_slice(&bssid);
+        bcn[16..22].copy_from_slice(&bssid);
+        bcn[34] = 0x11;
+        let mut p = 36;
+        bcn[p] = 0;
+        bcn[p + 1] = 7;
+        bcn[p + 2..p + 9].copy_from_slice(b"FastNet");
+        p += 9;
+        bcn[p..p + 3].copy_from_slice(&[3, 1, 6]);
+        p += 3;
+        bcn[p..p + rsn_len].copy_from_slice(&rsn[..rsn_len]);
+        p += rsn_len;
+        fsm.record_scan_beacon(&bcn[..p], -45);
+        fsm.poll_tick(t + 60, &mut sink).expect("early exit");
+        assert_eq!(fsm.state(), StaState::AuthWait);
+
+        // AuthWait retransmits at +250 ms.
+        let sent_before_retry = sink.sent_frames;
+        fsm.poll_tick(t + 60 + 250, &mut sink).expect("auth retry");
+        assert_eq!(sink.sent_frames, sent_before_retry + 1);
+    }
+
+    #[test]
+    fn test_gap02_ap_rate_clamping_and_fallback_outcome() {
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0x66, 0x77, 0x88, 0x99, 0xAA];
+        let mut fsm = StaMacCore::new(sta_mac);
+        fsm.state = StaState::Connected;
+        fsm.ptk = Some([0x42u8; 16]);
+        // AP supports only 6 Mbps (bit 4) and 12 Mbps (bit 5).
+        let mask_12m = (1 << 4) | (1 << 5);
+        fsm.selected_candidate = Some(ScanCandidate {
+            bssid,
+            channel: 6,
+            rssi: -50,
+            privacy: true,
+            has_ccmp: true,
+            has_psk: true,
+            group_cipher: WPA_CIPHER_CCMP,
+            proto: WPA_PROTO_RSN,
+            supported_rates_mask: mask_12m,
+            ..EMPTY_CANDIDATE
+        });
+        assert_eq!(fsm.selected_supported_rates_mask(), mask_12m);
+
+        let mut sink = MockSink::new();
+        let mut eth = [0u8; 24];
+        eth[0..6].copy_from_slice(&[0xFF; 6]);
+        eth[6..12].copy_from_slice(&sta_mac);
+        eth[12..14].copy_from_slice(&[0x08, 0x00]);
+        fsm.transmit_eth(&eth, 1000, &mut sink).expect("tx");
+        assert_eq!(sink.last_rate, WifiPhyRate::Rate12m);
+        assert_eq!(fsm.data_tx_counts(), (1, 0));
+
+        // Fallback success increments data_tx_fallback_ok and records failure on rate_ctrl.
+        fsm.record_eth_tx_outcome(true, true, 1010);
+        assert_eq!(fsm.data_tx_counts(), (1, 1));
+    }
+
+    #[test]
+    fn test_gap01_ht_assoc_mcs_and_addba_accept() {
+        struct FrameCaptureSink {
+            last_len: usize,
+            last_buf: [u8; 256],
+            sent: usize,
+        }
+        impl StaTxSink for FrameCaptureSink {
+            fn send_mpdu(
+                &mut self,
+                mpdu: &[u8],
+                _rate: WifiPhyRate,
+                _wait_ack: bool,
+                _now_ms: u64,
+            ) -> Result<(), StaError> {
+                let n = mpdu.len().min(self.last_buf.len());
+                self.last_buf[..n].copy_from_slice(&mpdu[..n]);
+                self.last_len = n;
+                self.sent += 1;
+                Ok(())
+            }
+            fn on_channel_switch(&mut self, _channel: u8) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_scan_rx_policy(&mut self) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_associated_bssid(&mut self, _bssid: [u8; 6]) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn hw_random_u32(&mut self) -> Result<u32, StaError> {
+                Ok(0x1234_5678)
+            }
+        }
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0x66, 0x77, 0x88, 0x99, 0xAA];
+        let mut fsm = StaMacCore::new(sta_mac);
+        let mut sink = FrameCaptureSink {
+            last_len: 0,
+            last_buf: [0u8; 256],
+            sent: 0,
+        };
+
+        fsm.state = StaState::AssocWait;
+        fsm.selected_candidate = Some(ScanCandidate {
+            bssid,
+            channel: 6,
+            rssi: -45,
+            privacy: true,
+            has_ccmp: true,
+            has_psk: true,
+            group_cipher: WPA_CIPHER_CCMP,
+            proto: WPA_PROTO_RSN,
+            ht_capable: true,
+            ht_mcs_mask: 0xFF,
+            ..EMPTY_CANDIDATE
+        });
+
+        // AssocResp success enables HT MCS rates on RateController.
+        let mut assoc_resp = [0u8; 30];
+        assoc_resp[0] = 0x10; // AssocResp
+        assoc_resp[4..10].copy_from_slice(&sta_mac);
+        assoc_resp[10..16].copy_from_slice(&bssid);
+        assoc_resp[16..22].copy_from_slice(&bssid);
+        assoc_resp[26..28].copy_from_slice(&0u16.to_le_bytes()); // status = 0
+        assoc_resp[28..30].copy_from_slice(&0xC005u16.to_le_bytes()); // AID = 5
+        fsm.handle_rx_mpdu(&assoc_resp, -45, 100, &mut sink, |_| {})
+            .expect("assoc resp");
+        assert_eq!(fsm.aid(), 5);
+        assert_eq!(fsm.state(), StaState::FourWayWait);
+        assert_eq!(
+            fsm.rate_controller().current_data_rate_clamped(0x03FF),
+            WifiPhyRate::Mcs4Lgi
+        );
+
+        // Connected + HT-capable AP accepts ADDBA Request with Status 0.
+        fsm.state = StaState::Connected;
+        let mut addba_req = [0u8; 33];
+        addba_req[0] = 0xD0;
+        addba_req[4..10].copy_from_slice(&sta_mac);
+        addba_req[10..16].copy_from_slice(&bssid);
+        addba_req[16..22].copy_from_slice(&bssid);
+        addba_req[24] = 3;
+        addba_req[25] = 0;
+        addba_req[26] = 0x07;
+        addba_req[27..29].copy_from_slice(&0x1000u16.to_le_bytes());
+        fsm.handle_rx_mpdu(&addba_req, -45, 200, &mut sink, |_| {})
+            .expect("addba");
+        assert_eq!(sink.sent, 1);
+        assert_eq!(sink.last_len, 33);
+        // Status Code at bytes 27..29 == 0 (Accept)
+        assert_eq!(
+            u16::from_le_bytes([sink.last_buf[27], sink.last_buf[28]]),
+            0
+        );
+    }
+
+    #[test]
+    fn test_gap14_power_save_tim_ps_poll() {
+        struct PsPollSink {
+            last_len: usize,
+            last_buf: [u8; 32],
+            sent: usize,
+        }
+        impl StaTxSink for PsPollSink {
+            fn send_mpdu(
+                &mut self,
+                mpdu: &[u8],
+                _rate: WifiPhyRate,
+                _wait_ack: bool,
+                _now_ms: u64,
+            ) -> Result<(), StaError> {
+                let n = mpdu.len().min(self.last_buf.len());
+                self.last_buf[..n].copy_from_slice(&mpdu[..n]);
+                self.last_len = n;
+                self.sent += 1;
+                Ok(())
+            }
+            fn on_channel_switch(&mut self, _channel: u8) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_scan_rx_policy(&mut self) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_associated_bssid(&mut self, _bssid: [u8; 6]) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn hw_random_u32(&mut self) -> Result<u32, StaError> {
+                Ok(0x1234_5678)
+            }
+        }
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0x66, 0x77, 0x88, 0x99, 0xAA];
+        let mut fsm = StaMacCore::new(sta_mac);
+        assert_eq!(fsm.power_save_mode(), PowerSaveMode::None);
+        fsm.set_power_save_mode(PowerSaveMode::Minimum);
+        assert_eq!(fsm.power_save_mode(), PowerSaveMode::Minimum);
+
+        fsm.state = StaState::Connected;
+        fsm.aid = 16;
+        fsm.selected_candidate = Some(ScanCandidate {
+            bssid,
+            channel: 6,
+            rssi: -45,
+            privacy: true,
+            has_ccmp: true,
+            has_psk: true,
+            group_cipher: WPA_CIPHER_CCMP,
+            proto: WPA_PROTO_RSN,
+            ..EMPTY_CANDIDATE
+        });
+
+        let mut sink = PsPollSink {
+            last_len: 0,
+            last_buf: [0u8; 32],
+            sent: 0,
+        };
+
+        // Beacon with TIM IE (ID=5, len=5, dtim_count=1, dtim_period=3, bitmap_ctrl=2 -> N1=2, PVB=[0x01] -> AID 16 set).
+        let mut bcn = [0u8; 43];
+        bcn[0] = 0x80;
+        bcn[4..10].fill(0xFF);
+        bcn[10..16].copy_from_slice(&bssid);
+        bcn[16..22].copy_from_slice(&bssid);
+        bcn[36..43].copy_from_slice(&[5, 5, 1, 3, 2, 0x01, 0x00]);
+        fsm.handle_rx_mpdu(&bcn, -45, 500, &mut sink, |_| {})
+            .expect("bcn tim");
+        assert_eq!(sink.sent, 1);
+        assert_eq!(sink.last_len, 16);
+        assert_eq!(sink.last_buf[0], 0xA4);
+        assert_eq!(sink.last_buf[1], 0x10);
+        assert_eq!(
+            u16::from_le_bytes([sink.last_buf[2], sink.last_buf[3]]),
+            0xC010
+        );
     }
 }
