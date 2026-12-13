@@ -1,0 +1,33 @@
+{
+  "workspace": "/home/console-admin/projects/esp32-wifi-mac-rs",
+  "manifests_detected": {
+    "cargo": [
+      "/home/console-admin/projects/esp32-wifi-mac-rs/Cargo.lock",
+      "/home/console-admin/projects/esp32-wifi-mac-rs/Cargo.toml",
+      "/home/console-admin/projects/esp32-wifi-mac-rs/crates/esp-wifi-sys-esp32-seam/Cargo.toml",
+      "/home/console-admin/projects/esp32-wifi-mac-rs/crates/esp32-rf-clock/Cargo.toml",
+      "/home/console-admin/projects/esp32-wifi-mac-rs/crates/esp32-wifi-mac/Cargo.toml",
+      "/home/console-admin/projects/esp32-wifi-mac-rs/crates/esp32-wpa2/Cargo.toml"
+    ],
+    "npm": [],
+    "python": []
+  },
+  "scans": {
+    "cargo_audit": {
+      "tool": "cargo",
+      "status": "completed",
+      "findings_count": 0,
+      "exit_code": 0,
+      "stdout_preview": "{\"database\":{\"advisory-count\":1641,\"last-commit\":\"9af89d8dc6de67777f9d58b78106c8add835ea2b\",\"last-updated\":\"2026-12-11T09:57:40+01:00\"},\"lockfile\":{\"dependency-count\":119},\"settings\":{\"target_arch\":[],\"target_os\":[],\"severity\":null,\"ignore\":[],\"informational_warnings\":[\"unmaintained\",\"unsound\",\"notice\"]},\"vulnerabilities\":{\"found\":false,\"count\":0,\"list\":[]},\"warnings\":{\"unmaintained\":[{\"kind\":\"unmaintained\",\"package\":{\"name\":\"paste\",\"version\":\"1.0.15\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"checksum\":\"57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a\",\"replace\":null},\"advisory\":{\"id\":\"RUSTSEC-2024-0436\",\"package\":\"paste\",\"title\":\"paste - no longer maintained\",\"description\":\"The creator of the crate `paste` has stated in the [`README.md`](https://github.com/dtolnay/paste/blob/master/README.md) \\nthat this project is not longer maintained as well as archived the repository\\n\\n## Possible Alternative(s)\\n\\n- [`pastey`]: a fork of paste and is aimed",
+      "stderr_preview": ""
+    }
+  },
+  "total_findings": 0,
+  "scanner_errors": {},
+  "timestamp": 1797166311.5039833,
+  "scanned_at": "2026-12-13T12:51:51.503995+00:00",
+  "status": "success",
+  "manifest_hash": "36aaab5aa6bab77c6a5dfb59efab82f8665facf2d20922a19790dd25ba4e1029",
+  "manifest_hash_persisted": "/home/console-admin/projects/esp32-wifi-mac-rs/.agents/.manifest_hash",
+  "workspace_marked_scanned": true
+}
