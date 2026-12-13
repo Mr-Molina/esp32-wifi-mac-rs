@@ -23,9 +23,10 @@ use crate::frames_80211::build_probe_req;
 use crate::frames_80211::build_ps_poll;
 use crate::frames_80211::build_sae_commit_frame;
 use crate::frames_80211::build_sae_confirm_frame;
-use crate::frames_80211::eth_parts_to_80211_data_tid;
+use crate::frames_80211::eth_parts_to_80211_data_tid_with_key;
 use crate::frames_80211::eth_to_80211_data_hw_ccmp_tid;
 use crate::frames_80211::eth_to_80211_data_tid;
+use crate::frames_80211::eth_to_80211_data_tid_with_key;
 use crate::frames_80211::parse_80211_header;
 use crate::frames_80211::parse_addba_req;
 use crate::frames_80211::parse_addba_resp;
@@ -39,14 +40,14 @@ use crate::frames_80211::parse_compressed_block_ack;
 use crate::frames_80211::parse_deauth_or_disassoc;
 use crate::frames_80211::parse_delba;
 use crate::frames_80211::parse_tim_ie;
-use crate::frames_80211::rx_80211_data_decapsulate;
+use crate::frames_80211::rx_80211_data_decapsulate_with_keys;
 use crate::frames_80211::volatile_zeroize;
 use crate::frames_80211::CcmpRxMeta;
 use crate::frames_80211::EthTxHeader;
 use crate::frames_80211::FrameError;
 use crate::frames_80211::FrameType;
 use crate::frames_80211::PowerSaveMode;
-use crate::frames_80211::RxDataContext;
+use crate::frames_80211::RxDataContextWithKeys;
 use crate::frames_80211::RxDecapSlice;
 use crate::frames_80211::MAX_CCMP_PN;
 use crate::frames_80211::{
@@ -68,6 +69,7 @@ use core::fmt;
 use esp32_wpa2::crypto::hash::ct_eq;
 use esp32_wpa2::crypto::hash::sha256_vector;
 use esp32_wpa2::handshake::HandshakeError;
+use esp32_wpa2::handshake::InstalledCipherKey;
 use esp32_wpa2::handshake::RxEapolAction;
 use esp32_wpa2::handshake::TxDoneAction;
 use esp32_wpa2::handshake::WpaStaStateMachine;
@@ -535,14 +537,14 @@ pub struct StaMacCore {
     pmk_cache_passphrase_len: usize,
     assoc_ie: [u8; 128],
     assoc_ie_len: usize,
-    ptk: Option<[u8; 16]>,
+    ptk: Option<InstalledCipherKey>,
     ptk_tx_pn: u64,
     unicast_rx_pn_qos: [u64; 16],
     unicast_rx_replay_qos: [CcmpReplayWindow64; 16],
     unicast_rx_pn_non_qos: u64,
     rx_ba: RxBaSession<8>,
     tx_ba: TxBaSession<8>,
-    gtk: [Option<[u8; 16]>; 4],
+    gtk: [Option<InstalledCipherKey>; 4],
     gtk_rx_pn: [u64; 4],
     active_gtk_id: Option<u8>,
     tx_buf: [u8; 1600],
@@ -713,7 +715,7 @@ impl StaMacCore {
             core::ptr::addr_of_mut!((*ptr).unicast_rx_pn_non_qos).write(0);
             core::ptr::addr_of_mut!((*ptr).rx_ba).write(RxBaSession::new());
             TxBaSession::init_in_place(core::ptr::addr_of_mut!((*ptr).tx_ba));
-            core::ptr::addr_of_mut!((*ptr).gtk).write([None; 4]);
+            core::ptr::addr_of_mut!((*ptr).gtk).write([const { None }; 4]);
             core::ptr::addr_of_mut!((*ptr).gtk_rx_pn).write([0u64; 4]);
             core::ptr::addr_of_mut!((*ptr).active_gtk_id).write(None);
             core::ptr::addr_of_mut!((*ptr).tx_buf)
@@ -721,7 +723,7 @@ impl StaMacCore {
                 .write_bytes(0, 1600);
             core::ptr::addr_of_mut!((*ptr).data_tx_primary_ok).write(0);
             core::ptr::addr_of_mut!((*ptr).data_tx_fallback_ok).write(0);
-            core::ptr::addr_of_mut!((*ptr).use_hw_ccmp_tx).write(false);
+            core::ptr::addr_of_mut!((*ptr).use_hw_ccmp_tx).write(true);
             core::ptr::addr_of_mut!((*ptr).last_beacon_ms).write(0);
             core::ptr::addr_of_mut!((*ptr).beacon_miss_timeout_ms)
                 .write(DEFAULT_BEACON_MISS_TIMEOUT_MS);
@@ -792,13 +794,13 @@ impl StaMacCore {
             unicast_rx_pn_non_qos: 0,
             rx_ba: RxBaSession::new(),
             tx_ba: TxBaSession::new(),
-            gtk: [None; 4],
+            gtk: [const { None }; 4],
             gtk_rx_pn: [0u64; 4],
             active_gtk_id: None,
             tx_buf: [0u8; 1600],
             data_tx_primary_ok: 0,
             data_tx_fallback_ok: 0,
-            use_hw_ccmp_tx: false,
+            use_hw_ccmp_tx: true,
             last_beacon_ms: 0,
             beacon_miss_timeout_ms: DEFAULT_BEACON_MISS_TIMEOUT_MS,
             consecutive_keepalive_failures: 0,
@@ -916,7 +918,7 @@ impl StaMacCore {
 
     /// Enables or disables hardware CCMP encryption for STA data frame TX.
     ///
-    /// Defaults to `false` (`TxCrypto::SoftwareBypass`).
+    /// Defaults to `true` (`TxCrypto::Hardware { key_slot: 4 }`).
     pub fn set_hw_ccmp_tx(&mut self, enabled: bool) {
         self.use_hw_ccmp_tx = enabled;
     }
@@ -1518,7 +1520,7 @@ impl StaMacCore {
 
     fn encode_eth_mpdu_into(
         use_hw_ccmp_tx: bool,
-        ptk: Option<&[u8; 16]>,
+        ptk: Option<&InstalledCipherKey>,
         sta_mac: &[u8; 6],
         (bssid, pn, seq): ([u8; 6], u64, u16),
         tid: u8,
@@ -1532,13 +1534,13 @@ impl StaMacCore {
                         out_mpdu, eth_frame, &bssid, sta_mac, seq, tid, 0, pn,
                     )?
                 } else {
-                    eth_to_80211_data_tid(
+                    eth_to_80211_data_tid_with_key(
                         out_mpdu,
                         eth_frame,
                         bssid,
                         seq,
                         tid,
-                        Some((tk, 0u8, pn)),
+                        Some((tk.expanded(), 0u8, pn)),
                     )?
                 }
             }
@@ -2277,11 +2279,13 @@ impl StaMacCore {
                             if self.state == StaState::Connected && self.pmf_active() {
                                 if parsed.addr1 == self.sta_mac {
                                     // Unicast Deauth/Disassoc under PMF MUST be CCMP-protected.
-                                    if let Some(ptk) = self.ptk {
+                                    if let Some(ref ptk) = self.ptk {
                                         let mut plain = [0u8; 64];
-                                        if let Ok((plen, pn)) =
-                                            decrypt_protected_mgmt_ccmp(&ptk, raw_mpdu, &mut plain)
-                                        {
+                                        if let Ok((plen, pn)) = decrypt_protected_mgmt_ccmp(
+                                            ptk.as_bytes(),
+                                            raw_mpdu,
+                                            &mut plain,
+                                        ) {
                                             if plen >= 2 && pn > self.mgmt_rx_pn {
                                                 self.mgmt_rx_pn = pn;
                                                 self.handle_disconnection(now_ms, sink)?;
@@ -2315,10 +2319,10 @@ impl StaMacCore {
             // Action/ADDBA Request, DELBA, or SA Query is unicast-only and valid only when Connected.
             13 if self.state == StaState::Connected && parsed.addr1 == self.sta_mac => {
                 if parsed.is_protected {
-                    if let Some(ptk) = self.ptk {
+                    if let Some(ref ptk) = self.ptk {
                         let mut plain = [0u8; 128];
                         if let Ok((plen, pn)) =
-                            decrypt_protected_mgmt_ccmp(&ptk, raw_mpdu, &mut plain)
+                            decrypt_protected_mgmt_ccmp(ptk.as_bytes(), raw_mpdu, &mut plain)
                         {
                             if pn > self.mgmt_rx_pn {
                                 self.mgmt_rx_pn = pn;
@@ -2608,25 +2612,25 @@ impl StaMacCore {
             let wire_key_id = (parsed.payload[3] >> 6) & 0x03;
             self.gtk[usize::from(wire_key_id)]
                 .as_ref()
-                .map(|k| (wire_key_id, k))
+                .map(|k| (wire_key_id, k.expanded()))
         } else {
             match self.active_gtk_id {
                 Some(id) => self.gtk[usize::from(id & 0x03)]
                     .as_ref()
-                    .map(|k| (id & 0x03, k)),
+                    .map(|k| (id & 0x03, k.expanded())),
                 None => None,
             }
         };
 
-        let ctx = RxDataContext {
-            ptk: self.ptk.as_ref(),
+        let ctx = RxDataContextWithKeys {
+            ptk: self.ptk.as_ref().map(|k| k.expanded()),
             gtk: gtk_arg,
             expected_bssid: &bssid,
             sta_mac: &self.sta_mac,
             bss_protected: self.active_key_mgmt != WPA_KEY_MGMT_NONE,
             hw_ccmp_decrypted,
         };
-        let decap = rx_80211_data_decapsulate(raw_mpdu, &mut self.tx_buf, &ctx)?;
+        let decap = rx_80211_data_decapsulate_with_keys(raw_mpdu, &mut self.tx_buf, &ctx)?;
 
         let ccmp_meta = match &decap {
             RxDecapSlice::Ethernet { ccmp, .. } | RxDecapSlice::Eapol { ccmp, .. } => *ccmp,
@@ -2805,10 +2809,10 @@ impl StaMacCore {
                     None
                 };
                 let tx_key = match (&self.ptk, tx_pn) {
-                    (Some(ref tk), Some(pn)) => Some((tk, 0u8, pn)),
+                    (Some(ref tk), Some(pn)) => Some((tk.expanded(), 0u8, pn)),
                     _ => None,
                 };
-                let mpdu_len = eth_parts_to_80211_data_tid(
+                let mpdu_len = eth_parts_to_80211_data_tid_with_key(
                     &mut self.tx_buf,
                     EthTxHeader {
                         da: bssid,
@@ -2877,14 +2881,11 @@ impl StaMacCore {
                     // KRACK guard (CVE-2017-13077): never reset TX/RX PNs when
                     // reinstalling an identical PTK.
                     let same_ptk = match self.ptk {
-                        Some(ref existing) => ct_eq(existing, &tk),
+                        Some(ref existing) => existing.ct_eq_raw(&tk),
                         None => false,
                     };
                     if !same_ptk {
-                        if let Some(ref mut old) = self.ptk {
-                            volatile_zeroize(old);
-                        }
-                        self.ptk = Some(tk);
+                        self.ptk = Some(InstalledCipherKey::new(&tk));
                         self.ptk_tx_pn = 0;
                         self.unicast_rx_pn_qos.fill(0);
                         self.unicast_rx_replay_qos.fill(CcmpReplayWindow64::new());
@@ -2906,14 +2907,11 @@ impl StaMacCore {
                     // KRACK guard (CVE-2017-13078): preserve GTK RX PN on
                     // identical GTK reinstall; seed new GTK PN from Key RSC.
                     let same_gtk = match self.gtk[idx] {
-                        Some(ref existing) => ct_eq(existing, &gtk_key),
+                        Some(ref existing) => existing.ct_eq_raw(&gtk_key),
                         None => false,
                     };
                     if !same_gtk {
-                        if let Some(ref mut old) = self.gtk[idx] {
-                            volatile_zeroize(old);
-                        }
-                        self.gtk[idx] = Some(gtk_key);
+                        self.gtk[idx] = Some(InstalledCipherKey::new(&gtk_key));
                         self.gtk_rx_pn[idx] = rsc_to_pn(install.gtk_rsc);
                         self.frag_reasm.on_rekey();
                     }
@@ -3074,9 +3072,6 @@ impl StaMacCore {
         self.sae = None;
         self.owe = None;
         self.sae_commit_cached = None;
-        if let Some(ref mut k) = self.ptk {
-            volatile_zeroize(k);
-        }
         self.ptk = None;
         self.ptk_tx_pn = 0;
         self.unicast_rx_pn_qos.fill(0);
@@ -3085,9 +3080,6 @@ impl StaMacCore {
         self.rx_ba.reset();
         self.tx_ba.stop();
         for slot in &mut self.gtk {
-            if let Some(ref mut k) = slot {
-                volatile_zeroize(k);
-            }
             *slot = None;
         }
         self.gtk_rx_pn.fill(0);
@@ -3116,9 +3108,10 @@ impl StaMacCore {
         now_ms: u64,
         sink: &mut dyn StaTxSink,
     ) -> Result<(), StaError> {
-        let Some(ptk) = self.ptk else {
+        let Some(ref ptk) = self.ptk else {
             return Ok(());
         };
+        let ptk_bytes = *ptk.as_bytes();
         let pn = self.ptk_tx_pn.saturating_add(1);
         if pn > MAX_CCMP_PN {
             return Err(StaError::InvalidConfig);
@@ -3130,7 +3123,7 @@ impl StaMacCore {
         let mut hdr = [0u8; 24];
         hdr.copy_from_slice(&plain[..24]);
         let enc_len =
-            encrypt_protected_mgmt_ccmp(&ptk, pn, &hdr, &plain[24..plen], &mut self.tx_buf)?;
+            encrypt_protected_mgmt_ccmp(&ptk_bytes, pn, &hdr, &plain[24..plen], &mut self.tx_buf)?;
         sink.send_mpdu(
             &self.tx_buf[..enc_len],
             self.rate_ctrl.mgmt_rate(),
@@ -3155,8 +3148,8 @@ impl StaMacCore {
     #[cfg(test)]
     pub(crate) fn force_open_connected_for_test(&mut self, bssid: [u8; 6]) {
         self.state = StaState::Connected;
-        self.ptk = Some([0xBB; 16]);
-        self.gtk[1] = Some([0xAA; 16]);
+        self.ptk = Some(InstalledCipherKey::new(&[0xBB; 16]));
+        self.gtk[1] = Some(InstalledCipherKey::new(&[0xAA; 16]));
         self.active_gtk_id = Some(1);
         self.selected_candidate = Some(ScanCandidate {
             bssid,
@@ -3527,9 +3520,9 @@ mod tests {
             score: 0,
             ..EMPTY_CANDIDATE
         });
-        fsm.ptk = Some(tk);
-        fsm.gtk[1] = Some(gtk1);
-        fsm.gtk[2] = Some(gtk2);
+        fsm.ptk = Some(InstalledCipherKey::new(&tk));
+        fsm.gtk[1] = Some(InstalledCipherKey::new(&gtk1));
+        fsm.gtk[2] = Some(InstalledCipherKey::new(&gtk2));
         fsm.active_gtk_id = Some(2);
 
         let pt = [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00, 0xDE, 0xAD];
@@ -3907,8 +3900,9 @@ mod tests {
         let tk = [0x42u8; 16];
 
         let mut fsm = StaMacCore::new(sta_mac);
+        fsm.set_hw_ccmp_tx(false);
         fsm.state = StaState::Connected;
-        fsm.ptk = Some(tk);
+        fsm.ptk = Some(InstalledCipherKey::new(&tk));
         fsm.selected_candidate = Some(ScanCandidate {
             bssid,
             channel: 6,
@@ -4165,7 +4159,7 @@ mod tests {
         let mut fsm = StaMacCore::new(sta_mac);
         let mut sink = MockSink::new();
         fsm.state = StaState::Connected;
-        fsm.ptk = Some(tk);
+        fsm.ptk = Some(InstalledCipherKey::new(&tk));
         fsm.last_tx_or_rx_ms = 100;
         fsm.selected_candidate = Some(ScanCandidate {
             bssid,
@@ -4264,9 +4258,11 @@ mod tests {
         let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
         let bssid = [0x02, 0x66, 0x77, 0x88, 0x99, 0xAA];
         let mut fsm = StaMacCore::new(sta_mac);
+        assert!(fsm.hw_ccmp_tx());
+        fsm.set_hw_ccmp_tx(false);
         assert!(!fsm.hw_ccmp_tx());
         fsm.state = StaState::Connected;
-        fsm.ptk = Some([0x55u8; 16]);
+        fsm.ptk = Some(InstalledCipherKey::new(&[0x55u8; 16]));
         fsm.selected_candidate = Some(ScanCandidate {
             bssid,
             channel: 1,
@@ -4370,7 +4366,7 @@ mod tests {
         let bssid = [0x02, 0x66, 0x77, 0x88, 0x99, 0xAA];
         let mut fsm = StaMacCore::new(sta_mac);
         fsm.state = StaState::Connected;
-        fsm.ptk = Some([0x42u8; 16]);
+        fsm.ptk = Some(InstalledCipherKey::new(&[0x42u8; 16]));
         fsm.selected_candidate = Some(ScanCandidate {
             bssid,
             channel: 6,
@@ -4604,7 +4600,7 @@ mod tests {
         let bssid = [0x02, 0x66, 0x77, 0x88, 0x99, 0xAA];
         let mut fsm = StaMacCore::new(sta_mac);
         fsm.state = StaState::Connected;
-        fsm.ptk = Some([0x42u8; 16]);
+        fsm.ptk = Some(InstalledCipherKey::new(&[0x42u8; 16]));
         // AP supports only 6 Mbps (bit 4) and 12 Mbps (bit 5).
         let mask_12m = (1 << 4) | (1 << 5);
         fsm.selected_candidate = Some(ScanCandidate {

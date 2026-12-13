@@ -391,6 +391,7 @@ fn e2e_ap_sta_wpa2_ccmp_and_smoltcp_lifecycle() {
     assert_eq!(addba_resp[25], 0x01);
     assert_eq!(u16::from_le_bytes([addba_resp[27], addba_resp[28]]), 37);
 
+    driver.set_hw_ccmp_tx(false);
     let tx_token = driver
         .transmit(Instant::from_millis(now as i64))
         .expect("TxToken available while connected");

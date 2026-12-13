@@ -652,6 +652,16 @@ pub(crate) struct ApDriverTxSink<'a, B: WifiMmioBus> {
 impl<'a, B: WifiMmioBus> ApTxSink for ApDriverTxSink<'a, B> {
     fn send_mpdu(&mut self, mpdu: &[u8], rate: WifiPhyRate, wait_ack: bool) -> Result<(), ApError> {
         let tx_crypto = crate::lmac_mmio::default_tx_crypto(mpdu);
+        self.send_mpdu_with_crypto(mpdu, rate, wait_ack, tx_crypto)
+    }
+
+    fn send_mpdu_with_crypto(
+        &mut self,
+        mpdu: &[u8],
+        rate: WifiPhyRate,
+        wait_ack: bool,
+        tx_crypto: TxCrypto,
+    ) -> Result<(), ApError> {
         // JUSTIFICATION: `ApDriverTxSink` is only created on an initialized
         // `WifiController` / `Esp32StaWifiDriver`, whose `init` / `init_pinned`
         // contract guarantees `self.tx_slot` remains pinned in place until `shutdown()`.
@@ -668,6 +678,24 @@ impl<'a, B: WifiMmioBus> ApTxSink for ApDriverTxSink<'a, B> {
             )
         }
         .map_err(map_slot_tx_err_to_ap)
+    }
+
+    fn on_install_ccmp_key(
+        &mut self,
+        slot: u8,
+        key_idx: u8,
+        peer_mac: Option<[u8; 6]>,
+        key: &[u8; 16],
+    ) -> Result<(), ApError> {
+        self.lmac
+            .install_vif_ccmp_key(crate::lmac_mmio::VifId::Ap, slot, peer_mac, key_idx, key);
+        Ok(())
+    }
+
+    fn on_clear_ccmp_slot(&mut self, slot: u8) -> Result<(), ApError> {
+        self.lmac
+            .clear_vif_ccmp_slot(crate::lmac_mmio::VifId::Ap, slot);
+        Ok(())
     }
 }
 
@@ -3898,6 +3926,7 @@ mod tests {
 
         // 1. Full 1514-byte MTU encrypted STA TX via Device::transmit stages and
         // builds MPDU directly into tx_slot without smol_tx_buf.
+        drv.set_hw_ccmp_tx(false);
         let tx_tok = drv.transmit(Instant::from_millis(10)).expect("tx token");
         tx_tok.consume(1514, |buf| {
             buf[0..6].copy_from_slice(&sa);
@@ -4319,6 +4348,7 @@ mod tests {
 
         now_ms += 10;
         drv.poll(now_ms).expect("sync now_ms before tx");
+        drv.set_hw_ccmp_tx(false);
         let tx_tok = drv
             .transmit(Instant::from_millis(now_ms as i64))
             .expect("tx token");
@@ -4508,6 +4538,7 @@ mod tests {
 
         now_ms += 10;
         drv.poll(now_ms).expect("poll sync");
+        drv.set_hw_ccmp_tx(false);
         let tx_tok = drv
             .transmit(Instant::from_millis(now_ms as i64))
             .expect("tx token");
@@ -4553,7 +4584,9 @@ mod tests {
         // SAFETY: `driver` stays pinned on the heap until drop.
         let drv = unsafe { driver.as_mut().get_unchecked_mut() };
 
-        // Default remains SoftwareBypass (`hw_ccmp_tx() == false`).
+        // Default is Hardware CCMP (`hw_ccmp_tx() == true`).
+        assert!(drv.hw_ccmp_tx());
+        drv.set_hw_ccmp_tx(false);
         assert!(!drv.hw_ccmp_tx());
 
         let mut now_ms = 1_000u64;

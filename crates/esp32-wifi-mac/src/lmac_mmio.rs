@@ -1768,6 +1768,29 @@ impl<B: WifiMmioBus> LmacHal<B> {
         self.bus.mem_barrier();
     }
 
+    /// Clears a single hardware CCMP key slot belonging to `vif`.
+    pub fn clear_vif_ccmp_slot(&mut self, vif: VifId, slot: u8) {
+        let valid_slot = match vif {
+            VifId::Sta => matches!(slot, 0..=1 | 4),
+            VifId::Ap => matches!(slot, 2..=3 | 5..=19),
+        };
+        if !valid_slot || usize::from(slot) >= regs::KEY_SLOT_COUNT {
+            return;
+        }
+        let slot_mask = self.bus.read_reg(regs::HW_CRYPTO_DISABLE_END);
+        self.bus.write_reg(
+            regs::HW_CRYPTO_DISABLE_END,
+            slot_mask & !(1u32 << u32::from(slot)),
+        );
+        let slot_base = regs::KEY_TABLE_BASE_REG + u32::from(slot) * regs::KEY_SLOT_STRIDE;
+        let mut word_idx = 0u32;
+        while word_idx < 10 {
+            self.bus.write_reg(slot_base + word_idx * 4, 0);
+            word_idx += 1;
+        }
+        self.bus.mem_barrier();
+    }
+
     /// Clears hardware CCMP key slots belonging to `vif`:
     /// - [`VifId::Sta`]: slots `0..=1` and `4`
     /// - [`VifId::Ap`]: slots `2..=3` and `5..=19`

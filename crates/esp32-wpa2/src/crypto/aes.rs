@@ -205,8 +205,20 @@ fn encrypt_block_rounds(round_keys: &[u32], rounds: usize, block: &[u8; 16], out
 }
 
 /// AES-128 expanded key schedule.
+#[derive(Clone)]
 pub struct Aes128Key {
     round_keys: [u32; 44],
+}
+
+#[cfg(debug_assertions)]
+static AES128_KEY_EXPANSIONS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Returns the cumulative number of [`Aes128Key::new`] expansions in debug builds.
+#[cfg(debug_assertions)]
+#[must_use]
+pub fn aes128_key_expansion_count() -> usize {
+    AES128_KEY_EXPANSIONS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 impl Drop for Aes128Key {
@@ -218,6 +230,8 @@ impl Drop for Aes128Key {
 impl Aes128Key {
     /// Expands a 128-bit key into round keys.
     pub fn new(key: &[u8; 16]) -> Self {
+        #[cfg(debug_assertions)]
+        AES128_KEY_EXPANSIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let mut w = [0u32; 44];
         for i in 0..4 {
             w[i] = u32::from_be_bytes([key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]]);

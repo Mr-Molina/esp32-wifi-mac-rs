@@ -17,6 +17,7 @@ pub mod crypto;
 pub mod gcmp;
 #[deny(unsafe_code)]
 pub mod handshake;
+pub mod hw_accel;
 #[deny(unsafe_code)]
 pub mod ie;
 #[deny(unsafe_code)]

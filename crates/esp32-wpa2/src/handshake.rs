@@ -1,6 +1,6 @@
 //! Pure-Rust STA WPA2 4-Way & Group Key Handshake State Machine.
 
-use crate::crypto::aes::{aes_unwrap, omac1_aes_128, omac1_aes_128_vector};
+use crate::crypto::aes::{aes_unwrap, omac1_aes_128, omac1_aes_128_vector, Aes128Key};
 use crate::crypto::ccm::rc4_skip_checked;
 use crate::crypto::hash::{
     ct_eq, hmac_md5_vector, hmac_sha1_vector, hmac_sha256_vector, zeroize_bytes,
@@ -30,6 +30,57 @@ impl<const N: usize> ZeroizeBuf<N> {
 impl<const N: usize> Drop for ZeroizeBuf<N> {
     fn drop(&mut self) {
         zeroize_bytes(&mut self.0);
+    }
+}
+
+/// Pre-expanded CCMP-128 cipher key with cached AES-128 round-key schedule
+/// to avoid per-packet [`Aes128Key::new`] key expansion in software fallback paths.
+#[derive(Clone)]
+pub struct InstalledCipherKey {
+    raw: [u8; 16],
+    expanded: Aes128Key,
+}
+
+impl InstalledCipherKey {
+    /// Expands `raw` once and stores both the raw 128-bit key and its schedule.
+    #[must_use]
+    pub fn new(raw: &[u8; 16]) -> Self {
+        Self {
+            raw: *raw,
+            expanded: Aes128Key::new(raw),
+        }
+    }
+
+    /// Returns the raw 16-byte CCMP key.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.raw
+    }
+
+    /// Returns the pre-expanded AES-128 key schedule.
+    #[must_use]
+    pub const fn expanded(&self) -> &Aes128Key {
+        &self.expanded
+    }
+
+    /// Constant-time comparison against a raw 16-byte key.
+    #[must_use]
+    pub fn ct_eq_raw(&self, other: &[u8; 16]) -> bool {
+        ct_eq(&self.raw, other)
+    }
+}
+
+impl Drop for InstalledCipherKey {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.raw);
+    }
+}
+
+impl core::fmt::Debug for InstalledCipherKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("InstalledCipherKey")
+            .field("raw", &"[REDACTED]")
+            .finish()
     }
 }
 
