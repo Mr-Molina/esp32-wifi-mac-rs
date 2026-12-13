@@ -189,6 +189,8 @@ pub struct BeaconInfo<'a> {
     pub ht_sgi_40: bool,
     /// Secondary channel offset from HT Operation IE (Tag 61).
     pub ht_sec_offset: crate::phy_bridge::HtSecondaryOffset,
+    /// True if the AP advertises Espressif Long Range (`WIFI_PROTOCOL_LR`) Vendor IE.
+    pub lr_capable: bool,
 }
 
 /// Action frame category and kind.
@@ -435,6 +437,7 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
     let mut ht_40mhz = false;
     let mut ht_sgi_40 = false;
     let mut ht_sec_offset = crate::phy_bridge::HtSecondaryOffset::None;
+    let mut lr_capable = false;
 
     let mut pos = body_off + 12;
     while pos < mpdu.len() {
@@ -513,6 +516,13 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
             221 if len >= 4 && elem[2..6] == [0x00, 0x50, 0xF2, 0x01] && wpa_ie.is_none() => {
                 wpa_ie = Some(elem);
             }
+            221 if len >= 5 => {
+                if let Some(mode) = crate::amsdu_frag::parse_espressif_lr_ie(&elem[2..2 + len]) {
+                    if mode.has_lr() {
+                        lr_capable = true;
+                    }
+                }
+            }
             _ => {}
         }
         pos += total;
@@ -558,6 +568,7 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
         ht_40mhz,
         ht_sgi_40,
         ht_sec_offset,
+        lr_capable,
     })
 }
 

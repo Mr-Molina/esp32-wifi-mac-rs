@@ -26,6 +26,10 @@ use esp32_wpa2::ie::{gen_wpa_ie, WPA_CIPHER_CCMP, WPA_KEY_MGMT_PSK, WPA_PROTO_RS
 use esp32_wpa2::kdf::{pbkdf2_hmac_sha1, wpa_pmk_to_ptk, Ptk};
 
 use crate::ampdu_tx::TxBaSession;
+use crate::amsdu_frag::build_espressif_lr_ie;
+use crate::amsdu_frag::DupCache;
+use crate::amsdu_frag::FragReassembler;
+use crate::amsdu_frag::WifiProtocolMode;
 use crate::ba_reorder::BaInsertResult;
 use crate::ba_reorder::CcmpReplayWindow64;
 use crate::ba_reorder::RxBaSession;
@@ -340,6 +344,9 @@ pub struct ApMacCore {
     rx_ba_peer: Option<[u8; 6]>,
     tx_ba: TxBaSession<8>,
     tx_ba_peer: Option<[u8; 6]>,
+    dup_cache: DupCache<32>,
+    frag_reasm: FragReassembler<4>,
+    protocol_mode: WifiProtocolMode,
 }
 
 impl Drop for ApMacCore {
@@ -417,6 +424,9 @@ impl ApMacCore {
                 rx_ba_peer: _,
                 tx_ba: _,
                 tx_ba_peer: _,
+                dup_cache: _,
+                frag_reasm: _,
+                protocol_mode: _,
             } = s;
         };
         // JUSTIFICATION: Initializing `ApMacCore` directly inside a
@@ -444,6 +454,9 @@ impl ApMacCore {
             core::ptr::addr_of_mut!((*ptr).rx_ba_peer).write(None);
             TxBaSession::init_in_place(core::ptr::addr_of_mut!((*ptr).tx_ba));
             core::ptr::addr_of_mut!((*ptr).tx_ba_peer).write(None);
+            core::ptr::addr_of_mut!((*ptr).dup_cache).write(DupCache::new());
+            FragReassembler::init_in_place(core::ptr::addr_of_mut!((*ptr).frag_reasm));
+            core::ptr::addr_of_mut!((*ptr).protocol_mode).write(WifiProtocolMode::BGN);
             Ok(slot.assume_init_mut())
         }
     }
@@ -473,7 +486,21 @@ impl ApMacCore {
             rx_ba_peer: None,
             tx_ba: TxBaSession::new(),
             tx_ba_peer: None,
+            dup_cache: DupCache::new(),
+            frag_reasm: FragReassembler::new(),
+            protocol_mode: WifiProtocolMode::BGN,
         })
+    }
+
+    /// Configures the active [`WifiProtocolMode`] (`B | G | N | LR`).
+    pub fn set_protocol_mode(&mut self, mode: WifiProtocolMode) {
+        self.protocol_mode = mode;
+    }
+
+    /// Returns the active [`WifiProtocolMode`].
+    #[must_use]
+    pub const fn protocol_mode(&self) -> WifiProtocolMode {
+        self.protocol_mode
     }
 
     /// Returns the immutable SoftAP configuration.
@@ -541,9 +568,16 @@ impl ApMacCore {
                 HtSecondaryOffset::Below
             };
             if let Some(rsn_end) = self.append_rsn_ie_if_wpa2(34, &mut buf, base_len) {
-                if let Ok(len) =
+                if let Ok(mut len) =
                     append_ht_wmm_ies(&mut buf, rsn_end, self.config.channel, true, sec_offset)
                 {
+                    if self.protocol_mode.has_lr() {
+                        if let Ok(lr_len) =
+                            build_espressif_lr_ie(&mut buf[len..], self.protocol_mode)
+                        {
+                            len += lr_len;
+                        }
+                    }
                     match sink.send_mpdu(&buf[..len], WifiPhyRate::Rate1mL, false) {
                         Ok(()) => {
                             self.stats.beacons_ok = self.stats.beacons_ok.saturating_add(1);
@@ -577,6 +611,28 @@ impl ApMacCore {
         // Reject frames originating from our own MAC or a multicast/broadcast TA.
         if parsed.addr2 == self.config.ap_mac || (parsed.addr2[0] & 0x01) != 0 {
             return None;
+        }
+
+        if (parsed.addr1[0] & 0x01) == 0
+            && matches!(parsed.frame_type, FrameType::Mgmt | FrameType::Data)
+        {
+            let is_retry = (raw_mpdu[1] & 0x08) != 0;
+            let tid_or_nonqos = if parsed.frame_type == FrameType::Data
+                && parsed.subtype == 0x08
+                && raw_mpdu.len() >= 26
+            {
+                raw_mpdu[24] & 0x0F
+            } else {
+                0xFF
+            };
+            if self.dup_cache.check_and_insert(
+                parsed.addr2,
+                tid_or_nonqos,
+                parsed.seq_ctrl,
+                is_retry,
+            ) {
+                return None;
+            }
         }
 
         match parsed.frame_type {
@@ -913,9 +969,16 @@ impl ApMacCore {
                 HtSecondaryOffset::Below
             };
             if let Some(rsn_end) = self.append_rsn_ie_if_wpa2(34, &mut buf, base_len) {
-                if let Ok(len) =
+                if let Ok(mut len) =
                     append_ht_wmm_ies(&mut buf, rsn_end, self.config.channel, true, sec_offset)
                 {
+                    if self.protocol_mode.has_lr() {
+                        if let Ok(lr_len) =
+                            build_espressif_lr_ie(&mut buf[len..], self.protocol_mode)
+                        {
+                            len += lr_len;
+                        }
+                    }
                     match sink.send_mpdu(&buf[..len], WifiPhyRate::Rate1mL, false) {
                         Ok(()) => {
                             self.stats.probe_resp_ok = self.stats.probe_resp_ok.saturating_add(1);

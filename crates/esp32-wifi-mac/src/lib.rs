@@ -4,6 +4,7 @@
 #![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
 
 pub mod ampdu_tx;
+pub mod amsdu_frag;
 pub mod ap_fsm;
 pub mod ba_reorder;
 pub mod chip_hal;
@@ -25,6 +26,19 @@ pub use crate::ampdu_tx::ampdu_delimiter_crc8;
 pub use crate::ampdu_tx::build_ampdu_delimiter;
 pub use crate::ampdu_tx::AmpduTxError;
 pub use crate::ampdu_tx::TxBaSession;
+
+pub use crate::amsdu_frag::build_espressif_lr_ie;
+pub use crate::amsdu_frag::deaggregate_amsdu;
+pub use crate::amsdu_frag::fragment_mpdu;
+pub use crate::amsdu_frag::parse_espressif_lr_ie;
+pub use crate::amsdu_frag::AmsduError;
+pub use crate::amsdu_frag::DupCache;
+pub use crate::amsdu_frag::FragError;
+pub use crate::amsdu_frag::FragReassembler;
+pub use crate::amsdu_frag::WifiProtocolMode;
+pub use crate::amsdu_frag::ESPRESSIF_LR_IE_TYPE;
+pub use crate::amsdu_frag::ESPRESSIF_OUI;
+pub use crate::amsdu_frag::LR_PHY_RATE_CODES;
 
 pub use crate::ap_fsm::ApConfig;
 pub use crate::ap_fsm::ApError;

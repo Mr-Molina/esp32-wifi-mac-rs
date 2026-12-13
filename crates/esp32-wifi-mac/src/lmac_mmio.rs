@@ -6,6 +6,7 @@
 //! initialization, BSSID filtering, interrupt handling, conditioned hardware
 //! RNG, and TX sequencing.
 
+use crate::amsdu_frag::WifiProtocolMode;
 use crate::dma_ring::DmaRingError;
 use crate::dma_ring::WifiTxSlot;
 use crate::regs;
@@ -992,6 +993,7 @@ pub struct LmacHal<B: WifiMmioBus> {
     multicast_filter: MulticastFilterTable,
     tbtt_target_tsf_us: Option<u64>,
     ht40_enabled: bool,
+    protocol_mode: WifiProtocolMode,
 }
 
 impl<B: WifiMmioBus> LmacHal<B> {
@@ -1009,6 +1011,7 @@ impl<B: WifiMmioBus> LmacHal<B> {
             multicast_filter: MulticastFilterTable::new(),
             tbtt_target_tsf_us: None,
             ht40_enabled: false,
+            protocol_mode: WifiProtocolMode::BGN,
         }
     }
 
@@ -1023,6 +1026,28 @@ impl<B: WifiMmioBus> LmacHal<B> {
     #[must_use]
     pub const fn is_ht40(&self) -> bool {
         self.ht40_enabled
+    }
+
+    /// Configures the active IEEE 802.11 / Espressif protocol mode (`B | G | N | LR`).
+    pub fn set_protocol_mode(&mut self, mode: WifiProtocolMode) {
+        self.protocol_mode = mode;
+        if mode.has_lr() {
+            self.enable_low_rate();
+        }
+    }
+
+    /// Returns the active [`WifiProtocolMode`].
+    #[inline]
+    #[must_use]
+    pub const fn protocol_mode(&self) -> WifiProtocolMode {
+        self.protocol_mode
+    }
+
+    /// Returns `true` if `rate` is an active Espressif LR PHY rate (`0x18..=0x1F`).
+    #[inline]
+    #[must_use]
+    pub const fn is_lr_rate_allowed(&self, rate: WifiPhyRate) -> bool {
+        self.protocol_mode.has_lr() && WifiProtocolMode::is_lr_phy_rate_code(rate.hw_code())
     }
 
     /// Returns `true` if [`Self::init_mac`] succeeded and [`Self::deinit_mac`]

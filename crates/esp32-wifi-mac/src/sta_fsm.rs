@@ -5,6 +5,9 @@
 //! replay protection, and keepalives in safe, `#![no_std]` Rust.
 
 use crate::ampdu_tx::TxBaSession;
+use crate::amsdu_frag::DupCache;
+use crate::amsdu_frag::FragReassembler;
+use crate::amsdu_frag::WifiProtocolMode;
 use crate::ba_reorder::BaInsertResult;
 use crate::ba_reorder::CcmpReplayWindow64;
 use crate::ba_reorder::RxBaSession;
@@ -465,6 +468,9 @@ pub struct StaMacCore {
     early_scan_exit: bool,
     last_mgmt_tx_ms: u64,
     ps_mode: PowerSaveMode,
+    dup_cache: DupCache<32>,
+    frag_reasm: FragReassembler<4>,
+    protocol_mode: WifiProtocolMode,
 }
 
 impl Drop for StaMacCore {
@@ -539,6 +545,9 @@ impl StaMacCore {
                 early_scan_exit: _,
                 last_mgmt_tx_ms: _,
                 ps_mode: _,
+                dup_cache: _,
+                frag_reasm: _,
+                protocol_mode: _,
             } = s;
         };
 
@@ -617,6 +626,9 @@ impl StaMacCore {
             core::ptr::addr_of_mut!((*ptr).early_scan_exit).write(false);
             core::ptr::addr_of_mut!((*ptr).last_mgmt_tx_ms).write(0);
             core::ptr::addr_of_mut!((*ptr).ps_mode).write(PowerSaveMode::None);
+            core::ptr::addr_of_mut!((*ptr).dup_cache).write(DupCache::new());
+            FragReassembler::init_in_place(core::ptr::addr_of_mut!((*ptr).frag_reasm));
+            core::ptr::addr_of_mut!((*ptr).protocol_mode).write(WifiProtocolMode::BGN);
             slot.assume_init_mut()
         }
     }
@@ -682,6 +694,9 @@ impl StaMacCore {
             early_scan_exit: false,
             last_mgmt_tx_ms: 0,
             ps_mode: PowerSaveMode::None,
+            dup_cache: DupCache::new(),
+            frag_reasm: FragReassembler::new(),
+            protocol_mode: WifiProtocolMode::BGN,
         }
     }
 
@@ -740,6 +755,20 @@ impl StaMacCore {
         self.early_scan_exit = false;
         self.last_mgmt_tx_ms = 0;
         self.ps_mode = PowerSaveMode::None;
+        self.dup_cache.clear();
+        self.frag_reasm.on_rekey();
+        self.protocol_mode = WifiProtocolMode::BGN;
+    }
+
+    /// Configures the active [`WifiProtocolMode`] (`B | G | N | LR`).
+    pub fn set_protocol_mode(&mut self, mode: WifiProtocolMode) {
+        self.protocol_mode = mode;
+    }
+
+    /// Returns the active [`WifiProtocolMode`].
+    #[must_use]
+    pub const fn protocol_mode(&self) -> WifiProtocolMode {
+        self.protocol_mode
     }
 
     /// Returns `(data_tx_primary_ok, data_tx_fallback_ok)` counters.
@@ -1238,6 +1267,26 @@ impl StaMacCore {
             Ok(p) => p,
             Err(_) => return Ok(None),
         };
+
+        if !is_broadcast && matches!(parsed.frame_type, FrameType::Mgmt | FrameType::Data) {
+            let is_retry = (raw_mpdu[1] & 0x08) != 0;
+            let tid_or_nonqos = if parsed.frame_type == FrameType::Data
+                && parsed.subtype == 0x08
+                && raw_mpdu.len() >= 26
+            {
+                raw_mpdu[24] & 0x0F
+            } else {
+                0xFF
+            };
+            if self.dup_cache.check_and_insert(
+                parsed.addr2,
+                tid_or_nonqos,
+                parsed.seq_ctrl,
+                is_retry,
+            ) {
+                return Ok(None);
+            }
+        }
 
         if let Some(cand) = self.selected_candidate.as_ref() {
             if parsed.addr2 == cand.bssid {
@@ -2235,6 +2284,7 @@ impl StaMacCore {
                         self.unicast_rx_pn_non_qos = 0;
                         self.rx_ba.reset();
                         self.tx_ba.stop();
+                        self.frag_reasm.on_rekey();
                     }
                     if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
                         sink.on_install_ccmp_key(STA_PTK_KEY_SLOT, 0, bssid, &tk)?;
@@ -2258,6 +2308,7 @@ impl StaMacCore {
                         }
                         self.gtk[idx] = Some(gtk_key);
                         self.gtk_rx_pn[idx] = rsc_to_pn(install.gtk_rsc);
+                        self.frag_reasm.on_rekey();
                     }
                     self.active_gtk_id = Some(install.gtk_idx & 0x03);
                     let gtk_kid = install.gtk_idx & 0x03;
