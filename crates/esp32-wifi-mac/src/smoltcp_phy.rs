@@ -1018,11 +1018,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> DriverTxState<C, B> {
         }
     }
 
-    pub(crate) fn submit_staged_eth_for_vif(
-        &mut self,
-        vif: crate::lmac_mmio::VifId,
-        frame: &[u8],
-    ) {
+    pub(crate) fn submit_staged_eth_for_vif(&mut self, vif: crate::lmac_mmio::VifId, frame: &[u8]) {
         if self.tx_pending_idle() {
             reclaim_tx_slot_if_drained(&mut self.lmac, &mut self.tx_slot);
         }

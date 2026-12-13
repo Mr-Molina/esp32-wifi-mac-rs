@@ -101,44 +101,45 @@ pub(crate) const fn systimer_ticks_to_us(hi: u32, lo: u32, ticks_per_us: u32) ->
 /// Reads a monotonic 52-bit microsecond timestamp from RISC-V `SYSTIMER` unit0
 /// (`UNIT0_OP` latch + `UNIT0_VALUE_HI` / `UNIT0_VALUE_LO`) without falling back
 /// to `mcycle` when `lo` wraps through `0`.
+#[cfg(target_arch = "riscv32")]
 #[inline]
 pub(crate) fn riscv_read_cycle_us(systimer_base: u32, ticks_per_us: u32) -> u64 {
-    #[cfg(target_arch = "riscv32")]
-    {
-        const UNIT0_OP_OFFSET: u32 = 0x04;
-        const UNIT0_VALUE_HI_OFFSET: u32 = 0x40;
-        const UNIT0_VALUE_LO_OFFSET: u32 = 0x44;
-        const UNIT0_UPDATE_BIT: u32 = 1 << 30;
-        const UNIT0_VALUE_VALID_BIT: u32 = 1 << 29;
-        const MAX_SYSTIMER_SYNC_POLLS: u32 = 128;
+    const UNIT0_OP_OFFSET: u32 = 0x04;
+    const UNIT0_VALUE_HI_OFFSET: u32 = 0x40;
+    const UNIT0_VALUE_LO_OFFSET: u32 = 0x44;
+    const UNIT0_UPDATE_BIT: u32 = 1 << 30;
+    const UNIT0_VALUE_VALID_BIT: u32 = 1 << 29;
+    const MAX_SYSTIMER_SYNC_POLLS: u32 = 128;
 
-        let op_reg = systimer_base.wrapping_add(UNIT0_OP_OFFSET) as *mut u32;
-        let hi_reg = systimer_base.wrapping_add(UNIT0_VALUE_HI_OFFSET) as *const u32;
-        let lo_reg = systimer_base.wrapping_add(UNIT0_VALUE_LO_OFFSET) as *const u32;
+    let op_reg = systimer_base.wrapping_add(UNIT0_OP_OFFSET) as *mut u32;
+    let hi_reg = systimer_base.wrapping_add(UNIT0_VALUE_HI_OFFSET) as *const u32;
+    let lo_reg = systimer_base.wrapping_add(UNIT0_VALUE_LO_OFFSET) as *const u32;
 
-        // JUSTIFICATION: Triggering `UNIT0_UPDATE` latches a coherent 52-bit
-        // snapshot into `UNIT0_VALUE_HI`/`UNIT0_VALUE_LO` on ESP32-C2/C3/C6.
-        // SAFETY: `systimer_base` is a verified 4-byte aligned chip SYSTIMER base.
-        unsafe {
-            core::ptr::write_volatile(op_reg, UNIT0_UPDATE_BIT);
-            let mut polls = 0u32;
-            while polls < MAX_SYSTIMER_SYNC_POLLS {
-                if (core::ptr::read_volatile(op_reg as *const u32) & UNIT0_VALUE_VALID_BIT) != 0 {
-                    break;
-                }
-                core::hint::spin_loop();
-                polls += 1;
+    // JUSTIFICATION: Triggering `UNIT0_UPDATE` latches a coherent 52-bit
+    // snapshot into `UNIT0_VALUE_HI`/`UNIT0_VALUE_LO` on ESP32-C2/C3/C6.
+    // SAFETY: `systimer_base` is a verified 4-byte aligned chip SYSTIMER base.
+    unsafe {
+        core::ptr::write_volatile(op_reg, UNIT0_UPDATE_BIT);
+        let mut polls = 0u32;
+        while polls < MAX_SYSTIMER_SYNC_POLLS {
+            if (core::ptr::read_volatile(op_reg as *const u32) & UNIT0_VALUE_VALID_BIT) != 0 {
+                break;
             }
-            let hi = core::ptr::read_volatile(hi_reg);
-            let lo = core::ptr::read_volatile(lo_reg);
-            systimer_ticks_to_us(hi, lo, ticks_per_us)
+            core::hint::spin_loop();
+            polls += 1;
         }
+        let hi = core::ptr::read_volatile(hi_reg);
+        let lo = core::ptr::read_volatile(lo_reg);
+        systimer_ticks_to_us(hi, lo, ticks_per_us)
     }
-    #[cfg(not(target_arch = "riscv32"))]
-    {
-        let _ = (systimer_base, ticks_per_us);
-        0
-    }
+}
+
+/// Reads a monotonic 52-bit microsecond timestamp from RISC-V `SYSTIMER` unit0
+/// (host/non-RISC-V stub returning `0`).
+#[cfg(not(target_arch = "riscv32"))]
+#[inline]
+pub(crate) fn riscv_read_cycle_us(_systimer_base: u32, _ticks_per_us: u32) -> u64 {
+    0
 }
 
 /// Validates 4-byte alignment and membership in a chip's MAC/TSF/clock MMIO windows.

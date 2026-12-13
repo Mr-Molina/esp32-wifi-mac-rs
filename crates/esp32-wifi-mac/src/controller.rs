@@ -1800,15 +1800,14 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> WifiController<C, B> {
                                     let encrypted = info.privacy
                                         || info.rsn_ie.is_some()
                                         || info.wpa_ie.is_some();
-                                    let existing_idx = out[..count].iter().enumerate().position(
-                                        |(idx, e)| {
+                                    let existing_idx =
+                                        out[..count].iter().enumerate().position(|(idx, e)| {
                                             if info.ssid.is_empty() {
                                                 e.ssid_len == 0 && seen_bssids[idx] == info.bssid
                                             } else {
                                                 &e.ssid[..usize::from(e.ssid_len)] == info.ssid
                                             }
-                                        },
-                                    );
+                                        });
                                     if let Some(idx) = existing_idx {
                                         let existing = &mut out[idx];
                                         if info.rssi > existing.rssi {
@@ -3264,7 +3263,10 @@ mod tests {
             )
             .expect("scan_with_config");
 
-        assert_eq!(count, 2, "both hidden networks should be deduplicated by BSSID");
+        assert_eq!(
+            count, 2,
+            "both hidden networks should be deduplicated by BSSID"
+        );
         assert_eq!(out[0].ssid_len, 0);
         assert_eq!(out[1].ssid_len, 0);
         // RX_POLICY_PROMISC_BYPASS must be cleared after scanning when unassociated & non-sniffer.
@@ -3410,9 +3412,10 @@ mod tests {
         // SAFETY: `ctrl` stays pinned in heap storage.
         let _ = unsafe { ctrl.tx.get_mut().tx_slot.tx_prepare(&dummy_mpdu) }.expect("prepare");
         // Trigger `TxPollStatus::Error(TxHardwareError)` on slot 0 so `poll_inner` retries synchronously.
-        ctrl.lmac_mut()
-            .bus_mut()
-            .set_reg(regs::TX_ERR_STATUS_REG, regs::tx_err_slot_mask(regs::HwTxSlot::AcVo));
+        ctrl.lmac_mut().bus_mut().set_reg(
+            regs::TX_ERR_STATUS_REG,
+            regs::tx_err_slot_mask(regs::HwTxSlot::AcVo),
+        );
 
         ctrl.poll(50).expect("poll");
         assert!(!ctrl.espnow.has_pending_tx());

@@ -527,9 +527,15 @@ mod tests {
 
         let mut bad_layer = sample_candidate([0x02, 0, 0, 0, 0, 2], [0x02, 0, 0, 0, 0, 2], -45);
         bad_layer.max_layer = 0;
-        assert_eq!(topo.upsert_neighbor(bad_layer), Err(MeshError::InvalidLayer));
+        assert_eq!(
+            topo.upsert_neighbor(bad_layer),
+            Err(MeshError::InvalidLayer)
+        );
         bad_layer.max_layer = MAX_MESH_LAYER + 1;
-        assert_eq!(topo.upsert_neighbor(bad_layer), Err(MeshError::InvalidLayer));
+        assert_eq!(
+            topo.upsert_neighbor(bad_layer),
+            Err(MeshError::InvalidLayer)
+        );
 
         let bad_root = sample_candidate([0x02, 0, 0, 0, 0, 2], [0u8; 6], -45);
         assert_eq!(

@@ -708,39 +708,42 @@ fn isr_mmio_barrier() {
 ///
 /// Returns `true` if `RX_CTRL_BIT_RELOAD` cleared within [`ISR_MAX_RX_RELOAD_POLLS`],
 /// or `false` on timeout.
+#[cfg(all(target_arch = "xtensa", feature = "esp32"))]
+#[link_section = ".iram1.text"]
+fn reload_rx_dma_iram(_bus: &mut dyn WifiMmioBus) -> bool {
+    let r = isr_mmio_read(regs::RX_CTRL_REG);
+    isr_mmio_write(regs::RX_CTRL_REG, r | regs::RX_CTRL_BIT_RELOAD);
+    isr_mmio_barrier();
+    let mut poll = 0u32;
+    while poll < ISR_MAX_RX_RELOAD_POLLS {
+        if (isr_mmio_read(regs::RX_CTRL_REG) & regs::RX_CTRL_BIT_RELOAD) == 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+        poll += 1;
+    }
+    false
+}
+
+/// Reloads the hardware RX DMA descriptor pointer via `bus` on non-ESP32 or host targets.
+///
+/// Returns `true` if `RX_CTRL_BIT_RELOAD` cleared within [`ISR_MAX_RX_RELOAD_POLLS`],
+/// or `false` on timeout.
+#[cfg(not(all(target_arch = "xtensa", feature = "esp32")))]
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 fn reload_rx_dma_iram(bus: &mut dyn WifiMmioBus) -> bool {
-    #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
-    {
-        let _ = bus;
-        let r = isr_mmio_read(regs::RX_CTRL_REG);
-        isr_mmio_write(regs::RX_CTRL_REG, r | regs::RX_CTRL_BIT_RELOAD);
-        isr_mmio_barrier();
-        let mut poll = 0u32;
-        while poll < ISR_MAX_RX_RELOAD_POLLS {
-            if (isr_mmio_read(regs::RX_CTRL_REG) & regs::RX_CTRL_BIT_RELOAD) == 0 {
-                return true;
-            }
-            core::hint::spin_loop();
-            poll += 1;
+    let r = bus.read_reg(regs::RX_CTRL_REG);
+    bus.write_reg(regs::RX_CTRL_REG, r | regs::RX_CTRL_BIT_RELOAD);
+    bus.mem_barrier();
+    let mut poll = 0u32;
+    while poll < ISR_MAX_RX_RELOAD_POLLS {
+        if (bus.read_reg(regs::RX_CTRL_REG) & regs::RX_CTRL_BIT_RELOAD) == 0 {
+            return true;
         }
-        false
+        core::hint::spin_loop();
+        poll += 1;
     }
-    #[cfg(not(all(target_arch = "xtensa", feature = "esp32")))]
-    {
-        let r = bus.read_reg(regs::RX_CTRL_REG);
-        bus.write_reg(regs::RX_CTRL_REG, r | regs::RX_CTRL_BIT_RELOAD);
-        bus.mem_barrier();
-        let mut poll = 0u32;
-        while poll < ISR_MAX_RX_RELOAD_POLLS {
-            if (bus.read_reg(regs::RX_CTRL_REG) & regs::RX_CTRL_BIT_RELOAD) == 0 {
-                return true;
-            }
-            core::hint::spin_loop();
-            poll += 1;
-        }
-        false
-    }
+    false
 }
 
 /// Copies `len` bytes from `src` to `dst` without invoking `memcpy` or panic paths.

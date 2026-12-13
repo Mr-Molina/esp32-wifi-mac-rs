@@ -2913,10 +2913,7 @@ impl ApMacCore {
                     fallback_cipher.expanded()
                 }
             };
-            ccmp_encrypt_mpdu_split_with_key(
-                aes_key, 0, pn, &hdr, &llc_snap, eapol, &mut mpdu,
-            )
-            .ok()
+            ccmp_encrypt_mpdu_split_with_key(aes_key, 0, pn, &hdr, &llc_snap, eapol, &mut mpdu).ok()
         };
         if let Some(mpdu_len) = enc_len {
             let _ = sink.send_mpdu_with_crypto(
@@ -3666,19 +3663,13 @@ mod tests {
 
         let mut bad_ch = cfg;
         bad_ch.channel = 0;
-        assert_eq!(
-            ApMacCore::new(bad_ch).err(),
-            Some(ApError::InvalidConfig)
-        );
+        assert_eq!(ApMacCore::new(bad_ch).err(), Some(ApError::InvalidConfig));
         bad_ch.channel = 12;
         assert_eq!(ApMacCore::new(bad_ch).err(), Some(ApError::InvalidConfig));
 
         let mut bad_ssid = cfg;
         bad_ssid.ssid_len = 0;
-        assert_eq!(
-            ApMacCore::new(bad_ssid).err(),
-            Some(ApError::InvalidConfig)
-        );
+        assert_eq!(ApMacCore::new(bad_ssid).err(), Some(ApError::InvalidConfig));
         bad_ssid.ssid_len = 33;
         assert_eq!(ApMacCore::new(bad_ssid).err(), Some(ApError::InvalidConfig));
     }

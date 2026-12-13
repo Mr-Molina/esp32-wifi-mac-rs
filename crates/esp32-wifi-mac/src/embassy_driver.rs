@@ -63,8 +63,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> Driver for StaNetDevice<'_, C, 
                 true
             })
             .unwrap_or(false);
-        let has_rx = self.rx_spill.as_deref().is_some_and(|s| !s.is_empty())
-            || self.rx_queue.len() > 0;
+        let has_rx =
+            self.rx_spill.as_deref().is_some_and(|s| !s.is_empty()) || self.rx_queue.len() > 0;
         if !ready || !has_rx {
             WIFI_IRQ_NOTIFY.register_vif_rx_waker(VifId::Sta, cx.waker());
             let ready_recheck = self
@@ -79,8 +79,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> Driver for StaNetDevice<'_, C, 
                     true
                 })
                 .unwrap_or(false);
-            let has_rx_recheck = self.rx_spill.as_deref().is_some_and(|s| !s.is_empty())
-                || self.rx_queue.len() > 0;
+            let has_rx_recheck =
+                self.rx_spill.as_deref().is_some_and(|s| !s.is_empty()) || self.rx_queue.len() > 0;
             if !ready_recheck || !has_rx_recheck {
                 return None;
             }
@@ -183,8 +183,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> Driver for ApNetDevice<'_, C, B
                 true
             })
             .unwrap_or(false);
-        let has_rx = self.rx_spill.as_deref().is_some_and(|s| !s.is_empty())
-            || self.rx_queue.len() > 0;
+        let has_rx =
+            self.rx_spill.as_deref().is_some_and(|s| !s.is_empty()) || self.rx_queue.len() > 0;
         if !ready || !has_rx {
             WIFI_IRQ_NOTIFY.register_vif_rx_waker(VifId::Ap, cx.waker());
             let ready_recheck = self
@@ -199,8 +199,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> Driver for ApNetDevice<'_, C, B
                     true
                 })
                 .unwrap_or(false);
-            let has_rx_recheck = self.rx_spill.as_deref().is_some_and(|s| !s.is_empty())
-                || self.rx_queue.len() > 0;
+            let has_rx_recheck =
+                self.rx_spill.as_deref().is_some_and(|s| !s.is_empty()) || self.rx_queue.len() > 0;
             if !ready_recheck || !has_rx_recheck {
                 return None;
             }
