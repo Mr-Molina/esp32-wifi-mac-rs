@@ -69,18 +69,27 @@ pub trait CsprngSource {
 /// with a counter-mixed SHA-256 CSPRNG fallback on host targets.
 #[derive(Debug, Clone)]
 pub struct HardwareTrng {
+    #[cfg(not(target_arch = "xtensa"))]
     fallback_state: [u8; 32],
+    #[cfg(not(target_arch = "xtensa"))]
     counter: u64,
 }
 
 impl HardwareTrng {
     /// Creates a new [`HardwareTrng`] instance seeded with `seed`.
     #[must_use]
-    pub fn new(seed: &[u8]) -> Self {
-        let state = sha256_vector(&[b"esp32-trng-init", seed]);
-        Self {
-            fallback_state: state,
-            counter: 1,
+    pub fn new(#[cfg_attr(target_arch = "xtensa", allow(unused_variables))] seed: &[u8]) -> Self {
+        #[cfg(not(target_arch = "xtensa"))]
+        {
+            let state = sha256_vector(&[b"esp32-trng-init", seed]);
+            Self {
+                fallback_state: state,
+                counter: 1,
+            }
+        }
+        #[cfg(target_arch = "xtensa")]
+        {
+            Self {}
         }
     }
 

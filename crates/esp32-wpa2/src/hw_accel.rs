@@ -114,106 +114,74 @@ impl Default for Esp32DportAccel {
 }
 
 impl HwCryptoAccel for Esp32DportAccel {
+    #[cfg(target_arch = "xtensa")]
     fn aes128_encrypt_block(&self, key: &[u8; 16], block: &[u8; 16], out: &mut [u8; 16]) -> bool {
-        #[cfg(target_arch = "xtensa")]
-        {
-            Self::enable_dport_peri(DPORT_PERI_EN_AES);
-            // SAFETY: `AES_BASE` (`0x3FF0_1000`) is the ESP32 hardware AES MMIO
-            // block; `key`, `block`, and `out` are valid 16-byte slices.
-            unsafe {
-                core::ptr::write_volatile(AES_MODE_REG as *mut u32, 0);
-                core::ptr::write_volatile(AES_ENDIAN_REG as *mut u32, 0);
-                for i in 0..4 {
-                    let kw = u32::from_le_bytes([
-                        key[i * 4],
-                        key[i * 4 + 1],
-                        key[i * 4 + 2],
-                        key[i * 4 + 3],
-                    ]);
-                    core::ptr::write_volatile((AES_KEY_0_REG + i * 4) as *mut u32, kw);
-                    let tw = u32::from_le_bytes([
-                        block[i * 4],
-                        block[i * 4 + 1],
-                        block[i * 4 + 2],
-                        block[i * 4 + 3],
-                    ]);
-                    core::ptr::write_volatile((AES_TEXT_0_REG + i * 4) as *mut u32, tw);
-                }
-                core::ptr::write_volatile(AES_START_REG as *mut u32, 1);
-                while core::ptr::read_volatile(AES_IDLE_REG as *const u32) == 0 {}
-                for i in 0..4 {
-                    let ow = core::ptr::read_volatile((AES_TEXT_0_REG + i * 4) as *const u32);
-                    out[i * 4..i * 4 + 4].copy_from_slice(&ow.to_le_bytes());
-                }
+        Self::enable_dport_peri(DPORT_PERI_EN_AES);
+        // SAFETY: `AES_BASE` (`0x3FF0_1000`) is the ESP32 hardware AES MMIO
+        // block; `key`, `block`, and `out` are valid 16-byte slices.
+        unsafe {
+            core::ptr::write_volatile(AES_MODE_REG as *mut u32, 0);
+            core::ptr::write_volatile(AES_ENDIAN_REG as *mut u32, 0);
+            for i in 0..4 {
+                let kw = u32::from_le_bytes([
+                    key[i * 4],
+                    key[i * 4 + 1],
+                    key[i * 4 + 2],
+                    key[i * 4 + 3],
+                ]);
+                core::ptr::write_volatile((AES_KEY_0_REG + i * 4) as *mut u32, kw);
+                let tw = u32::from_le_bytes([
+                    block[i * 4],
+                    block[i * 4 + 1],
+                    block[i * 4 + 2],
+                    block[i * 4 + 3],
+                ]);
+                core::ptr::write_volatile((AES_TEXT_0_REG + i * 4) as *mut u32, tw);
             }
-            true
+            core::ptr::write_volatile(AES_START_REG as *mut u32, 1);
+            while core::ptr::read_volatile(AES_IDLE_REG as *const u32) == 0 {}
+            for i in 0..4 {
+                let ow = core::ptr::read_volatile((AES_TEXT_0_REG + i * 4) as *const u32);
+                out[i * 4..i * 4 + 4].copy_from_slice(&ow.to_le_bytes());
+            }
         }
-        #[cfg(not(target_arch = "xtensa"))]
-        {
-            let _ = (key, block, out);
-            false
-        }
+        true
     }
 
+    #[cfg(target_arch = "xtensa")]
     fn sha1_digest(&self, data: &[u8], out: &mut [u8; 20]) -> bool {
-        #[cfg(target_arch = "xtensa")]
-        {
-            if data.is_empty() {
-                return false;
-            }
-            Self::enable_dport_peri(DPORT_PERI_EN_SHA);
-            let mut pad = [0u8; 64];
-            let mut first = true;
-            let mut offset = 0usize;
-            while offset + 64 <= data.len() {
-                // SAFETY: `SHA_BASE` (`0x3FF0_3000`) is the ESP32 hardware SHA
-                // MMIO block; 16 words are written per 64-byte block.
-                unsafe {
-                    while core::ptr::read_volatile(SHA1_BUSY_REG as *const u32) != 0 {}
-                    for i in 0..16 {
-                        let b = offset + i * 4;
-                        let w =
-                            u32::from_be_bytes([data[b], data[b + 1], data[b + 2], data[b + 3]]);
-                        core::ptr::write_volatile((SHA_TEXT_BASE + i * 4) as *mut u32, w);
-                    }
-                    let ctrl = if first {
-                        SHA1_START_REG
-                    } else {
-                        SHA1_CONTINUE_REG
-                    };
-                    core::ptr::write_volatile(ctrl as *mut u32, 1);
+        if data.is_empty() {
+            return false;
+        }
+        Self::enable_dport_peri(DPORT_PERI_EN_SHA);
+        let mut pad = [0u8; 64];
+        let mut first = true;
+        let mut offset = 0usize;
+        while offset + 64 <= data.len() {
+            // SAFETY: `SHA_BASE` (`0x3FF0_3000`) is the ESP32 hardware SHA
+            // MMIO block; 16 words are written per 64-byte block.
+            unsafe {
+                while core::ptr::read_volatile(SHA1_BUSY_REG as *const u32) != 0 {}
+                for i in 0..16 {
+                    let b = offset + i * 4;
+                    let w = u32::from_be_bytes([data[b], data[b + 1], data[b + 2], data[b + 3]]);
+                    core::ptr::write_volatile((SHA_TEXT_BASE + i * 4) as *mut u32, w);
                 }
-                first = false;
-                offset += 64;
+                let ctrl = if first {
+                    SHA1_START_REG
+                } else {
+                    SHA1_CONTINUE_REG
+                };
+                core::ptr::write_volatile(ctrl as *mut u32, 1);
             }
-            let rem = data.len() - offset;
-            pad[..rem].copy_from_slice(&data[offset..]);
-            pad[rem] = 0x80;
-            let bit_len = (data.len() as u64) * 8;
-            if rem >= 56 {
-                // SAFETY: `SHA_BASE` is the ESP32 SHA MMIO block.
-                unsafe {
-                    while core::ptr::read_volatile(SHA1_BUSY_REG as *const u32) != 0 {}
-                    for i in 0..16 {
-                        let w = u32::from_be_bytes([
-                            pad[i * 4],
-                            pad[i * 4 + 1],
-                            pad[i * 4 + 2],
-                            pad[i * 4 + 3],
-                        ]);
-                        core::ptr::write_volatile((SHA_TEXT_BASE + i * 4) as *mut u32, w);
-                    }
-                    let ctrl = if first {
-                        SHA1_START_REG
-                    } else {
-                        SHA1_CONTINUE_REG
-                    };
-                    core::ptr::write_volatile(ctrl as *mut u32, 1);
-                }
-                first = false;
-                pad.fill(0);
-            }
-            pad[56..64].copy_from_slice(&bit_len.to_be_bytes());
+            first = false;
+            offset += 64;
+        }
+        let rem = data.len() - offset;
+        pad[..rem].copy_from_slice(&data[offset..]);
+        pad[rem] = 0x80;
+        let bit_len = (data.len() as u64) * 8;
+        if rem >= 56 {
             // SAFETY: `SHA_BASE` is the ESP32 SHA MMIO block.
             unsafe {
                 while core::ptr::read_volatile(SHA1_BUSY_REG as *const u32) != 0 {}
@@ -232,82 +200,74 @@ impl HwCryptoAccel for Esp32DportAccel {
                     SHA1_CONTINUE_REG
                 };
                 core::ptr::write_volatile(ctrl as *mut u32, 1);
-                while core::ptr::read_volatile(SHA1_BUSY_REG as *const u32) != 0 {}
-                core::ptr::write_volatile(SHA1_LOAD_REG as *mut u32, 1);
-                while core::ptr::read_volatile(SHA1_BUSY_REG as *const u32) != 0 {}
-                for i in 0..5 {
-                    let w = core::ptr::read_volatile((SHA_TEXT_BASE + i * 4) as *const u32);
-                    out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
-                }
             }
-            true
+            first = false;
+            pad.fill(0);
         }
-        #[cfg(not(target_arch = "xtensa"))]
-        {
-            let _ = (data, out);
-            false
+        pad[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        // SAFETY: `SHA_BASE` is the ESP32 SHA MMIO block.
+        unsafe {
+            while core::ptr::read_volatile(SHA1_BUSY_REG as *const u32) != 0 {}
+            for i in 0..16 {
+                let w = u32::from_be_bytes([
+                    pad[i * 4],
+                    pad[i * 4 + 1],
+                    pad[i * 4 + 2],
+                    pad[i * 4 + 3],
+                ]);
+                core::ptr::write_volatile((SHA_TEXT_BASE + i * 4) as *mut u32, w);
+            }
+            let ctrl = if first {
+                SHA1_START_REG
+            } else {
+                SHA1_CONTINUE_REG
+            };
+            core::ptr::write_volatile(ctrl as *mut u32, 1);
+            while core::ptr::read_volatile(SHA1_BUSY_REG as *const u32) != 0 {}
+            core::ptr::write_volatile(SHA1_LOAD_REG as *mut u32, 1);
+            while core::ptr::read_volatile(SHA1_BUSY_REG as *const u32) != 0 {}
+            for i in 0..5 {
+                let w = core::ptr::read_volatile((SHA_TEXT_BASE + i * 4) as *const u32);
+                out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+            }
         }
+        true
     }
 
+    #[cfg(target_arch = "xtensa")]
     fn sha256_digest(&self, data: &[u8], out: &mut [u8; 32]) -> bool {
-        #[cfg(target_arch = "xtensa")]
-        {
-            if data.is_empty() {
-                return false;
-            }
-            Self::enable_dport_peri(DPORT_PERI_EN_SHA);
-            let mut pad = [0u8; 64];
-            let mut first = true;
-            let mut offset = 0usize;
-            while offset + 64 <= data.len() {
-                // SAFETY: `SHA_BASE` (`0x3FF0_3000`) is the ESP32 hardware SHA
-                // MMIO block; 16 words are written per 64-byte block.
-                unsafe {
-                    while core::ptr::read_volatile(SHA256_BUSY_REG as *const u32) != 0 {}
-                    for i in 0..16 {
-                        let b = offset + i * 4;
-                        let w =
-                            u32::from_be_bytes([data[b], data[b + 1], data[b + 2], data[b + 3]]);
-                        core::ptr::write_volatile((SHA_TEXT_BASE + i * 4) as *mut u32, w);
-                    }
-                    let ctrl = if first {
-                        SHA256_START_REG
-                    } else {
-                        SHA256_CONTINUE_REG
-                    };
-                    core::ptr::write_volatile(ctrl as *mut u32, 1);
+        if data.is_empty() {
+            return false;
+        }
+        Self::enable_dport_peri(DPORT_PERI_EN_SHA);
+        let mut pad = [0u8; 64];
+        let mut first = true;
+        let mut offset = 0usize;
+        while offset + 64 <= data.len() {
+            // SAFETY: `SHA_BASE` (`0x3FF0_3000`) is the ESP32 hardware SHA
+            // MMIO block; 16 words are written per 64-byte block.
+            unsafe {
+                while core::ptr::read_volatile(SHA256_BUSY_REG as *const u32) != 0 {}
+                for i in 0..16 {
+                    let b = offset + i * 4;
+                    let w = u32::from_be_bytes([data[b], data[b + 1], data[b + 2], data[b + 3]]);
+                    core::ptr::write_volatile((SHA_TEXT_BASE + i * 4) as *mut u32, w);
                 }
-                first = false;
-                offset += 64;
+                let ctrl = if first {
+                    SHA256_START_REG
+                } else {
+                    SHA256_CONTINUE_REG
+                };
+                core::ptr::write_volatile(ctrl as *mut u32, 1);
             }
-            let rem = data.len() - offset;
-            pad[..rem].copy_from_slice(&data[offset..]);
-            pad[rem] = 0x80;
-            let bit_len = (data.len() as u64) * 8;
-            if rem >= 56 {
-                // SAFETY: `SHA_BASE` is the ESP32 SHA MMIO block.
-                unsafe {
-                    while core::ptr::read_volatile(SHA256_BUSY_REG as *const u32) != 0 {}
-                    for i in 0..16 {
-                        let w = u32::from_be_bytes([
-                            pad[i * 4],
-                            pad[i * 4 + 1],
-                            pad[i * 4 + 2],
-                            pad[i * 4 + 3],
-                        ]);
-                        core::ptr::write_volatile((SHA_TEXT_BASE + i * 4) as *mut u32, w);
-                    }
-                    let ctrl = if first {
-                        SHA256_START_REG
-                    } else {
-                        SHA256_CONTINUE_REG
-                    };
-                    core::ptr::write_volatile(ctrl as *mut u32, 1);
-                }
-                first = false;
-                pad.fill(0);
-            }
-            pad[56..64].copy_from_slice(&bit_len.to_be_bytes());
+            first = false;
+            offset += 64;
+        }
+        let rem = data.len() - offset;
+        pad[..rem].copy_from_slice(&data[offset..]);
+        pad[rem] = 0x80;
+        let bit_len = (data.len() as u64) * 8;
+        if rem >= 56 {
             // SAFETY: `SHA_BASE` is the ESP32 SHA MMIO block.
             unsafe {
                 while core::ptr::read_volatile(SHA256_BUSY_REG as *const u32) != 0 {}
@@ -326,21 +286,38 @@ impl HwCryptoAccel for Esp32DportAccel {
                     SHA256_CONTINUE_REG
                 };
                 core::ptr::write_volatile(ctrl as *mut u32, 1);
-                while core::ptr::read_volatile(SHA256_BUSY_REG as *const u32) != 0 {}
-                core::ptr::write_volatile(SHA256_LOAD_REG as *mut u32, 1);
-                while core::ptr::read_volatile(SHA256_BUSY_REG as *const u32) != 0 {}
-                for i in 0..8 {
-                    let w = core::ptr::read_volatile((SHA_TEXT_BASE + i * 4) as *const u32);
-                    out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
-                }
             }
-            true
+            first = false;
+            pad.fill(0);
         }
-        #[cfg(not(target_arch = "xtensa"))]
-        {
-            let _ = (data, out);
-            false
+        pad[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        // SAFETY: `SHA_BASE` is the ESP32 SHA MMIO block.
+        unsafe {
+            while core::ptr::read_volatile(SHA256_BUSY_REG as *const u32) != 0 {}
+            for i in 0..16 {
+                let w = u32::from_be_bytes([
+                    pad[i * 4],
+                    pad[i * 4 + 1],
+                    pad[i * 4 + 2],
+                    pad[i * 4 + 3],
+                ]);
+                core::ptr::write_volatile((SHA_TEXT_BASE + i * 4) as *mut u32, w);
+            }
+            let ctrl = if first {
+                SHA256_START_REG
+            } else {
+                SHA256_CONTINUE_REG
+            };
+            core::ptr::write_volatile(ctrl as *mut u32, 1);
+            while core::ptr::read_volatile(SHA256_BUSY_REG as *const u32) != 0 {}
+            core::ptr::write_volatile(SHA256_LOAD_REG as *mut u32, 1);
+            while core::ptr::read_volatile(SHA256_BUSY_REG as *const u32) != 0 {}
+            for i in 0..8 {
+                let w = core::ptr::read_volatile((SHA_TEXT_BASE + i * 4) as *const u32);
+                out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+            }
         }
+        true
     }
 }
 
