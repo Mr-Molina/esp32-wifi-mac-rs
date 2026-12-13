@@ -500,6 +500,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "esp32-eap"
+version = "0.1.0"
+dependencies = [
+ "esp32-wpa2",
+]
+
+[[package]]
 name = "esp32-rf-clock"
 version = "0.1.0"
 

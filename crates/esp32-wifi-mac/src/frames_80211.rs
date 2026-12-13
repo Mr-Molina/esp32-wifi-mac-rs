@@ -11,7 +11,13 @@ use core::sync::atomic::Ordering;
 use esp32_wpa2::crypto::ccm::ccmp_decrypt_mpdu;
 use esp32_wpa2::crypto::ccm::ccmp_encrypt_mpdu_split;
 use esp32_wpa2::crypto::ccm::CcmpMpduError;
-use esp32_wpa2::ie::parse_wpa_or_rsn_ie;
+use esp32_wpa2::ie::{
+    parse_owe_dh_ie, parse_wpa_or_rsn_ie, RSNXE_CAPA_SAE_H2E, WPA_CIPHER_CCMP, WPA_KEY_MGMT_FT_SAE,
+    WPA_KEY_MGMT_OWE, WPA_KEY_MGMT_PSK, WPA_KEY_MGMT_SAE, WPA_KEY_MGMT_SAE_PK,
+};
+use esp32_wpa2::sae::{
+    SaeCommit, SaeConfirm, SAE_GROUP_P256, SAE_STATUS_ANTI_CLOGGING_TOKEN_REQUIRED,
+};
 
 /// Maximum valid 48-bit IEEE 802.11i CCMP Packet Number (`2^48 - 1`).
 pub const MAX_CCMP_PN: u64 = (1u64 << 48) - 1;
@@ -174,6 +180,12 @@ pub struct BeaconInfo<'a> {
     pub has_ccmp: bool,
     /// True if WPA2-PSK (Pre-Shared Key) authentication is advertised.
     pub has_psk: bool,
+    /// True if WPA3-SAE (`00-0F-AC:8`, `:9`, or `:24`) authentication is advertised.
+    pub has_sae: bool,
+    /// True if OWE (`00-0F-AC:18`) authentication is advertised.
+    pub has_owe: bool,
+    /// True if RSNXE advertises SAE Hash-to-Element (`H2E`).
+    pub has_h2e: bool,
     /// Bitmask of AP-advertised legacy rates (Tag 1 and Tag 50), indexed via
     /// [`crate::rate_ctrl::rate_ie_byte_to_mask_bit`].
     pub supported_rates_mask: u16,
@@ -438,6 +450,7 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
     let mut ht_sgi_40 = false;
     let mut ht_sec_offset = crate::phy_bridge::HtSecondaryOffset::None;
     let mut lr_capable = false;
+    let mut has_h2e = false;
 
     let mut pos = body_off + 12;
     while pos < mpdu.len() {
@@ -523,6 +536,9 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
                     }
                 }
             }
+            244 if len >= 1 => {
+                has_h2e = (elem[2] & RSNXE_CAPA_SAE_H2E) != 0;
+            }
             _ => {}
         }
         pos += total;
@@ -530,11 +546,17 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
 
     let mut has_ccmp = false;
     let mut has_psk = false;
+    let mut has_sae = false;
+    let mut has_owe = false;
 
     if let Some(rie) = rsn_ie {
         if let Ok(data) = parse_wpa_or_rsn_ie(rie) {
-            has_ccmp = (data.pairwise_cipher & 0x08) != 0;
-            has_psk = (data.key_mgmt & 0x02) != 0;
+            has_ccmp = (data.pairwise_cipher & WPA_CIPHER_CCMP) != 0;
+            has_psk = (data.key_mgmt & WPA_KEY_MGMT_PSK) != 0;
+            has_sae = (data.key_mgmt
+                & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE | WPA_KEY_MGMT_SAE_PK))
+                != 0;
+            has_owe = (data.key_mgmt & WPA_KEY_MGMT_OWE) != 0;
         } else {
             // Do not expose malformed RSN IE; allow clean WPA fallback check.
             rsn_ie = None;
@@ -543,8 +565,8 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
     if rsn_ie.is_none() {
         if let Some(wie) = wpa_ie {
             if let Ok(data) = parse_wpa_or_rsn_ie(wie) {
-                has_ccmp = (data.pairwise_cipher & 0x08) != 0;
-                has_psk = (data.key_mgmt & 0x02) != 0;
+                has_ccmp = (data.pairwise_cipher & WPA_CIPHER_CCMP) != 0;
+                has_psk = (data.key_mgmt & WPA_KEY_MGMT_PSK) != 0;
             } else {
                 wpa_ie = None;
             }
@@ -561,6 +583,9 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
         wpa_ie,
         has_ccmp,
         has_psk,
+        has_sae,
+        has_owe,
+        has_h2e,
         supported_rates_mask,
         ht_capable,
         ht_mcs_mask,
@@ -840,10 +865,19 @@ pub fn build_assoc_req_ht(
     if ssid.len() > 32 {
         return Err(FrameError::InvalidPayload);
     }
-    if !rsn_ie.is_empty()
-        && (rsn_ie.len() < 2 || rsn_ie.len() != 2usize.saturating_add(usize::from(rsn_ie[1])))
-    {
-        return Err(FrameError::InvalidPayload);
+    if !rsn_ie.is_empty() {
+        let mut pos = 0usize;
+        while pos < rsn_ie.len() {
+            if pos + 2 > rsn_ie.len() {
+                return Err(FrameError::InvalidPayload);
+            }
+            let ie_len = usize::from(rsn_ie[pos + 1]);
+            let end = pos + 2 + ie_len;
+            if end > rsn_ie.len() {
+                return Err(FrameError::InvalidPayload);
+            }
+            pos = end;
+        }
     }
     let rates_ie_len = 10usize + EXT_SUPPORTED_RATES_IE.len();
     let ht_ie_len = if include_ht {
@@ -1744,6 +1778,8 @@ pub struct AssocReqInfo<'a> {
     pub listen_interval: u16,
     /// Requested SSID bytes from the SSID Information Element.
     pub ssid: &'a [u8],
+    /// Optional RFC 8110 OWE Diffie-Hellman public key bytes (Tag 255, Ext ID 32, Group 19).
+    pub owe_dh_pubkey: Option<&'a [u8]>,
 }
 
 /// Writes a 24-byte 802.11 AP Management header with `Addr1 = da`,
@@ -2029,6 +2065,7 @@ pub fn parse_assoc_req(payload: &[u8]) -> Result<AssocReqInfo<'_>, FrameError> {
     let listen_interval = u16::from_le_bytes([payload[2], payload[3]]);
 
     let mut ssid: Option<&[u8]> = None;
+    let mut owe_dh_pubkey: Option<&[u8]> = None;
     let mut pos = 4usize;
     while pos < payload.len() {
         if pos + 2 > payload.len() {
@@ -2049,6 +2086,12 @@ pub fn parse_assoc_req(payload: &[u8]) -> Result<AssocReqInfo<'_>, FrameError> {
                 return Err(FrameError::InvalidPayload);
             }
             ssid = Some(elem);
+        } else if tag == 255 && owe_dh_pubkey.is_none() {
+            if let Ok((group, pubkey)) = parse_owe_dh_ie(&payload[pos..end]) {
+                if group == SAE_GROUP_P256 {
+                    owe_dh_pubkey = Some(pubkey);
+                }
+            }
         }
         pos = end;
     }
@@ -2058,7 +2101,157 @@ pub fn parse_assoc_req(payload: &[u8]) -> Result<AssocReqInfo<'_>, FrameError> {
         capability,
         listen_interval,
         ssid,
+        owe_dh_pubkey,
     })
+}
+
+/// Parses any 802.11 Authentication frame returning `(auth_alg, auth_seq, status_code, trailing_body)`.
+pub fn parse_auth_frame(mpdu: &[u8]) -> Result<(u16, u16, u16, &[u8]), FrameError> {
+    let (subtype, body_off) = validate_mgmt_header(mpdu, 6)?;
+    if subtype != 0x0B {
+        return Err(FrameError::UnsupportedSubtype);
+    }
+    let auth_alg = u16::from_le_bytes([mpdu[body_off], mpdu[body_off + 1]]);
+    let auth_seq = u16::from_le_bytes([mpdu[body_off + 2], mpdu[body_off + 3]]);
+    let status_code = u16::from_le_bytes([mpdu[body_off + 4], mpdu[body_off + 5]]);
+    Ok((auth_alg, auth_seq, status_code, &mpdu[body_off + 6..]))
+}
+
+/// Builds an 802.11 SAE Commit Authentication frame (`auth_alg = 3`, `auth_seq = 1`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_sae_commit_frame(
+    buf: &mut [u8],
+    da: [u8; 6],
+    sa: [u8; 6],
+    bssid: [u8; 6],
+    seq: u16,
+    status_code: u16,
+    token: Option<&[u8]>,
+    commit: &SaeCommit,
+) -> Result<usize, FrameError> {
+    let tok_len = token.map_or(0, <[u8]>::len);
+    let total = 24 + 8 + tok_len + 96;
+    if buf.len() < total {
+        return Err(FrameError::BufferTooSmall);
+    }
+    buf[0] = 0xB0;
+    buf[1] = 0x00;
+    buf[2] = 0x00;
+    buf[3] = 0x00;
+    buf[4..10].copy_from_slice(&da);
+    buf[10..16].copy_from_slice(&sa);
+    buf[16..22].copy_from_slice(&bssid);
+    buf[22..24].copy_from_slice(&((seq & 0x0FFF) << 4).to_le_bytes());
+
+    buf[24..26].copy_from_slice(&3u16.to_le_bytes());
+    buf[26..28].copy_from_slice(&1u16.to_le_bytes());
+    buf[28..30].copy_from_slice(&status_code.to_le_bytes());
+    buf[30..32].copy_from_slice(&SAE_GROUP_P256.to_le_bytes());
+    let mut off = 32;
+    if let Some(tok) = token {
+        buf[off..off + tok.len()].copy_from_slice(tok);
+        off += tok.len();
+    }
+    buf[off..off + 32].copy_from_slice(&commit.scalar);
+    buf[off + 32..off + 64].copy_from_slice(&commit.element_x);
+    buf[off + 64..off + 96].copy_from_slice(&commit.element_y);
+    Ok(total)
+}
+
+/// Builds an 802.11 SAE Anti-Clogging Token Required response (`auth_alg = 3`, `status = 76`).
+pub fn build_sae_anticlog_resp(
+    buf: &mut [u8],
+    da: [u8; 6],
+    bssid: [u8; 6],
+    seq: u16,
+    token: &[u8],
+) -> Result<usize, FrameError> {
+    let total = 24 + 8 + token.len();
+    if buf.len() < total {
+        return Err(FrameError::BufferTooSmall);
+    }
+    write_ap_mgmt_header(buf, 0xB0, &da, &bssid, seq);
+    buf[24..26].copy_from_slice(&3u16.to_le_bytes());
+    buf[26..28].copy_from_slice(&1u16.to_le_bytes());
+    buf[28..30].copy_from_slice(&SAE_STATUS_ANTI_CLOGGING_TOKEN_REQUIRED.to_le_bytes());
+    buf[30..32].copy_from_slice(&SAE_GROUP_P256.to_le_bytes());
+    buf[32..32 + token.len()].copy_from_slice(token);
+    Ok(total)
+}
+
+/// Builds an 802.11 SAE Confirm Authentication frame (`auth_alg = 3`, `auth_seq = 2`).
+pub fn build_sae_confirm_frame(
+    buf: &mut [u8],
+    da: [u8; 6],
+    sa: [u8; 6],
+    bssid: [u8; 6],
+    seq: u16,
+    confirm: &SaeConfirm,
+) -> Result<usize, FrameError> {
+    const TOTAL: usize = 24 + 6 + 2 + 32;
+    if buf.len() < TOTAL {
+        return Err(FrameError::BufferTooSmall);
+    }
+    buf[0] = 0xB0;
+    buf[1] = 0x00;
+    buf[2] = 0x00;
+    buf[3] = 0x00;
+    buf[4..10].copy_from_slice(&da);
+    buf[10..16].copy_from_slice(&sa);
+    buf[16..22].copy_from_slice(&bssid);
+    buf[22..24].copy_from_slice(&((seq & 0x0FFF) << 4).to_le_bytes());
+
+    buf[24..26].copy_from_slice(&3u16.to_le_bytes());
+    buf[26..28].copy_from_slice(&2u16.to_le_bytes());
+    buf[28..30].copy_from_slice(&0u16.to_le_bytes());
+    buf[30..32].copy_from_slice(&confirm.send_confirm.to_le_bytes());
+    buf[32..64].copy_from_slice(&confirm.confirm);
+    Ok(TOTAL)
+}
+
+/// Parses an RFC 8110 OWE Diffie-Hellman Parameter Element from an Association Response MPDU.
+pub fn parse_assoc_resp_owe_dh(mpdu: &[u8]) -> Option<&[u8]> {
+    let (subtype, body_off) = validate_mgmt_header(mpdu, 6).ok()?;
+    if subtype != 0x01 && subtype != 0x03 {
+        return None;
+    }
+    let mut pos = body_off + 6;
+    while pos + 2 <= mpdu.len() {
+        let tag = mpdu[pos];
+        let len = usize::from(mpdu[pos + 1]);
+        let end = pos.checked_add(2)?.checked_add(len)?;
+        if end > mpdu.len() {
+            return None;
+        }
+        if tag == 255 {
+            if let Ok((group, pubkey)) = parse_owe_dh_ie(&mpdu[pos..end]) {
+                if group == SAE_GROUP_P256 {
+                    return Some(pubkey);
+                }
+            }
+        }
+        pos = end;
+    }
+    None
+}
+
+/// Builds an Association Response frame with an optional trailing IE (e.g. RFC 8110 OWE DH IE).
+pub fn build_assoc_resp_with_ie(
+    da: &[u8; 6],
+    bssid: &[u8; 6],
+    aid: u16,
+    status_code: u16,
+    seq: u16,
+    trailing_ie: &[u8],
+    out: &mut [u8],
+) -> Result<usize, FrameError> {
+    let base_len = build_assoc_resp(da, bssid, aid, status_code, seq, out)?;
+    let total = base_len + trailing_ie.len();
+    if out.len() < total {
+        return Err(FrameError::BufferTooSmall);
+    }
+    out[base_len..total].copy_from_slice(trailing_ie);
+    Ok(total)
 }
 
 /// Builds an Open SoftAP 802.11 Association (`fc_lo = 0x10`) or
@@ -3176,6 +3369,7 @@ mod tests {
                 capability: 0x0431,
                 listen_interval: 10,
                 ssid,
+                owe_dh_pubkey: None,
             })
         );
         assert_eq!(

@@ -19,6 +19,8 @@ pub mod ie;
 #[deny(unsafe_code)]
 pub mod kdf;
 #[deny(unsafe_code)]
+pub mod owe;
+#[deny(unsafe_code)]
 pub mod sae;
 
 #[cfg(feature = "c-supplicant-ffi")]

@@ -2,10 +2,13 @@
 
 use crate::crypto::aes::{aes_unwrap, omac1_aes_128, omac1_aes_128_vector};
 use crate::crypto::ccm::rc4_skip_checked;
-use crate::crypto::hash::{ct_eq, hmac_md5_vector, hmac_sha1_vector, zeroize_bytes};
+use crate::crypto::hash::{
+    ct_eq, hmac_md5_vector, hmac_sha1_vector, hmac_sha256_vector, zeroize_bytes,
+};
 use crate::ie::{
     gen_wpa_ie, parse_key_data_kdes, parse_wpa_or_rsn_ie, ParsedKeyData, WPA_CIPHER_AES_128_CMAC,
-    WPA_CIPHER_AES_GMAC_128, WPA_CIPHER_AES_GMAC_256, WPA_CIPHER_TKIP, WPA_KEY_MGMT_PSK_SHA256,
+    WPA_CIPHER_AES_GMAC_128, WPA_CIPHER_AES_GMAC_256, WPA_CIPHER_TKIP, WPA_KEY_MGMT_FT_SAE,
+    WPA_KEY_MGMT_OWE, WPA_KEY_MGMT_PSK_SHA256, WPA_KEY_MGMT_SAE, WPA_KEY_MGMT_SAE_PK,
     WPA_PROTO_RSN, WPA_PROTO_WPA,
 };
 use crate::kdf::{pbkdf2_hmac_sha1, wpa_pmk_to_ptk, Ptk};
@@ -299,6 +302,12 @@ impl WpaStaStateMachine {
         self.clear_ephemeral_secrets();
     }
 
+    /// Installs a freshly derived 32-byte PMK (e.g. from OWE ECDH or SAE).
+    pub fn set_pmk(&mut self, pmk: &[u8; 32]) {
+        self.pmk = *pmk;
+        self.has_pmk = true;
+    }
+
     pub fn set_cached_pmk(&mut self, pmk: &[u8; 32]) {
         self.pmk = *pmk;
         self.has_pmk = true;
@@ -365,7 +374,12 @@ impl WpaStaStateMachine {
     }
 
     fn expected_kver(&self) -> Result<u16, HandshakeError> {
-        if (self.key_mgmt & WPA_KEY_MGMT_PSK_SHA256) != 0 {
+        if (self.key_mgmt
+            & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE | WPA_KEY_MGMT_OWE | WPA_KEY_MGMT_SAE_PK))
+            != 0
+        {
+            Ok(0)
+        } else if (self.key_mgmt & WPA_KEY_MGMT_PSK_SHA256) != 0 {
             Ok(3)
         } else if self.pairwise_supp == WPA_CIPHER_TKIP {
             Ok(1)
@@ -562,7 +576,13 @@ impl WpaStaStateMachine {
                 self.snonce_renew = false;
             }
             self.tptk_anonce = nonce;
-            let sha = (self.key_mgmt & WPA_KEY_MGMT_PSK_SHA256) != 0;
+            let sha = (self.key_mgmt
+                & (WPA_KEY_MGMT_PSK_SHA256
+                    | WPA_KEY_MGMT_SAE
+                    | WPA_KEY_MGMT_FT_SAE
+                    | WPA_KEY_MGMT_OWE
+                    | WPA_KEY_MGMT_SAE_PK))
+                != 0;
             self.tptk.zeroize();
             self.tptk = wpa_pmk_to_ptk(
                 &self.pmk,
@@ -863,6 +883,13 @@ impl Default for WpaStaStateMachine {
 
 fn compute_mic(kver: u16, kck: &[u8; 16], frame: &[u8]) -> Result<[u8; 16], HandshakeError> {
     match kver {
+        0 => {
+            let mut full = ZeroizeBuf::<32>::new();
+            full.0 = hmac_sha256_vector(kck, &[frame]);
+            let mut mic = [0u8; 16];
+            mic.copy_from_slice(&full.0[..16]);
+            Ok(mic)
+        }
         1 => Ok(hmac_md5_vector(kck, &[frame])),
         2 => {
             let mut full = ZeroizeBuf::<20>::new();
@@ -935,7 +962,7 @@ fn decrypt_kd(
     kd: &[u8],
     out: &mut [u8; 256],
 ) -> Result<usize, HandshakeError> {
-    if kv == 2 || kv == 3 {
+    if kv == 0 || kv == 2 || kv == 3 {
         if kd.len() < 16 || !kd.len().is_multiple_of(8) || kd.len() - 8 > out.len() {
             return Err(HandshakeError::DecryptFailed);
         }
