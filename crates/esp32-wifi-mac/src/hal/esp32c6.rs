@@ -11,8 +11,11 @@ use super::{
 };
 use crate::lmac_mmio::WifiMmioBus;
 
-const MODEM_SYSCON_CLK_CONF_REG: u32 = 0x600A_9808;
-const MODEM_SYSCON_MODEM_RST_CONF_REG: u32 = 0x600A_9814;
+// Verified against `esp32c6` PAC `MODEM_SYSCON`
+// (`DR_REG_MODEM_SYSCON_BASE = 0x600A_9800`): `CLK_CONF` is at offset `0x04`
+// and `MODEM_RST_CONF` is at offset `0x10`.
+const MODEM_SYSCON_CLK_CONF_REG: u32 = 0x600A_9804;
+const MODEM_SYSCON_MODEM_RST_CONF_REG: u32 = 0x600A_9810;
 const MODEM_SYSCON_WIFI_CLK_EN_M: u32 = 1 << 0;
 const MODEM_SYSCON_WIFIMAC_RST_M: u32 = 1 << 8;
 const SYSTIMER_BASE: u32 = 0x6000_A000;
