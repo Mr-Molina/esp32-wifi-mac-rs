@@ -2,6 +2,13 @@
 
 > **CRITICAL RULE:** All new entries MUST be prepended directly below this block using the `## YYYY-MM-DD HH:MM | Antigravity | [project-tag] Session Title` header format (`[project-tag]` matches `[a-zA-Z0-9_-]+` so `wakeup_bootstrap.py` extracts `recent_project_tags`). When an agent wakes up, it reads the top entry. When it sleeps (`/goodbye`), it prepends the top entry.
 
+## 2026-12-14 08:09 | Claude Code | [esp32-wifi-mac-rs] Security-core deep code audit (report only)
+**Scope**: Synced main (fast-forward 48 commits to 6156706). Ran /deep-code-audit on the security core: esp32-wpa2, esp32-eap, esp-wifi-sys-esp32-seam, and their seams in esp32-wifi-mac (37 files, 26,768 LOC, 92 auditors). The final findings review returned APPROVED after 2 revision rounds.
+- **Key Outcomes**:
+  - 139 findings (130 active: 2 CRITICAL, 8 HIGH, 42 MEDIUM, 78 LOW; 9 quarantined hypotheses), 17 waves, 100% coverage. User chose Report only: no code changed. CRITICAL: LOGIC-001 Enterprise reconnect skips EAP and uses placeholder PMK 01 00..00 (sta_fsm.rs:2403-2409, 3698-3704; eap_authenticated cleared only at 1451); SEC-001 STA OWE key and SAE rand/mask from next_crypto_seed with no TRNG (sta_fsm.rs:2325-2327, 4153-4162). HIGH: SEC-002 SAE anti-clogging off (ap_fsm), SEC-003 spoofed Auth evicts clients (ap_fsm.rs:3481-3507), SEC-004 FT reassoc with no FTE MIC (sta_fsm.rs:2820-2836), LOGIC-002 FT roam keeps old supplicant state, LOGIC-003 MFPR forces SHA-256 KDF for AKM 2, SEC-005 SAE EAPOL MIC uses HMAC-SHA256 not CMAC, SEC-006 SAE H2E PT not per IEEE and no MAC binding (sae.rs:460-464), SEC-007 WAPI UnicastKeyNegReq overwrites live keys.
+  - **Repo & Hygiene Telemetry**: branch `main` (github_synced) | hygiene `0 secrets, 0 scratch`
+- **Next-Session Handoff Notes**: The matrix at /tmp/audit-esp32-20261213/audit_master_matrix.md is ephemeral and may be gone. To remediate, fix LOGIC-001 and SEC-001 first (wave 1-2); SEC-005, SEC-006 and LOGIC-003 need a published known-answer vector before any change. cargo audit: 0 vulns; heapless has 9 unsound advisories, paste and unsafe-libyaml unmaintained.
+
 ## 2026-12-13 18:46 | Antigravity (IDE) | [esp32-wifi-mac-rs] Swarm Deep Code Audit & Complete Remediation
 **Scope**: Executed /swarm /deep-code-audit across 113 files (88,182 LOC), Carbon final findings review, and Waves A/B/C/R1 remediation across all workspace crates and scripts.
 - **Key Outcomes**:
