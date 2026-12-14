@@ -1078,10 +1078,18 @@ pub fn sanitize_esp32_analog_test_mux() {
     // DEVIATION R8-8: ESP32 RTC/SARADC MMIO addresses exist only on Xtensa esp32 targets. Approved by Jose Molina on 2026-12-14.
     #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
     {
-        const RTC_CNTL_TEST_MUX_REG: usize = 0x3FF4_80BC;
+        const RTC_CNTL_TEST_MUX_REG: usize = 0x3FF4_80A8;
         const RTC_CNTL_TEST_MUX_CLEAR_MASK: u32 = 0xE000_0000;
-        const APB_SARADC_SAR2_PATT_TAB_REGS: [usize; 4] =
-            [0x3FF4_882C, 0x3FF4_8830, 0x3FF4_8834, 0x3FF4_8838];
+        const APB_SARADC_SAR2_PATT_TAB1_REG: usize = 0x3FF6_602C;
+        const APB_SARADC_SAR2_PATT_TAB2_REG: usize = 0x3FF6_6030;
+        const APB_SARADC_SAR2_PATT_TAB3_REG: usize = 0x3FF6_6034;
+        const APB_SARADC_SAR2_PATT_TAB4_REG: usize = 0x3FF6_6038;
+        const APB_SARADC_SAR2_PATT_TAB_REGS: [usize; 4] = [
+            APB_SARADC_SAR2_PATT_TAB1_REG,
+            APB_SARADC_SAR2_PATT_TAB2_REG,
+            APB_SARADC_SAR2_PATT_TAB3_REG,
+            APB_SARADC_SAR2_PATT_TAB4_REG,
+        ];
         const SAR2_PATT_TAB_DEFAULT: u32 = 0x0F0F_0F0F;
 
         with_mmio_rmw_lock(|| {
