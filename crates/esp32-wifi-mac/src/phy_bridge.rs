@@ -1027,11 +1027,12 @@ impl XtensaPhySession {
         // DEVIATION R8-8: Target-conditional ESP32 RF clock, DPORT, analog mux, and esp_phy initialization. Approved by Jose Molina on 2026-12-14.
         #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
         {
+            // Link-anchor return value is discarded after black-box retention.
             let _ = core::hint::black_box(esp_wifi_sys_esp32::force_rf_clock_link());
             Self::enable_dport_wifi_clocks();
             sanitize_esp32_analog_test_mux();
 
-            let clock_guard = with_mmio_rmw_lock(|| esp_phy::enable_phy_clock());
+            let clock_guard = with_mmio_rmw_lock(esp_phy::enable_phy_clock);
             let init_guard = esp_phy::enable_phy();
             PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);
 
