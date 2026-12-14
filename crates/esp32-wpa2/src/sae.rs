@@ -455,32 +455,164 @@ fn scalar_mul(k: U256, p: EcPoint) -> Option<EcPoint> {
     acc.to_affine()
 }
 
-/// Derives the P-256 Password Element (PWE) via WPA3-SAE Hash-to-Element (H2E)
-/// per IEEE 802.11-2020 Clause 12.4.4.2.3 and RFC 9380 `P256_XMD:SHA-256_SSWU_RO_`.
-pub fn derive_pwe_h2e(
+/// RFC 5869 `HKDF-Expand` with HMAC-SHA256 (`1`-byte counter, no NUL suffix).
+fn hkdf_expand_sha256(prk: &[u8; 32], info: &[u8], out: &mut [u8]) {
+    let mut prev = [0u8; 32];
+    let mut prev_len = 0usize;
+    let mut written = 0usize;
+    let mut ctr = 1u8;
+    while written < out.len() && ctr < 255 {
+        let ctr_buf = [ctr];
+        let block = hmac_sha256_vector(prk, &[&prev[..prev_len], info, &ctr_buf]);
+        let take = (out.len() - written).min(32);
+        out[written..written + take].copy_from_slice(&block[..take]);
+        prev = block;
+        prev_len = 32;
+        written += take;
+        ctr += 1;
+    }
+    zeroize_bytes(&mut prev);
+}
+
+/// RFC 5869 `HKDF-Expand` with HMAC-SHA384 (`1`-byte counter, no NUL suffix).
+fn hkdf_expand_sha384(prk: &[u8; 48], info: &[u8], out: &mut [u8]) {
+    let mut prev = [0u8; 48];
+    let mut prev_len = 0usize;
+    let mut written = 0usize;
+    let mut ctr = 1u8;
+    while written < out.len() && ctr < 255 {
+        let ctr_buf = [ctr];
+        let block = hmac_sha384_vector(prk, &[&prev[..prev_len], info, &ctr_buf]);
+        let take = (out.len() - written).min(48);
+        out[written..written + take].copy_from_slice(&block[..take]);
+        prev = block;
+        prev_len = 48;
+        written += take;
+        ctr += 1;
+    }
+    zeroize_bytes(&mut prev);
+}
+
+/// Derives the P-256 Password Element Token (`PT`) via WPA3-SAE H2E
+/// per IEEE 802.11-2020 Clause 12.4.4.2.3 (`sae_derive_pt_ecc`).
+pub fn derive_pt_h2e(
     ssid: &[u8],
     password: &[u8],
     identifier: Option<&[u8]>,
 ) -> Result<EcPoint, SaeError> {
     let id_slice = identifier.unwrap_or(&[]);
     let mut pwd_seed = hmac_sha256_vector(ssid, &[password, id_slice]);
-    let pt = hash_to_curve_p256(&pwd_seed, b"SAE Hash to Element");
+    let mut val1 = [0u8; 48];
+    let mut val2 = [0u8; 48];
+    hkdf_expand_sha256(&pwd_seed, b"SAE Hash to Element u1 P1", &mut val1);
+    hkdf_expand_sha256(&pwd_seed, b"SAE Hash to Element u2 P2", &mut val2);
     zeroize_bytes(&mut pwd_seed);
-    Ok(pt)
+
+    let u1 = reduce_48_mod_p256(&val1);
+    let u2 = reduce_48_mod_p256(&val2);
+    zeroize_bytes(&mut val1);
+    zeroize_bytes(&mut val2);
+
+    let p1 = map_to_curve_simple_swu_p256(&u1.to_be_bytes());
+    let p2 = map_to_curve_simple_swu_p256(&u2.to_be_bytes());
+    let sum = JacobianPoint::from_affine(p1).add(JacobianPoint::from_affine(p2));
+    sum.to_affine().ok_or(SaeError::PweDerivationFailed)
 }
 
-/// Derives the P-384 Password Element (PWE) via WPA3-SAE Hash-to-Element (H2E)
-/// per IEEE 802.11-2020 Clause 12.4.4.2.3 and RFC 9380 `P384_XMD:SHA-384_SSWU_RO_`.
-pub fn derive_pwe_h2e_p384(
+/// Derives the per-session P-256 `PWE` from `PT` and sorted peer MACs
+/// per IEEE 802.11-2020 Clause 12.4.4.3.3 (`sae_derive_pwe_from_pt_ecc`).
+pub fn derive_pwe_from_pt(
+    pt: &EcPoint,
+    addr1: &[u8; 6],
+    addr2: &[u8; 6],
+) -> Result<EcPoint, SaeError> {
+    let (max_addr, min_addr) = if addr1 >= addr2 {
+        (addr1, addr2)
+    } else {
+        (addr2, addr1)
+    };
+    let zero_salt = [0u8; 32];
+    let mut val_bytes = hmac_sha256_vector(&zero_salt, &[max_addr, min_addr]);
+    let q_minus_1 = P256_Q.sub_mod(U256::ONE, P256_Q);
+    let val = U256::from_be_bytes(&val_bytes)
+        .reduce_once(q_minus_1)
+        .add_mod(U256::ONE, P256_Q);
+    zeroize_bytes(&mut val_bytes);
+    scalar_mul(val, *pt).ok_or(SaeError::PweDerivationFailed)
+}
+
+/// Derives the P-256 Password Element (`PWE`) via WPA3-SAE H2E with MAC binding
+/// per IEEE 802.11-2020 Clauses 12.4.4.2.3 and 12.4.4.3.3.
+pub fn derive_pwe_h2e(
+    ssid: &[u8],
+    password: &[u8],
+    identifier: Option<&[u8]>,
+    addr1: &[u8; 6],
+    addr2: &[u8; 6],
+) -> Result<EcPoint, SaeError> {
+    let pt = derive_pt_h2e(ssid, password, identifier)?;
+    derive_pwe_from_pt(&pt, addr1, addr2)
+}
+
+/// Derives the P-384 Password Element Token (`PT`) via WPA3-SAE H2E
+/// per IEEE 802.11-2020 Clause 12.4.4.2.3 (`sae_derive_pt_ecc`).
+pub fn derive_pt_h2e_p384(
     ssid: &[u8],
     password: &[u8],
     identifier: Option<&[u8]>,
 ) -> Result<EcPoint384, SaeError> {
     let id_slice = identifier.unwrap_or(&[]);
     let mut pwd_seed = hmac_sha384_vector(ssid, &[password, id_slice]);
-    let pt = hash_to_curve_p384(&pwd_seed, b"SAE Hash to Element");
+    let mut val1 = [0u8; 72];
+    let mut val2 = [0u8; 72];
+    hkdf_expand_sha384(&pwd_seed, b"SAE Hash to Element u1 P1", &mut val1);
+    hkdf_expand_sha384(&pwd_seed, b"SAE Hash to Element u2 P2", &mut val2);
     zeroize_bytes(&mut pwd_seed);
-    Ok(pt)
+
+    let u1 = reduce_72_mod_p384(&val1);
+    let u2 = reduce_72_mod_p384(&val2);
+    zeroize_bytes(&mut val1);
+    zeroize_bytes(&mut val2);
+
+    let p1 = map_to_curve_simple_swu_p384(&u1.to_be_bytes());
+    let p2 = map_to_curve_simple_swu_p384(&u2.to_be_bytes());
+    let sum = JacobianPoint384::from_affine(p1).add(JacobianPoint384::from_affine(p2));
+    sum.to_affine().ok_or(SaeError::PweDerivationFailed)
+}
+
+/// Derives the per-session P-384 `PWE` from `PT` and sorted peer MACs
+/// per IEEE 802.11-2020 Clause 12.4.4.3.3 (`sae_derive_pwe_from_pt_ecc`).
+pub fn derive_pwe_from_pt_p384(
+    pt: &EcPoint384,
+    addr1: &[u8; 6],
+    addr2: &[u8; 6],
+) -> Result<EcPoint384, SaeError> {
+    let (max_addr, min_addr) = if addr1 >= addr2 {
+        (addr1, addr2)
+    } else {
+        (addr2, addr1)
+    };
+    let zero_salt = [0u8; 48];
+    let mut val_bytes = hmac_sha384_vector(&zero_salt, &[max_addr, min_addr]);
+    let n_minus_1 = P384_N.sub_mod(U384::ONE, P384_N);
+    let val = U384::from_be_bytes(&val_bytes)
+        .reduce_once(n_minus_1)
+        .add_mod(U384::ONE, P384_N);
+    zeroize_bytes(&mut val_bytes);
+    scalar_mul_p384(val, *pt).ok_or(SaeError::PweDerivationFailed)
+}
+
+/// Derives the P-384 Password Element (`PWE`) via WPA3-SAE H2E with MAC binding
+/// per IEEE 802.11-2020 Clauses 12.4.4.2.3 and 12.4.4.3.3.
+pub fn derive_pwe_h2e_p384(
+    ssid: &[u8],
+    password: &[u8],
+    identifier: Option<&[u8]>,
+    addr1: &[u8; 6],
+    addr2: &[u8; 6],
+) -> Result<EcPoint384, SaeError> {
+    let pt = derive_pt_h2e_p384(ssid, password, identifier)?;
+    derive_pwe_from_pt_p384(&pt, addr1, addr2)
 }
 
 /// Derives the P-256 Password Element (PWE) via IEEE 802.11-2020 Clause 12.4.4.2.2
@@ -757,6 +889,15 @@ const P384_B: U384 = U384([
     0x181D_9C6E_FE81_4112,
     0x988E_056B_E3F8_2D19,
     0xB331_2FA7_E23E_E7E4,
+]);
+
+const P384_N: U384 = U384([
+    0xECEC_196A_CCC5_2973,
+    0x581A_0DB2_48B0_A77A,
+    0xC763_4D81_F437_2DDF,
+    0xFFFF_FFFF_FFFF_FFFF,
+    0xFFFF_FFFF_FFFF_FFFF,
+    0xFFFF_FFFF_FFFF_FFFF,
 ]);
 
 impl U384 {
@@ -1043,6 +1184,22 @@ impl JacobianPoint384 {
         res = Self::ct_select(res, rhs, p_inf);
         Self::ct_select(res, self, q_inf)
     }
+}
+
+/// Constant-time P-384 scalar multiplication `k * P`.
+fn scalar_mul_p384(k: U384, p: EcPoint384) -> Option<EcPoint384> {
+    let base = JacobianPoint384::from_affine(p);
+    let mut acc = JacobianPoint384::INFINITY;
+    let mut bit_idx = 384usize;
+    while bit_idx > 0 {
+        bit_idx -= 1;
+        acc = acc.double();
+        let word = bit_idx / 64;
+        let bit = (k.0[word] >> (bit_idx % 64)) & 1;
+        let added = acc.add(base);
+        acc = JacobianPoint384::ct_select(acc, added, bit);
+    }
+    acc.to_affine()
 }
 
 fn expand_message_xmd_sha384(msg: &[u8], dst: &[u8], out: &mut [u8]) {
@@ -1441,8 +1598,12 @@ mod tests {
     #[test]
     fn test_sae_p256_key_exchange_matches_and_rejects_bad_password_or_tamper() {
         let ssid = b"TestWPA3Network";
-        let sta_pwe = derive_pwe_h2e(ssid, b"correct-horse-battery", None).expect("sta pwe");
-        let ap_pwe = derive_pwe_h2e(ssid, b"correct-horse-battery", None).expect("ap pwe");
+        let sta_mac = [0x02, 0x00, 0x00, 0x00, 0x02, 0x00];
+        let ap_mac = [0x02, 0x00, 0x00, 0x00, 0x01, 0x00];
+        let sta_pwe =
+            derive_pwe_h2e(ssid, b"correct-horse-battery", None, &sta_mac, &ap_mac).expect("sta");
+        let ap_pwe =
+            derive_pwe_h2e(ssid, b"correct-horse-battery", None, &ap_mac, &sta_mac).expect("ap");
         assert_eq!(sta_pwe, ap_pwe);
         assert!(sta_pwe.is_on_curve());
 
@@ -1477,7 +1638,8 @@ mod tests {
         );
 
         // Wrong password must fail confirm verification.
-        let wrong_pwe = derive_pwe_h2e(ssid, b"wrong-password", None).expect("wrong pwe");
+        let wrong_pwe =
+            derive_pwe_h2e(ssid, b"wrong-password", None, &sta_mac, &ap_mac).expect("wrong pwe");
         let mut rogue = SaeState::new(wrong_pwe);
         let rogue_commit = rogue
             .build_commit(&[0x55u8; 32], &[0x66u8; 32])
@@ -1490,6 +1652,118 @@ mod tests {
         assert_eq!(
             ap2.process_confirm(&rogue_confirm),
             Err(SaeError::ConfirmMismatch)
+        );
+    }
+
+    #[test]
+    fn test_sae_h2e_pt_and_pwe_hostap_known_answer_vectors() {
+        let ssid = b"TestSAE-H2E";
+        let pass = b"correct horse battery staple";
+        let aa = [0x02, 0x00, 0x00, 0x00, 0x01, 0x00];
+        let spa = [0x02, 0x00, 0x00, 0x00, 0x02, 0x00];
+        let other = [0x02, 0x00, 0x00, 0x00, 0x03, 0x00];
+
+        // 1. Group 19 (P-256), no identifier.
+        let pt = derive_pt_h2e(ssid, pass, None).expect("pt p256");
+        assert!(pt.is_on_curve());
+        assert_eq!(
+            pt.x_bytes(),
+            [
+                0xb0, 0x46, 0x2e, 0xa8, 0x7c, 0x64, 0xf7, 0x2b, 0x57, 0x7f, 0x4d, 0x1a, 0xca, 0x9c,
+                0xe8, 0x13, 0x99, 0xdc, 0x15, 0x28, 0x4b, 0xe5, 0x77, 0x9f, 0x9e, 0x48, 0xf7, 0x2d,
+                0x11, 0x70, 0x50, 0x97,
+            ]
+        );
+        assert_eq!(
+            pt.y_bytes(),
+            [
+                0x32, 0x4e, 0x43, 0xe8, 0xce, 0x01, 0x80, 0x96, 0x78, 0xd1, 0x0d, 0xf7, 0xae, 0x1a,
+                0xe5, 0x49, 0xda, 0x3e, 0xb5, 0x4b, 0x93, 0x48, 0x8b, 0x73, 0xb8, 0x0a, 0x78, 0x21,
+                0x12, 0xbf, 0x4a, 0x46,
+            ]
+        );
+        let pwe_a = derive_pwe_h2e(ssid, pass, None, &aa, &spa).expect("pwe a");
+        let pwe_b = derive_pwe_h2e(ssid, pass, None, &spa, &aa).expect("pwe b");
+        let pwe_other = derive_pwe_h2e(ssid, pass, None, &aa, &other).expect("pwe other");
+        assert_eq!(pwe_a, pwe_b);
+        assert_ne!(pwe_a, pwe_other, "PWE must bind peer MAC addresses");
+        assert_ne!(pwe_a, pt, "PWE must not equal raw PT");
+        assert_eq!(
+            pwe_a.x_bytes(),
+            [
+                0x02, 0x03, 0xe8, 0x7b, 0x38, 0x9f, 0x48, 0x6c, 0xed, 0x92, 0xe7, 0x12, 0xc6, 0xe9,
+                0xb6, 0xc0, 0x0f, 0xa6, 0xfa, 0xbb, 0x41, 0xda, 0x34, 0xdd, 0xf0, 0x42, 0x0a, 0x87,
+                0x3b, 0x82, 0x05, 0x99,
+            ]
+        );
+        assert_eq!(
+            pwe_a.y_bytes(),
+            [
+                0x7f, 0x5e, 0x61, 0x27, 0x12, 0x7f, 0x14, 0x30, 0xe4, 0xdc, 0xf7, 0x44, 0x6a, 0x32,
+                0x49, 0x57, 0x06, 0x70, 0x53, 0x77, 0xa9, 0x37, 0x75, 0x89, 0xb6, 0x6e, 0x71, 0x15,
+                0x12, 0x2b, 0x4f, 0x31,
+            ]
+        );
+
+        // 2. Group 19 (P-256), with password identifier "device-42".
+        let pt_id = derive_pt_h2e(ssid, pass, Some(b"device-42")).expect("pt id");
+        assert_eq!(
+            pt_id.x_bytes(),
+            [
+                0x0e, 0xc6, 0xca, 0xd5, 0x61, 0x78, 0x9a, 0x60, 0x0c, 0xb8, 0x7a, 0x2d, 0xfa, 0xa8,
+                0x22, 0x84, 0x37, 0x41, 0x3b, 0x22, 0x24, 0xc6, 0x4d, 0x87, 0xc0, 0xa2, 0xc6, 0xb9,
+                0x72, 0xad, 0xee, 0x50,
+            ]
+        );
+        let pwe_id = derive_pwe_h2e(ssid, pass, Some(b"device-42"), &aa, &spa).expect("pwe id");
+        assert_eq!(
+            pwe_id.x_bytes(),
+            [
+                0x40, 0x95, 0x49, 0x93, 0x08, 0x83, 0x44, 0xeb, 0x14, 0xe9, 0x07, 0xba, 0x05, 0x51,
+                0x7e, 0xce, 0xe5, 0x68, 0x38, 0x56, 0x83, 0xdb, 0x38, 0xf5, 0x5c, 0xe8, 0xf0, 0x21,
+                0xdf, 0xec, 0x2d, 0x2b,
+            ]
+        );
+        assert_eq!(
+            pwe_id.y_bytes(),
+            [
+                0x16, 0x6b, 0x34, 0x86, 0xb5, 0xfc, 0x7a, 0x50, 0x5f, 0xfc, 0x5b, 0xf6, 0x1f, 0x0d,
+                0x4e, 0xfb, 0x96, 0x17, 0x6e, 0xe7, 0xe8, 0x26, 0x23, 0x0b, 0xe2, 0xa2, 0x02, 0xa8,
+                0xbf, 0x99, 0xd3, 0xfa,
+            ]
+        );
+
+        // 3. Group 20 (P-384), no identifier.
+        let pt384 = derive_pt_h2e_p384(ssid, pass, None).expect("pt p384");
+        assert!(pt384.is_on_curve());
+        assert_eq!(
+            pt384.x_bytes(),
+            [
+                0x00, 0x5c, 0xd3, 0x97, 0xde, 0x9d, 0x90, 0x70, 0xf9, 0xe8, 0xfe, 0x90, 0xd5, 0x4a,
+                0x3c, 0xa3, 0x01, 0x04, 0x35, 0x8a, 0x3e, 0x52, 0xf5, 0x9c, 0xa6, 0xeb, 0xfd, 0xc3,
+                0x74, 0x78, 0xd8, 0x0a, 0xe1, 0xa0, 0x76, 0xe2, 0xe0, 0x73, 0xe5, 0x91, 0x5f, 0xb8,
+                0xfd, 0x24, 0x1a, 0xfa, 0x8e, 0xe9,
+            ]
+        );
+        let pwe384 = derive_pwe_h2e_p384(ssid, pass, None, &aa, &spa).expect("pwe p384");
+        assert!(pwe384.is_on_curve());
+        assert_eq!(
+            pwe384.x_bytes(),
+            [
+                0xf1, 0x29, 0x1d, 0x46, 0xac, 0x7e, 0xcb, 0x95, 0x7e, 0xf6, 0xc9, 0x28, 0xb5, 0x77,
+                0xda, 0x4b, 0x2f, 0x4c, 0x7f, 0xbd, 0xac, 0x41, 0xf3, 0x2c, 0xee, 0xa7, 0xf3, 0x8f,
+                0xca, 0xb2, 0xeb, 0xe1, 0x22, 0xf3, 0x14, 0x59, 0xb0, 0xc3, 0x55, 0xf4, 0xac, 0x26,
+                0xd1, 0x42, 0xef, 0x3a, 0x21, 0x09,
+            ]
+        );
+        assert_eq!(
+            pwe384.y_bytes(),
+            [
+                0x7f, 0x3a, 0x8c, 0xf4, 0x63, 0xfd, 0xab, 0xbb, 0xec, 0x64, 0xba, 0xdd, 0x58, 0x39,
+                0x96, 0x11, 0x1c, 0x45, 0xef, 0xe6, 0x3c, 0x44, 0x1e, 0xa3, 0x70, 0xf1, 0xc9, 0x63,
+                0xbe, 0xd0, 0x3c, 0x1b, 0xf3, 0x1e, 0x8a, 0x56, 0xa7, 0xd4, 0xd3, 0x27, 0x7f, 0xa9,
+                0x83, 0x75, 0x13, 0xe6, 0x9e, 0xcd,
+            ]
         );
     }
 

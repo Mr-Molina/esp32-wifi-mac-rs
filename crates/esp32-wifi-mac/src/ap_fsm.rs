@@ -9,7 +9,7 @@
 use core::fmt;
 
 use esp32_wpa2::authenticator::{
-    build_group_m1, generate_gtk, generate_igtk, generate_nonce, toggle_gtk_key_id,
+    build_group_m1_for_akm, generate_gtk, generate_igtk, generate_nonce, toggle_gtk_key_id,
     validate_group_m2_key_info, validate_msg2_key_info, validate_msg2_rsn_ie,
     validate_msg4_key_info, HardwareTrng,
 };
@@ -31,7 +31,7 @@ fn zeroize_bytes(buf: &mut [u8]) {
 use esp32_wpa2::ie::{
     build_owe_dh_ie, build_rsnxe_h2e, gen_rsn_ie_multi_akm, gen_wpa_ie, parse_wpa_or_rsn_ie,
     RSNXE_CAPA_SAE_H2E, WPA_CIPHER_AES_128_CMAC, WPA_CIPHER_CCMP, WPA_KEY_MGMT_OWE,
-    WPA_KEY_MGMT_PSK, WPA_KEY_MGMT_SAE, WPA_PROTO_RSN,
+    WPA_KEY_MGMT_PSK, WPA_KEY_MGMT_PSK_SHA256, WPA_KEY_MGMT_SAE, WPA_PROTO_RSN,
 };
 use esp32_wpa2::kdf::{pbkdf2_hmac_sha1, wpa_pmk_to_ptk, Ptk};
 use esp32_wpa2::owe::OweState;
@@ -95,6 +95,10 @@ use crate::rate_ctrl::RateController;
 use crate::regs::WifiPhyRate;
 
 /// Maximum number of concurrent SoftAP stations tracked by [`ApMacCore`].
+#[cfg(feature = "compact")]
+pub const MAX_AP_CLIENTS: usize = 4;
+/// Maximum number of concurrent SoftAP stations tracked by [`ApMacCore`].
+#[cfg(not(feature = "compact"))]
 pub const MAX_AP_CLIENTS: usize = 10;
 
 /// Beacon transmit cadence in milliseconds (100 ms / ~100 TU).
@@ -129,6 +133,9 @@ const STATUS_SUCCESS: u16 = 0;
 
 /// IEEE 802.11 Status Code 13: Authentication algorithm not supported.
 const STATUS_UNSUPPORTED_AUTH_ALG: u16 = 13;
+
+/// IEEE 802.11 Status Code 17: Association/Authentication denied because AP is unable to handle additional associated STAs.
+const STATUS_AP_UNABLE_TO_HANDLE_NEW_STA: u16 = 17;
 
 /// IEEE 802.11 Reason Code 3: Deauthenticated because sending STA is leaving.
 const REASON_DEAUTH_LEAVING: u16 = 3;
@@ -380,7 +387,22 @@ const AP_GTK_KEY_SLOT_2: u8 = 3;
 const AP_PTK_KEY_SLOT_START: u8 = 5;
 const AP_PTK_KEY_SLOT_END: u8 = 19;
 const AP_PTK_SLOT_COUNT: usize = (AP_PTK_KEY_SLOT_END - AP_PTK_KEY_SLOT_START + 1) as usize;
+#[cfg(feature = "compact")]
+const AP_PS_QUEUE_CAP: usize = 1;
+#[cfg(not(feature = "compact"))]
 const AP_PS_QUEUE_CAP: usize = 4;
+#[cfg(feature = "compact")]
+const AP_BA_WIN: usize = 1;
+#[cfg(not(feature = "compact"))]
+const AP_BA_WIN: usize = 8;
+#[cfg(feature = "compact")]
+const AP_FRAG_SLOTS: usize = 0;
+#[cfg(not(feature = "compact"))]
+const AP_FRAG_SLOTS: usize = 4;
+#[cfg(feature = "compact")]
+const SAE_ANTICLOG_THRESHOLD: usize = 2;
+#[cfg(not(feature = "compact"))]
+const SAE_ANTICLOG_THRESHOLD: usize = 5;
 const AP_PS_FRAME_MAX: usize = 1600;
 const AP_DTIM_PERIOD: u8 = 2;
 
@@ -423,11 +445,20 @@ impl PsClientQueue {
         self.len == 0
     }
 
+    #[inline]
+    const fn wrap_idx(idx: usize) -> usize {
+        if idx >= AP_PS_QUEUE_CAP {
+            idx - AP_PS_QUEUE_CAP
+        } else {
+            idx
+        }
+    }
+
     fn push(&mut self, eth_frame: &[u8]) -> bool {
         if self.len >= AP_PS_QUEUE_CAP || eth_frame.len() > AP_PS_FRAME_MAX {
             return false;
         }
-        let tail = (self.head + self.len) % AP_PS_QUEUE_CAP;
+        let tail = Self::wrap_idx(self.head + self.len);
         self.frames[tail][..eth_frame.len()].copy_from_slice(eth_frame);
         self.lens[tail] = eth_frame.len() as u16;
         self.len += 1;
@@ -443,7 +474,7 @@ impl PsClientQueue {
             return None;
         }
         out[..n].copy_from_slice(&self.frames[self.head][..n]);
-        self.head = (self.head + 1) % AP_PS_QUEUE_CAP;
+        self.head = Self::wrap_idx(self.head + 1);
         self.len -= 1;
         Some((n, self.len > 0))
     }
@@ -486,6 +517,7 @@ struct ApClient {
     rx_pn: u64,
     rx_replay_qos: [CcmpReplayWindow64; 16],
     sae: Option<SaeState>,
+    pending_sae: Option<SaeState>,
     pmk: [u8; 32],
     key_mgmt: u32,
     pmf_active: bool,
@@ -516,6 +548,7 @@ impl ApClient {
             rx_pn: 0,
             rx_replay_qos: [CcmpReplayWindow64::new(); 16],
             sae: None,
+            pending_sae: None,
             pmk: [0u8; 32],
             key_mgmt: WPA_KEY_MGMT_PSK,
             pmf_active: false,
@@ -546,6 +579,7 @@ impl Drop for ApClient {
         self.ptk.zeroize();
         self.ptk_cipher = None;
         self.sae = None;
+        self.pending_sae = None;
     }
 }
 
@@ -580,12 +614,12 @@ pub struct ApMacCore {
     gtk_key_id: u8,
     group_tx_pn: u64,
     nonce_counter: u64,
-    rx_ba: RxBaSession<8>,
+    rx_ba: RxBaSession<AP_BA_WIN>,
     rx_ba_peer: Option<[u8; 6]>,
-    tx_ba: TxBaSession<8>,
+    tx_ba: TxBaSession<AP_BA_WIN>,
     tx_ba_peer: Option<[u8; 6]>,
     dup_cache: DupCache<32>,
-    frag_reasm: FragReassembler<4>,
+    frag_reasm: FragReassembler<AP_FRAG_SLOTS>,
     protocol_mode: WifiProtocolMode,
     sae_anticlog_enabled: bool,
     sae_anticlog_secret: [u8; 32],
@@ -730,7 +764,12 @@ impl ApMacCore {
         // before `slot.assume_init_mut()`.
         unsafe {
             core::ptr::addr_of_mut!((*ptr).config).write(cfg);
-            core::ptr::addr_of_mut!((*ptr).clients).write([EMPTY_CLIENT_SLOT; MAX_AP_CLIENTS]);
+            let clients_ptr = core::ptr::addr_of_mut!((*ptr).clients).cast::<Option<ApClient>>();
+            let mut client_idx = 0usize;
+            while client_idx < MAX_AP_CLIENTS {
+                clients_ptr.add(client_idx).write(None);
+                client_idx += 1;
+            }
             core::ptr::addr_of_mut!((*ptr).tx_seq).write(0);
             core::ptr::addr_of_mut!((*ptr).tid_seq_num).write([0u16; 8]);
             core::ptr::addr_of_mut!((*ptr).last_beacon_ms).write(None);
@@ -1014,8 +1053,9 @@ impl ApMacCore {
             if let Some((sta_mac, replay, key_mgmt, mut kck, mut kek, pn)) = req {
                 let kver = self.eapol_kver(key_mgmt);
                 let mut eapol = [0u8; 160];
-                if let Ok(len) = build_group_m1(
+                if let Ok(len) = build_group_m1_for_akm(
                     kver,
+                    key_mgmt,
                     replay,
                     self.gtk_key_id,
                     &self.gtk,
@@ -1337,7 +1377,7 @@ impl ApMacCore {
             self.config.ap_mac,
             dialog_token,
             tid,
-            8,
+            AP_BA_WIN as u16,
             start_seq,
             seq,
         )
@@ -1347,12 +1387,12 @@ impl ApMacCore {
 
     /// Returns a shared reference to the SoftAP TX BlockAck session.
     #[must_use]
-    pub const fn tx_ba(&self) -> &TxBaSession<8> {
+    pub const fn tx_ba(&self) -> &TxBaSession<AP_BA_WIN> {
         &self.tx_ba
     }
 
     /// Returns a mutable reference to the SoftAP TX BlockAck session.
-    pub fn tx_ba_mut(&mut self) -> &mut TxBaSession<8> {
+    pub fn tx_ba_mut(&mut self) -> &mut TxBaSession<AP_BA_WIN> {
         &mut self.tx_ba
     }
 
@@ -1978,6 +2018,21 @@ impl ApMacCore {
         true
     }
 
+    fn pending_sae_commit_count(&self, exclude_mac: &[u8; 6]) -> usize {
+        let mut count = 0usize;
+        for slot in &self.clients {
+            let Some(c) = slot.as_ref() else {
+                continue;
+            };
+            if &c.mac != exclude_mac
+                && (c.state == ApClientState::SaeCommitSent || c.pending_sae.is_some())
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
     fn handle_auth_req(
         &mut self,
         parsed: &crate::frames_80211::ParsedFrame<'_>,
@@ -2015,17 +2070,17 @@ impl ApMacCore {
                 if group != SAE_GROUP_P256 {
                     return;
                 }
+                let require_token = self.sae_anticlog_enabled
+                    || self.pending_sae_commit_count(&parsed.addr2) >= SAE_ANTICLOG_THRESHOLD;
                 let commit_off = if body.len() > 2 + 96 {
                     let tok_len = body.len() - (2 + 96);
                     let token = &body[2..2 + tok_len];
-                    if self.sae_anticlog_enabled
-                        && !verify_anticlog_token(
-                            &self.sae_anticlog_secret,
-                            &parsed.addr2,
-                            group,
-                            token,
-                        )
-                    {
+                    if !verify_anticlog_token(
+                        &self.sae_anticlog_secret,
+                        &parsed.addr2,
+                        group,
+                        token,
+                    ) {
                         let tok =
                             compute_anticlog_token(&self.sae_anticlog_secret, &parsed.addr2, group);
                         let seq = self.next_seq();
@@ -2042,7 +2097,7 @@ impl ApMacCore {
                     }
                     2 + tok_len
                 } else {
-                    if self.sae_anticlog_enabled {
+                    if require_token {
                         let tok =
                             compute_anticlog_token(&self.sae_anticlog_secret, &parsed.addr2, group);
                         let seq = self.next_seq();
@@ -2080,6 +2135,8 @@ impl ApMacCore {
                         self.config.ssid_bytes(),
                         self.config.passphrase_bytes(),
                         None,
+                        &self.config.ap_mac,
+                        &parsed.addr2,
                     )
                 } else {
                     derive_pwe_hp(
@@ -2103,15 +2160,53 @@ impl ApMacCore {
                 if sae.process_commit(&peer_commit).is_err() {
                     return;
                 }
-                if let Some(released_slot) = self.upsert_authenticated_client(parsed.addr2, now_ms)
-                {
-                    let _ = sink.on_clear_ccmp_slot(released_slot);
-                }
-                if let Some(slot_idx) = self.find_client_slot(&parsed.addr2) {
-                    if let Some(client) = self.clients[slot_idx].as_mut() {
-                        client.state = ApClientState::SaeCommitSent;
-                        client.sae = Some(sae);
-                        client.key_mgmt = WPA_KEY_MGMT_SAE;
+                let preserve_existing = self
+                    .find_client_slot(&parsed.addr2)
+                    .and_then(|idx| self.clients[idx].as_ref())
+                    .is_some_and(|c| {
+                        matches!(
+                            c.state,
+                            ApClientState::Authorized
+                                | ApClientState::GroupRekeySent
+                                | ApClientState::FourWayM1Sent
+                                | ApClientState::FourWayM3Sent
+                        ) || (c.state == ApClientState::Authenticated
+                            && c.key_mgmt == WPA_KEY_MGMT_SAE)
+                    });
+                if preserve_existing {
+                    if let Some(slot_idx) = self.find_client_slot(&parsed.addr2) {
+                        if let Some(client) = self.clients[slot_idx].as_mut() {
+                            client.pending_sae = Some(sae);
+                        }
+                    }
+                } else {
+                    match self.try_upsert_authenticated_client(parsed.addr2, now_ms) {
+                        Ok(Some(released_slot)) => {
+                            let _ = sink.on_clear_ccmp_slot(released_slot);
+                        }
+                        Ok(None) => {}
+                        Err(()) => {
+                            let seq = self.next_seq();
+                            if let Ok(len) = build_open_auth_resp(
+                                &parsed.addr2,
+                                &self.config.ap_mac,
+                                1,
+                                STATUS_AP_UNABLE_TO_HANDLE_NEW_STA,
+                                seq,
+                                &mut buf,
+                            ) {
+                                buf[24..26].copy_from_slice(&3u16.to_le_bytes());
+                                let _ = sink.send_mpdu(&buf[..len], WifiPhyRate::Rate1mL, true);
+                            }
+                            return;
+                        }
+                    }
+                    if let Some(slot_idx) = self.find_client_slot(&parsed.addr2) {
+                        if let Some(client) = self.clients[slot_idx].as_mut() {
+                            client.state = ApClientState::SaeCommitSent;
+                            client.sae = Some(sae);
+                            client.key_mgmt = WPA_KEY_MGMT_SAE;
+                        }
                     }
                 }
                 self.last_activity_ms = now_ms;
@@ -2140,30 +2235,79 @@ impl ApMacCore {
                 let Some(slot_idx) = self.find_client_slot(&parsed.addr2) else {
                     return;
                 };
-                let res = self.clients[slot_idx].as_mut().and_then(|client| {
-                    if client.state != ApClientState::SaeCommitSent {
-                        return None;
-                    }
-                    let sae = client.sae.as_mut()?;
-                    let mut pmk = sae.process_confirm(&peer_confirm).ok()?;
-                    if ct_eq(&pmk, &[0u8; 32]) {
-                        zeroize_bytes(&mut pmk);
-                        return None;
-                    }
-                    let own_confirm = match sae.build_confirm() {
-                        Ok(c) => c,
-                        Err(_) => {
+                enum ConfirmOutcome {
+                    Normal(SaeConfirm),
+                    ReplaceFromPending {
+                        pmk: [u8; 32],
+                        own_confirm: SaeConfirm,
+                    },
+                }
+                let outcome = self.clients[slot_idx].as_mut().and_then(|client| {
+                    if client.state == ApClientState::SaeCommitSent {
+                        let sae = client.sae.as_mut()?;
+                        let mut pmk = sae.process_confirm(&peer_confirm).ok()?;
+                        if ct_eq(&pmk, &[0u8; 32]) {
                             zeroize_bytes(&mut pmk);
                             return None;
                         }
-                    };
-                    client.pmk = pmk;
-                    zeroize_bytes(&mut pmk);
-                    client.state = ApClientState::Authenticated;
-                    client.key_mgmt = WPA_KEY_MGMT_SAE;
-                    client.last_seen_ms = now_ms;
-                    Some(own_confirm)
+                        let own_confirm = match sae.build_confirm() {
+                            Ok(c) => c,
+                            Err(_) => {
+                                zeroize_bytes(&mut pmk);
+                                return None;
+                            }
+                        };
+                        client.pmk = pmk;
+                        zeroize_bytes(&mut pmk);
+                        client.pending_sae = None;
+                        client.state = ApClientState::Authenticated;
+                        client.key_mgmt = WPA_KEY_MGMT_SAE;
+                        client.last_seen_ms = now_ms;
+                        Some(ConfirmOutcome::Normal(own_confirm))
+                    } else if client.pending_sae.is_some()
+                        && !(client.state.is_authorized() && client.pmf_active)
+                    {
+                        let sae = client.pending_sae.as_mut()?;
+                        let mut pmk = sae.process_confirm(&peer_confirm).ok()?;
+                        if ct_eq(&pmk, &[0u8; 32]) {
+                            zeroize_bytes(&mut pmk);
+                            return None;
+                        }
+                        let own_confirm = match sae.build_confirm() {
+                            Ok(c) => c,
+                            Err(_) => {
+                                zeroize_bytes(&mut pmk);
+                                return None;
+                            }
+                        };
+                        Some(ConfirmOutcome::ReplaceFromPending { pmk, own_confirm })
+                    } else {
+                        None
+                    }
                 });
+                let res = match outcome {
+                    Some(ConfirmOutcome::Normal(c)) => {
+                        self.last_activity_ms = now_ms;
+                        Some(c)
+                    }
+                    Some(ConfirmOutcome::ReplaceFromPending {
+                        mut pmk,
+                        own_confirm,
+                    }) => {
+                        if let Some(hw_slot) = self.release_hw_key_slot(&parsed.addr2) {
+                            let _ = sink.on_clear_ccmp_slot(hw_slot);
+                        }
+                        let mut fresh = ApClient::new_authenticated(parsed.addr2, now_ms);
+                        fresh.pmk = pmk;
+                        zeroize_bytes(&mut pmk);
+                        fresh.state = ApClientState::Authenticated;
+                        fresh.key_mgmt = WPA_KEY_MGMT_SAE;
+                        self.clients[slot_idx] = Some(fresh);
+                        self.last_activity_ms = now_ms;
+                        Some(own_confirm)
+                    }
+                    None => None,
+                };
                 if let Some(own_confirm) = res {
                     let seq = self.next_seq();
                     if let Ok(len) = build_sae_confirm_frame(
@@ -2204,8 +2348,57 @@ impl ApMacCore {
             return;
         }
 
-        if let Some(released_slot) = self.upsert_authenticated_client(parsed.addr2, now_ms) {
-            let _ = sink.on_clear_ccmp_slot(released_slot);
+        if self.config.security != ApSecurity::Open {
+            if let Some(idx) = self.find_client_slot(&parsed.addr2) {
+                if let Some(existing) = self.clients[idx].as_ref() {
+                    if existing.key_mgmt == WPA_KEY_MGMT_SAE
+                        && existing.state != ApClientState::SaeCommitSent
+                    {
+                        return;
+                    }
+                    if matches!(
+                        existing.state,
+                        ApClientState::Authorized
+                            | ApClientState::GroupRekeySent
+                            | ApClientState::FourWayM1Sent
+                            | ApClientState::FourWayM3Sent
+                    ) {
+                        let seq = self.next_seq();
+                        if let Ok(len) = build_open_auth_resp(
+                            &parsed.addr2,
+                            &self.config.ap_mac,
+                            2,
+                            STATUS_SUCCESS,
+                            seq,
+                            &mut buf,
+                        ) {
+                            let _ = sink.send_mpdu(&buf[..len], WifiPhyRate::Rate1mL, true);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
+        match self.try_upsert_authenticated_client(parsed.addr2, now_ms) {
+            Ok(Some(released_slot)) => {
+                let _ = sink.on_clear_ccmp_slot(released_slot);
+            }
+            Ok(None) => {}
+            Err(()) => {
+                let seq = self.next_seq();
+                if let Ok(len) = build_open_auth_resp(
+                    &parsed.addr2,
+                    &self.config.ap_mac,
+                    2,
+                    STATUS_AP_UNABLE_TO_HANDLE_NEW_STA,
+                    seq,
+                    &mut buf,
+                ) {
+                    let _ = sink.send_mpdu(&buf[..len], WifiPhyRate::Rate1mL, true);
+                }
+                return;
+            }
         }
         self.last_activity_ms = now_ms;
 
@@ -2272,9 +2465,8 @@ impl ApMacCore {
             return;
         }
 
-        let sta_mfpc = req_rsn_ie
-            .and_then(|rie| parse_wpa_or_rsn_ie(rie).ok())
-            .is_some_and(|data| (data.capabilities & 0x0080) != 0);
+        let parsed_req_rsn = req_rsn_ie.and_then(|rie| parse_wpa_or_rsn_ie(rie).ok());
+        let sta_mfpc = parsed_req_rsn.is_some_and(|data| (data.capabilities & 0x0080) != 0);
         let pmf_required = matches!(self.config.pmf, PmfConfig::Required)
             || matches!(self.config.security, ApSecurity::Wpa3Sae | ApSecurity::Owe)
             || prev_key_mgmt == WPA_KEY_MGMT_SAE;
@@ -2285,6 +2477,28 @@ impl ApMacCore {
             return;
         }
 
+        let mut selected_key_mgmt = prev_key_mgmt;
+        if self.config.security == ApSecurity::Wpa2Psk
+            || (self.config.security == ApSecurity::Wpa2Wpa3Transition
+                && prev_key_mgmt != WPA_KEY_MGMT_SAE)
+        {
+            if let Some(rsn) = parsed_req_rsn {
+                if matches!(self.config.pmf, PmfConfig::Required)
+                    && (rsn.key_mgmt & WPA_KEY_MGMT_PSK_SHA256) == 0
+                {
+                    zeroize_bytes(&mut prev_pmk);
+                    return;
+                }
+                if (rsn.key_mgmt & WPA_KEY_MGMT_PSK_SHA256) != 0 {
+                    selected_key_mgmt = WPA_KEY_MGMT_PSK_SHA256;
+                } else {
+                    selected_key_mgmt = WPA_KEY_MGMT_PSK;
+                }
+            } else if req_rsn_ie.is_none() && matches!(self.config.pmf, PmfConfig::Required) {
+                selected_key_mgmt = WPA_KEY_MGMT_PSK_SHA256;
+            }
+        }
+
         let aid = (slot_idx as u16) + 1;
         let is_encrypted = self.config.security != ApSecurity::Open;
 
@@ -2292,7 +2506,7 @@ impl ApMacCore {
         client.aid = aid;
         client.pmk = prev_pmk;
         zeroize_bytes(&mut prev_pmk);
-        client.key_mgmt = prev_key_mgmt;
+        client.key_mgmt = selected_key_mgmt;
         client.pmf_active = if pmf_required {
             true
         } else if pmf_capable {
@@ -2638,7 +2852,7 @@ impl ApMacCore {
             return;
         }
         let tid = ((tid_param_set >> 2) & 0x0F) as u8;
-        let req_win = ((tid_param_set >> 6) & 0x03FF).clamp(1, 8) as u8;
+        let req_win = ((tid_param_set >> 6) & 0x03FF).clamp(1, AP_BA_WIN as u16) as u8;
         self.rx_ba.start(tid, start_seq, req_win);
         self.rx_ba_peer = Some(peer_mac);
         let seq = self.next_seq();
@@ -2782,16 +2996,37 @@ impl ApMacCore {
         };
         match self.config.security {
             ApSecurity::Open => Some(0),
-            ApSecurity::Wpa2Psk => gen_wpa_ie(
-                WPA_PROTO_RSN,
-                WPA_CIPHER_CCMP,
-                WPA_CIPHER_CCMP,
-                WPA_KEY_MGMT_PSK,
-                self.config.pmf.rsn_caps(),
-                mgmt_cipher,
-                out,
-            )
-            .ok(),
+            ApSecurity::Wpa2Psk => match self.config.pmf {
+                PmfConfig::Required => gen_wpa_ie(
+                    WPA_PROTO_RSN,
+                    WPA_CIPHER_CCMP,
+                    WPA_CIPHER_CCMP,
+                    WPA_KEY_MGMT_PSK_SHA256,
+                    self.config.pmf.rsn_caps(),
+                    mgmt_cipher,
+                    out,
+                )
+                .ok(),
+                PmfConfig::Capable => gen_rsn_ie_multi_akm(
+                    WPA_CIPHER_CCMP,
+                    WPA_CIPHER_CCMP,
+                    &[WPA_KEY_MGMT_PSK, WPA_KEY_MGMT_PSK_SHA256],
+                    self.config.pmf.rsn_caps(),
+                    mgmt_cipher,
+                    out,
+                )
+                .ok(),
+                PmfConfig::Disabled => gen_wpa_ie(
+                    WPA_PROTO_RSN,
+                    WPA_CIPHER_CCMP,
+                    WPA_CIPHER_CCMP,
+                    WPA_KEY_MGMT_PSK,
+                    self.config.pmf.rsn_caps(),
+                    mgmt_cipher,
+                    out,
+                )
+                .ok(),
+            },
             ApSecurity::Wpa3Sae => gen_wpa_ie(
                 WPA_PROTO_RSN,
                 WPA_CIPHER_CCMP,
@@ -2802,15 +3037,22 @@ impl ApMacCore {
                 out,
             )
             .ok(),
-            ApSecurity::Wpa2Wpa3Transition => gen_rsn_ie_multi_akm(
-                WPA_CIPHER_CCMP,
-                WPA_CIPHER_CCMP,
-                &[WPA_KEY_MGMT_PSK, WPA_KEY_MGMT_SAE],
-                self.config.pmf.rsn_caps() | 0x0080, // MFPC
-                mgmt_cipher,
-                out,
-            )
-            .ok(),
+            ApSecurity::Wpa2Wpa3Transition => {
+                let akms: &[u32] = if matches!(self.config.pmf, PmfConfig::Required) {
+                    &[WPA_KEY_MGMT_PSK_SHA256, WPA_KEY_MGMT_SAE]
+                } else {
+                    &[WPA_KEY_MGMT_PSK, WPA_KEY_MGMT_PSK_SHA256, WPA_KEY_MGMT_SAE]
+                };
+                gen_rsn_ie_multi_akm(
+                    WPA_CIPHER_CCMP,
+                    WPA_CIPHER_CCMP,
+                    akms,
+                    self.config.pmf.rsn_caps() | 0x0080, // MFPC
+                    mgmt_cipher,
+                    out,
+                )
+                .ok()
+            }
             ApSecurity::Owe => gen_wpa_ie(
                 WPA_PROTO_RSN,
                 WPA_CIPHER_CCMP,
@@ -2962,7 +3204,7 @@ impl ApMacCore {
             return;
         };
         let kver = self.eapol_kver(key_mgmt);
-        let mut kd_plain = [0u8; 96];
+        let mut kd_plain = [0u8; 112];
         let Some(rsn_len) = self.write_rsn_ie(&mut kd_plain) else {
             zeroize_bytes(&mut kd_plain);
             zeroize_bytes(&mut kck);
@@ -3011,7 +3253,7 @@ impl ApMacCore {
             kd_len = (kd_len + 7) & !7;
         }
 
-        let mut kd_wrapped = [0u8; 104];
+        let mut kd_wrapped = [0u8; 120];
         let wrapped_len = kd_len + 8;
         let wrap_ok = aes_wrap(&kek, &kd_plain[..kd_len], &mut kd_wrapped[..wrapped_len]).is_ok();
         zeroize_bytes(&mut kd_plain);
@@ -3035,14 +3277,17 @@ impl ApMacCore {
         eapol[99..total_eapol].copy_from_slice(&kd_wrapped[..wrapped_len]);
 
         if kver == 2 {
-            let mic = hmac_sha1_vector(&kck, &[&eapol[..total_eapol]]);
+            let mut mic = hmac_sha1_vector(&kck, &[&eapol[..total_eapol]]);
             eapol[81..97].copy_from_slice(&mic[..16]);
-        } else if kver == 3 {
-            let mic = omac1_aes_128(&kck, &eapol[..total_eapol]);
+            zeroize_bytes(&mut mic);
+        } else if kver == 3 || (kver == 0 && key_mgmt == WPA_KEY_MGMT_SAE) {
+            let mut mic = omac1_aes_128(&kck, &eapol[..total_eapol]);
             eapol[81..97].copy_from_slice(&mic[..16]);
+            zeroize_bytes(&mut mic);
         } else {
-            let mic = hmac_sha256_vector(&kck, &[&eapol[..total_eapol]]);
+            let mut mic = hmac_sha256_vector(&kck, &[&eapol[..total_eapol]]);
             eapol[81..97].copy_from_slice(&mic[..16]);
+            zeroize_bytes(&mut mic);
         }
         zeroize_bytes(&mut kck);
 
@@ -3051,12 +3296,12 @@ impl ApMacCore {
     }
 
     const fn eapol_kver(&self, key_mgmt: u32) -> u16 {
-        if key_mgmt != WPA_KEY_MGMT_PSK {
-            0
-        } else if matches!(self.config.pmf, PmfConfig::Required) {
+        if key_mgmt == WPA_KEY_MGMT_PSK {
+            2
+        } else if key_mgmt == WPA_KEY_MGMT_PSK_SHA256 {
             3
         } else {
-            2
+            0
         }
     }
 
@@ -3067,17 +3312,23 @@ impl ApMacCore {
         let mut zero_mic = [0u8; 16];
         let kver = self.eapol_kver(key_mgmt);
         if kver == 2 {
-            let computed = hmac_sha1_vector(kck, &[&eapol[..81], &zero_mic, &eapol[97..]]);
+            let mut computed = hmac_sha1_vector(kck, &[&eapol[..81], &zero_mic, &eapol[97..]]);
             zeroize_bytes(&mut zero_mic);
-            ct_eq(&computed[..16], &eapol[81..97])
-        } else if kver == 3 {
-            let computed = omac1_aes_128_vector(kck, &[&eapol[..81], &zero_mic, &eapol[97..]]);
+            let ok = ct_eq(&computed[..16], &eapol[81..97]);
+            zeroize_bytes(&mut computed);
+            ok
+        } else if kver == 3 || (kver == 0 && key_mgmt == WPA_KEY_MGMT_SAE) {
+            let mut computed = omac1_aes_128_vector(kck, &[&eapol[..81], &zero_mic, &eapol[97..]]);
             zeroize_bytes(&mut zero_mic);
-            ct_eq(&computed[..16], &eapol[81..97])
+            let ok = ct_eq(&computed[..16], &eapol[81..97]);
+            zeroize_bytes(&mut computed);
+            ok
         } else {
-            let computed = hmac_sha256_vector(kck, &[&eapol[..81], &zero_mic, &eapol[97..]]);
+            let mut computed = hmac_sha256_vector(kck, &[&eapol[..81], &zero_mic, &eapol[97..]]);
             zeroize_bytes(&mut zero_mic);
-            ct_eq(&computed[..16], &eapol[81..97])
+            let ok = ct_eq(&computed[..16], &eapol[81..97]);
+            zeroize_bytes(&mut computed);
+            ok
         }
     }
 
@@ -3341,7 +3592,7 @@ impl ApMacCore {
                 let mut snonce = [0u8; 32];
                 snonce.copy_from_slice(&frame[17..49]);
                 let mut client_pmk = self.clients[slot_idx].as_ref().map_or([0u8; 32], |c| c.pmk);
-                let active_pmk = if key_mgmt == WPA_KEY_MGMT_PSK {
+                let active_pmk = if matches!(key_mgmt, WPA_KEY_MGMT_PSK | WPA_KEY_MGMT_PSK_SHA256) {
                     &self.pmk
                 } else {
                     &client_pmk
@@ -3478,34 +3729,54 @@ impl ApMacCore {
             .is_some_and(|c| c.state.is_authorized())
     }
 
-    fn upsert_authenticated_client(&mut self, mac: [u8; 6], now_ms: u64) -> Option<u8> {
+    fn try_upsert_authenticated_client(
+        &mut self,
+        mac: [u8; 6],
+        now_ms: u64,
+    ) -> Result<Option<u8>, ()> {
         if let Some(idx) = self.find_client_slot(&mac) {
             let released = self.release_hw_key_slot(&mac);
             self.clients[idx] = Some(ApClient::new_authenticated(mac, now_ms));
-            return released;
+            return Ok(released);
         }
 
         if let Some(slot) = self.clients.iter_mut().find(|slot| slot.is_none()) {
             *slot = Some(ApClient::new_authenticated(mac, now_ms));
-            return None;
+            return Ok(None);
         }
 
-        // Table full: evict the least-recently-active slot.
-        let mut lru_idx = 0usize;
+        // Table full: on Open APs evict the least-recently-active slot across all
+        // clients; on encrypted APs only evict unassociated slots so spoofed Auth
+        // floods cannot evict associated or authorized stations.
+        let mut lru_idx: Option<usize> = None;
         let mut oldest_ms = u64::MAX;
         for (idx, slot) in self.clients.iter().enumerate() {
             if let Some(client) = slot.as_ref() {
-                if client.last_seen_ms < oldest_ms {
+                let evictable = self.config.security == ApSecurity::Open
+                    || matches!(
+                        client.state,
+                        ApClientState::Authenticated | ApClientState::SaeCommitSent
+                    );
+                if evictable && (lru_idx.is_none() || client.last_seen_ms < oldest_ms) {
                     oldest_ms = client.last_seen_ms;
-                    lru_idx = idx;
+                    lru_idx = Some(idx);
                 }
             }
         }
-        let released = self.clients[lru_idx]
+        let Some(evict_idx) = lru_idx else {
+            return Err(());
+        };
+        let released = self.clients[evict_idx]
             .take()
             .and_then(|evicted| self.release_hw_key_slot(&evicted.mac));
-        self.clients[lru_idx] = Some(ApClient::new_authenticated(mac, now_ms));
-        released
+        self.clients[evict_idx] = Some(ApClient::new_authenticated(mac, now_ms));
+        Ok(released)
+    }
+
+    fn upsert_authenticated_client(&mut self, mac: [u8; 6], now_ms: u64) -> Option<u8> {
+        self.try_upsert_authenticated_client(mac, now_ms)
+            .ok()
+            .flatten()
     }
 
     fn next_seq(&mut self) -> u16 {
@@ -4652,5 +4923,318 @@ mod tests {
             ccmp_decrypt_mpdu(&gtk, sink.last_frame(), &mut dec).expect("dec gtk");
         assert_eq!(bkid, 1);
         assert_eq!(&dec[8..blen], b"sw-fallbk!");
+    }
+
+    #[test]
+    fn test_sec002_sae_anticlog_default_threshold_and_bad_token_rejection() {
+        use crate::frames_80211::parse_auth_frame;
+
+        let mut cfg = ApConfig::new(AP_MAC, b"WPA3-AntiClog", 6);
+        cfg.security = ApSecurity::Wpa3Sae;
+        cfg.set_passphrase(b"correcthorsebattery");
+        let mut ap = ApMacCore::new(cfg).expect("wpa3 ap");
+        let mut sink = RecordingSink::new();
+        let mut eth_out = [0u8; 1536];
+
+        // 1. Even below SAE_ANTICLOG_THRESHOLD (0 pending) with sae_anticlog_enabled == false,
+        // a peer SAE Commit carrying a bogus token MUST be rejected with status 76.
+        let probe_sta = [0x02, 0x44, 0x00, 0x00, 0x00, 0x01];
+        let pwe_probe = derive_pwe_hp(&AP_MAC, &probe_sta, b"correcthorsebattery").expect("pwe");
+        let mut sae_probe = SaeState::new(pwe_probe);
+        let commit_probe = sae_probe
+            .build_commit(&[0x11u8; 32], &[0x22u8; 32])
+            .expect("commit");
+        let mut frame = [0u8; 200];
+        let bad_len = build_sae_commit_frame(
+            &mut frame,
+            AP_MAC,
+            probe_sta,
+            AP_MAC,
+            1,
+            0,
+            Some(&[0xAAu8; 32]),
+            &commit_probe,
+        )
+        .expect("bad token commit");
+        ap.handle_rx_mpdu(&frame[..bad_len], 100, &mut sink, &mut eth_out);
+        assert_eq!(sink.count, 1);
+        let (alg, seq, status, _) = parse_auth_frame(sink.last_frame()).expect("anticlog resp");
+        assert_eq!((alg, seq, status), (3, 1, 76));
+        assert_eq!(ap.pending_sae_commit_count(&[0; 6]), 0);
+
+        // 2. Fill SAE_ANTICLOG_THRESHOLD pending SAE commits from distinct MACs without tokens.
+        for i in 0..SAE_ANTICLOG_THRESHOLD {
+            let sta_i = [0x02, 0x45, 0x00, 0x00, 0x00, (i + 1) as u8];
+            let pwe_i = derive_pwe_hp(&AP_MAC, &sta_i, b"correcthorsebattery").expect("pwe_i");
+            let mut sae_i = SaeState::new(pwe_i);
+            let commit_i = sae_i
+                .build_commit(&[0x13u8; 32], &[0x24u8; 32])
+                .expect("commit_i");
+            let len_i = build_sae_commit_frame(
+                &mut frame,
+                AP_MAC,
+                sta_i,
+                AP_MAC,
+                (10 + i) as u16,
+                0,
+                None,
+                &commit_i,
+            )
+            .expect("build commit_i");
+            sink.clear();
+            ap.handle_rx_mpdu(&frame[..len_i], 200 + (i as u64), &mut sink, &mut eth_out);
+            assert_eq!(sink.count, 1);
+            let (a_alg, a_seq, a_status, _) =
+                parse_auth_frame(sink.last_frame()).expect("sae commit resp");
+            assert_eq!((a_alg, a_seq, a_status), (3, 1, 0));
+        }
+        assert_eq!(ap.pending_sae_commit_count(&[0; 6]), SAE_ANTICLOG_THRESHOLD);
+
+        // 3. Next distinct STA without a token MUST automatically receive an anti-clogging challenge (status 76).
+        let sta_over = [0x02, 0x45, 0x00, 0x00, 0x00, 0xFE];
+        let pwe_over = derive_pwe_hp(&AP_MAC, &sta_over, b"correcthorsebattery").expect("pwe_over");
+        let mut sae_over = SaeState::new(pwe_over);
+        let commit_over = sae_over
+            .build_commit(&[0x31u8; 32], &[0x42u8; 32])
+            .expect("commit_over");
+        let over_len = build_sae_commit_frame(
+            &mut frame,
+            AP_MAC,
+            sta_over,
+            AP_MAC,
+            40,
+            0,
+            None,
+            &commit_over,
+        )
+        .expect("tokenless over-threshold commit");
+        sink.clear();
+        ap.handle_rx_mpdu(&frame[..over_len], 300, &mut sink, &mut eth_out);
+        assert_eq!(sink.count, 1);
+        let (c_alg, c_seq, c_status, c_body) =
+            parse_auth_frame(sink.last_frame()).expect("threshold anticlog resp");
+        assert_eq!((c_alg, c_seq, c_status), (3, 1, 76));
+        assert!(c_body.len() > 2);
+        let mut issued_tok = [0u8; 32];
+        let tok_len = c_body.len() - 2;
+        issued_tok[..tok_len].copy_from_slice(&c_body[2..]);
+
+        // 4. Retrying with the valid AP-issued token MUST succeed (status 0).
+        let retry_len = build_sae_commit_frame(
+            &mut frame,
+            AP_MAC,
+            sta_over,
+            AP_MAC,
+            41,
+            0,
+            Some(&issued_tok[..tok_len]),
+            &commit_over,
+        )
+        .expect("tokened retry commit");
+        sink.clear();
+        ap.handle_rx_mpdu(&frame[..retry_len], 305, &mut sink, &mut eth_out);
+        assert_eq!(sink.count, 1);
+        let (r_alg, r_seq, r_status, _) =
+            parse_auth_frame(sink.last_frame()).expect("accepted commit resp");
+        assert_eq!((r_alg, r_seq, r_status), (3, 1, 0));
+    }
+
+    #[test]
+    fn test_sec003_encrypted_table_full_and_same_mac_spoof_defense() {
+        use crate::frames_80211::parse_auth_frame;
+
+        let mut cfg = ApConfig::new_wpa2(AP_MAC, b"Trans-Guard", b"correcthorsebattery", 6);
+        cfg.security = ApSecurity::Wpa2Wpa3Transition;
+        let mut ap = ApMacCore::new(cfg).expect("transition ap");
+        let mut sink = RecordingSink::new();
+        let mut eth_out = [0u8; 1536];
+
+        // Fill MAX_AP_CLIENTS - 1 slots with Authorized stations and 1 slot with FourWayM1Sent.
+        let mut auth_macs = [[0u8; 6]; MAX_AP_CLIENTS];
+        for (i, mac) in auth_macs.iter_mut().enumerate() {
+            *mac = [0x02, 0x60, 0x00, 0x00, 0x00, (i + 1) as u8];
+        }
+        let tk0 = [0x5Au8; 16];
+        let mut hw_slot0 = None;
+        for (i, mac) in auth_macs.iter().take(MAX_AP_CLIENTS - 1).enumerate() {
+            let slot = ap.install_authorized_client_for_test(*mac, tk0, &mut sink);
+            if i == 0 {
+                hw_slot0 = slot;
+            }
+        }
+        let sta_m1 = auth_macs[MAX_AP_CLIENTS - 1];
+        let mut auth_req = [0u8; 64];
+        let auth_len = build_open_auth_req(&mut auth_req, AP_MAC, sta_m1, 1).expect("auth m1");
+        sink.clear();
+        ap.handle_rx_mpdu(&auth_req[..auth_len], 100, &mut sink, &mut eth_out);
+        let mut assoc_req = [0u8; 128];
+        let assoc_len = build_assoc_req(&mut assoc_req, AP_MAC, sta_m1, b"Trans-Guard", &[], 2, 10)
+            .expect("assoc m1");
+        sink.clear();
+        ap.handle_rx_mpdu(&assoc_req[..assoc_len], 105, &mut sink, &mut eth_out);
+        let m1_slot = ap.find_client_slot(&sta_m1).expect("sta_m1 slot");
+        let orig_anonce = ap.clients[m1_slot].as_ref().expect("sta_m1").anonce;
+        assert_eq!(
+            ap.clients[m1_slot].as_ref().map(|c| c.state),
+            Some(ApClientState::FourWayM1Sent)
+        );
+
+        // 1. Spoofed Open Auth flood from new MACs when table is full MUST return status 17 without evicting anyone.
+        let attacker1 = [0x02, 0xEE, 0x00, 0x00, 0x00, 0x99];
+        let atk_open_len =
+            build_open_auth_req(&mut auth_req, AP_MAC, attacker1, 10).expect("atk open auth");
+        sink.clear();
+        ap.handle_rx_mpdu(&auth_req[..atk_open_len], 200, &mut sink, &mut eth_out);
+        assert_eq!(sink.count, 1);
+        assert_eq!(
+            parse_auth_resp(sink.last_frame()).expect("status 17 open"),
+            (2, STATUS_AP_UNABLE_TO_HANDLE_NEW_STA)
+        );
+        assert!(ap.find_client_slot(&attacker1).is_none());
+
+        // 2. Spoofed SAE Commit flood from new MACs when table is full MUST return status 17 without evicting anyone.
+        let attacker2 = [0x02, 0xEE, 0x00, 0x00, 0x00, 0x9A];
+        let pwe_atk = derive_pwe_hp(&AP_MAC, &attacker2, b"correcthorsebattery").expect("pwe atk");
+        let mut sae_atk = SaeState::new(pwe_atk);
+        let commit_atk = sae_atk
+            .build_commit(&[0x21u8; 32], &[0x32u8; 32])
+            .expect("commit atk");
+        let mut sae_buf = [0u8; 200];
+        let atk_sae_len = build_sae_commit_frame(
+            &mut sae_buf,
+            AP_MAC,
+            attacker2,
+            AP_MAC,
+            11,
+            0,
+            None,
+            &commit_atk,
+        )
+        .expect("atk sae commit");
+        sink.clear();
+        ap.handle_rx_mpdu(&sae_buf[..atk_sae_len], 205, &mut sink, &mut eth_out);
+        assert_eq!(sink.count, 1);
+        let (s_alg, s_seq, s_status, _) =
+            parse_auth_frame(sink.last_frame()).expect("status 17 sae");
+        assert_eq!(
+            (s_alg, s_seq, s_status),
+            (3, 1, STATUS_AP_UNABLE_TO_HANDLE_NEW_STA)
+        );
+        assert!(ap.find_client_slot(&attacker2).is_none());
+        for mac in auth_macs.iter().take(MAX_AP_CLIENTS - 1) {
+            assert!(ap.is_authorized(mac));
+        }
+
+        // 3. Same-MAC spoofed Open Auth MUST NOT wipe Authorized client, HW key slot, or FourWayM1Sent client.
+        let victim_auth = auth_macs[0];
+        let spoof_open_auth =
+            build_open_auth_req(&mut auth_req, AP_MAC, victim_auth, 20).expect("spoof open");
+        sink.clear();
+        ap.handle_rx_mpdu(&auth_req[..spoof_open_auth], 210, &mut sink, &mut eth_out);
+        assert!(ap.is_authorized(&victim_auth));
+        let v_slot = ap.find_client_slot(&victim_auth).expect("victim slot");
+        assert_eq!(
+            ap.clients[v_slot].as_ref().and_then(|c| c.hw_key_slot),
+            hw_slot0
+        );
+        assert_eq!(ap.clients[v_slot].as_ref().map(|c| c.ptk.tk), Some(tk0));
+
+        let spoof_open_m1 =
+            build_open_auth_req(&mut auth_req, AP_MAC, sta_m1, 21).expect("spoof open m1");
+        sink.clear();
+        ap.handle_rx_mpdu(&auth_req[..spoof_open_m1], 215, &mut sink, &mut eth_out);
+        assert_eq!(
+            ap.clients[m1_slot].as_ref().map(|c| (c.state, c.anonce)),
+            Some((ApClientState::FourWayM1Sent, orig_anonce))
+        );
+
+        // 4. Same-MAC spoofed SAE Commit (+ invalid Confirm) MUST NOT wipe Authorized or FourWayM1Sent client.
+        let pwe_v = derive_pwe_h2e(
+            b"Trans-Guard",
+            b"wrongpassphrase123",
+            None,
+            &AP_MAC,
+            &victim_auth,
+        )
+        .expect("spoof h2e pwe");
+        let mut sae_spoof = SaeState::new(pwe_v);
+        let commit_spoof = sae_spoof
+            .build_commit(&[0x41u8; 32], &[0x52u8; 32])
+            .expect("commit spoof");
+        let spoof_sae_len = build_sae_commit_frame(
+            &mut sae_buf,
+            AP_MAC,
+            victim_auth,
+            AP_MAC,
+            22,
+            126,
+            None,
+            &commit_spoof,
+        )
+        .expect("spoof sae commit");
+        sink.clear();
+        ap.handle_rx_mpdu(&sae_buf[..spoof_sae_len], 220, &mut sink, &mut eth_out);
+        assert!(ap.is_authorized(&victim_auth));
+        assert_eq!(
+            ap.clients[v_slot].as_ref().and_then(|c| c.hw_key_slot),
+            hw_slot0
+        );
+        assert!(ap.clients[v_slot]
+            .as_ref()
+            .is_some_and(|c| c.pending_sae.is_some()));
+
+        let bogus_confirm = SaeConfirm {
+            send_confirm: 1,
+            confirm: [0x99u8; 32],
+        };
+        let mut conf_buf = [0u8; 96];
+        let conf_len = build_sae_confirm_frame(
+            &mut conf_buf,
+            AP_MAC,
+            victim_auth,
+            AP_MAC,
+            23,
+            &bogus_confirm,
+        )
+        .expect("bogus confirm");
+        sink.clear();
+        ap.handle_rx_mpdu(&conf_buf[..conf_len], 225, &mut sink, &mut eth_out);
+        assert_eq!(sink.count, 0);
+        assert!(ap.is_authorized(&victim_auth));
+
+        let pwe_m1 =
+            derive_pwe_hp(&AP_MAC, &sta_m1, b"wrongpassphrase123").expect("spoof hp pwe m1");
+        let mut sae_m1 = SaeState::new(pwe_m1);
+        let commit_m1 = sae_m1
+            .build_commit(&[0x61u8; 32], &[0x72u8; 32])
+            .expect("commit m1");
+        let spoof_m1_sae_len = build_sae_commit_frame(
+            &mut sae_buf,
+            AP_MAC,
+            sta_m1,
+            AP_MAC,
+            24,
+            0,
+            None,
+            &commit_m1,
+        )
+        .expect("spoof m1 sae");
+        sink.clear();
+        ap.handle_rx_mpdu(&sae_buf[..spoof_m1_sae_len], 230, &mut sink, &mut eth_out);
+        assert_eq!(
+            ap.clients[m1_slot].as_ref().map(|c| (c.state, c.anonce)),
+            Some((ApClientState::FourWayM1Sent, orig_anonce))
+        );
+
+        // 5. Open Auth downgrade against an SAE-negotiated client in Transition Mode MUST be dropped.
+        if let Some(c) = ap.clients[v_slot].as_mut() {
+            c.key_mgmt = WPA_KEY_MGMT_SAE;
+        }
+        let downgrade_len =
+            build_open_auth_req(&mut auth_req, AP_MAC, victim_auth, 25).expect("downgrade open");
+        sink.clear();
+        ap.handle_rx_mpdu(&auth_req[..downgrade_len], 235, &mut sink, &mut eth_out);
+        assert_eq!(sink.count, 0);
+        assert!(ap.is_authorized(&victim_auth));
     }
 }

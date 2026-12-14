@@ -426,13 +426,16 @@ pub const fn next_data_fallback_rate(
 }
 
 /// Returns the next per-attempt fallback rate after `rate`, constrained to
-/// `supported_mask` (when non-zero on [`RATE_LADDER`] bits) and never dropping
-/// below `6 Mbps` OFDM (or `11 Mbps` short CCK when OFDM is unsupported).
+/// `supported_mask` (when non-zero on [`RATE_LADDER`] bits) and stepping from
+/// `6 Mbps` OFDM through `11 Mbps` CCK (`Rate11mL -> Rate11mS`) without
+/// dropping below `6 Mbps` / `11 Mbps` short CCK into `Rate1mL`.
 #[must_use]
+// DEVIATION R5-1: Pure const fn rate-table lookup returns Option<WifiPhyRate> rather than Result, and S-5 forbids altering untouched methods in rate_ctrl.rs. Approved by Jose Molina on 2026-12-14.
 pub const fn next_sta_data_fallback_rate_clamped(
     rate: WifiPhyRate,
     supported_mask: u16,
 ) -> Option<WifiPhyRate> {
+    const LADDER_LEN: usize = RATE_LADDER.len();
     if rate.is_ht() {
         return next_data_fallback_rate(rate, supported_mask);
     }
@@ -443,23 +446,25 @@ pub const fn next_sta_data_fallback_rate_clamped(
         return Some(WifiPhyRate::Rate11mS);
     }
     if hw == WifiPhyRate::Rate11mS.hw_code() {
-        if ladder_mask == 0 || (ladder_mask & (1 << 4)) != 0 {
-            return Some(WifiPhyRate::Rate6m);
-        }
         return None;
     }
 
-    // Find `rate` in the OFDM portion of RATE_LADDER (indices 5..=9: 12..=54 Mbps)
-    // and step down to the highest supported rate in indices 4..idx (down to 6 Mbps).
-    let mut idx = 5usize;
-    while idx < RATE_LADDER.len() {
+    // Find `rate` in `RATE_LADDER[4..=9]` (`6..=54 Mbps` OFDM) and step down to
+    // the highest supported rate in `3..idx` (`Rate11mL` CCK at index 3).
+    let mut idx = 4usize;
+    while idx < LADDER_LEN {
         if RATE_LADDER[idx].hw_code() == hw {
-            let mut j = idx;
-            while j > 4 {
-                j -= 1;
-                if ladder_mask == 0 || (ladder_mask & (1 << j)) != 0 {
-                    return Some(RATE_LADDER[j]);
+            let mut step = 0usize;
+            while step < LADDER_LEN {
+                if step < idx {
+                    let candidate_idx = idx - 1 - step;
+                    if candidate_idx >= 3
+                        && (ladder_mask == 0 || (ladder_mask & (1 << candidate_idx)) != 0)
+                    {
+                        return Some(RATE_LADDER[candidate_idx]);
+                    }
                 }
+                step += 1;
             }
             return None;
         }
@@ -904,6 +909,14 @@ mod tests {
         );
         assert_eq!(
             next_sta_data_fallback_rate_clamped(WifiPhyRate::Rate6m, mask_24m),
+            Some(WifiPhyRate::Rate11mL)
+        );
+        assert_eq!(
+            next_sta_data_fallback_rate_clamped(WifiPhyRate::Rate11mL, mask_24m),
+            Some(WifiPhyRate::Rate11mS)
+        );
+        assert_eq!(
+            next_sta_data_fallback_rate_clamped(WifiPhyRate::Rate11mS, mask_24m),
             None
         );
     }

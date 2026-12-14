@@ -1014,8 +1014,10 @@ fn roam_80211d_country_ie_jp_adopts_ch_1_to_14() {
 #[test]
 fn roam_80211v_btm_and_80211r_ft_seamless_roam() {
     use esp32_wifi_mac::roam_11kvr::{
-        build_ftie, build_mdie, parse_ft_auth_req, parse_reassoc_req,
+        build_ftie, build_ftie_with_mic, build_mdie, compute_ftie_mic, parse_ft_auth_req,
+        parse_reassoc_req, verify_ftie_mic, FtieMicInputs,
     };
+    use esp32_wpa2::crypto::aes::omac1_aes_128;
     use esp32_wpa2::ft::{derive_pmk_r0, derive_pmk_r1, derive_ptk_ft};
     use esp32_wpa2::ie::{WPA_KEY_MGMT_FT_PSK, WPA_KEY_MGMT_FT_SAE};
 
@@ -1080,10 +1082,10 @@ fn roam_80211v_btm_and_80211r_ft_seamless_roam() {
         None,
     );
     bcn_len += build_mdie(&mut bcn[bcn_len..], mdid, 0x01);
-    ctrl.push_mock_rx_mpdu(&bcn[..bcn_len + 4], -45)
+    ctrl.push_mock_rx_mpdu(&bcn[..bcn_len], -45)
         .expect("push AP1 beacon");
 
-    // Advance scan and complete initial association + 4-way handshake.
+    // Advance scan and complete initial association + 4-way handshake (FT-PSK uses kver=3 + SHA-256 KDF).
     let mut now = 20u64;
     for _ in 0..20 {
         now += 150;
@@ -1105,7 +1107,8 @@ fn roam_80211v_btm_and_80211r_ft_seamless_roam() {
     assert_eq!(ctrl.state(), StaState::FourWayWait);
 
     let anonce = [0xAAu8; 32];
-    let (m1, m1_len) = build_eapol_m1(&anonce, 1);
+    let (mut m1, m1_len) = build_eapol_m1(&anonce, 1);
+    m1[5..7].copy_from_slice(&0x008Bu16.to_be_bytes()); // kver = 3 (AES-128-CMAC)
     let (m1_mpdu, m1_mpdu_len) = wrap_fromds_eapol(AP_BSSID, STA_MAC, 1, &m1[..m1_len]);
     ctrl.push_mock_rx_mpdu(&m1_mpdu[..m1_mpdu_len], -45)
         .expect("M1");
@@ -1121,10 +1124,14 @@ fn roam_80211v_btm_and_80211r_ft_seamless_roam() {
         &AP_BSSID,
         &snonce,
         &anonce,
-        false,
+        true,
     );
-    let gtk = [0x55u8; 16];
-    let (m3, m3_len) = build_eapol_m3(&anonce, 2, &rsn_ft_psk[..rsn_len], &gtk, 1, &ptk);
+    let ap1_gtk = [0x55u8; 16];
+    let (mut m3, m3_len) = build_eapol_m3(&anonce, 2, &rsn_ft_psk[..rsn_len], &ap1_gtk, 1, &ptk);
+    m3[5..7].copy_from_slice(&0x13CBu16.to_be_bytes()); // kver = 3
+    m3[81..97].fill(0);
+    let m3_cmac = omac1_aes_128(&ptk.kck, &m3[..m3_len]);
+    m3[81..97].copy_from_slice(&m3_cmac);
     let (m3_mpdu, m3_mpdu_len) = wrap_fromds_eapol(AP_BSSID, STA_MAC, 2, &m3[..m3_len]);
     ctrl.push_mock_rx_mpdu(&m3_mpdu[..m3_mpdu_len], -45)
         .expect("M3");
@@ -1135,7 +1142,6 @@ fn roam_80211v_btm_and_80211r_ft_seamless_roam() {
     // Seed FT R0KH-ID for mobility domain, then inject 802.11v BTM Request -> AP2 (ch 6).
     ctrl.set_ft_r0kh_id(r0kh_id);
     let mut btm_req = [0u8; 64];
-    // 802.11 Mgmt Action (0xD0)
     btm_req[0] = 0xD0;
     btm_req[4..10].copy_from_slice(&STA_MAC);
     btm_req[10..16].copy_from_slice(&AP_BSSID);
@@ -1144,16 +1150,15 @@ fn roam_80211v_btm_and_80211r_ft_seamless_roam() {
     btm_req[25] = 7; // BTM Request
     btm_req[26] = 1; // dialog_token
     btm_req[27] = 0x05; // Preferred Candidate List + Disassoc Imminent
-    btm_req[28..30].copy_from_slice(&100u16.to_le_bytes()); // disassoc timer
-    btm_req[30] = 10; // validity interval
-                      // Neighbor Report IE (Tag 52, len 13): bssid(6), bssid_info(4), op_class(1), ch(1), phy(1)
+    btm_req[28..30].copy_from_slice(&100u16.to_le_bytes());
+    btm_req[30] = 10;
     btm_req[31] = 52;
     btm_req[32] = 13;
     btm_req[33..39].copy_from_slice(&ap2_bssid);
-    btm_req[43] = 81; // op_class
-    btm_req[44] = 6; // channel 6
-    btm_req[45] = 7; // HT phy
-    ctrl.push_mock_rx_mpdu(&btm_req[..50], -50)
+    btm_req[43] = 81;
+    btm_req[44] = 6;
+    btm_req[45] = 7;
+    ctrl.push_mock_rx_mpdu(&btm_req[..46], -50)
         .expect("push BTM req");
     now += 10;
     ctrl.poll(now).expect("poll BTM req");
@@ -1167,14 +1172,17 @@ fn roam_80211v_btm_and_80211r_ft_seamless_roam() {
 
     // AP2 responds with Auth alg = 2, seq = 2, status = 0, MDIE + FTIE (ANonce + R1KH-ID).
     let ap2_anonce = [0xBBu8; 32];
+    let expected_ptk_ft =
+        derive_ptk_ft(&pmk_r1, &ft_snonce, &ap2_anonce, ap2_bssid, STA_MAC).expect("ptk_ft");
+
     let mut ft_auth_resp = [0u8; 192];
     ft_auth_resp[0] = 0xB0;
     ft_auth_resp[4..10].copy_from_slice(&STA_MAC);
     ft_auth_resp[10..16].copy_from_slice(&ap2_bssid);
     ft_auth_resp[16..22].copy_from_slice(&ap2_bssid);
-    ft_auth_resp[24..26].copy_from_slice(&2u16.to_le_bytes()); // alg = 2 (FT)
-    ft_auth_resp[26..28].copy_from_slice(&2u16.to_le_bytes()); // seq = 2
-    ft_auth_resp[28..30].copy_from_slice(&0u16.to_le_bytes()); // status = 0
+    ft_auth_resp[24..26].copy_from_slice(&2u16.to_le_bytes());
+    ft_auth_resp[26..28].copy_from_slice(&2u16.to_le_bytes());
+    ft_auth_resp[28..30].copy_from_slice(&0u16.to_le_bytes());
     let mut pos = 30;
     pos += build_mdie(&mut ft_auth_resp[pos..], mdid, 0x01);
     pos += build_ftie(
@@ -1184,24 +1192,108 @@ fn roam_80211v_btm_and_80211r_ft_seamless_roam() {
         Some(&ap2_bssid),
         Some(r0kh_id),
     );
-    ctrl.push_mock_rx_mpdu(&ft_auth_resp[..pos + 4], -40)
+    ctrl.push_mock_rx_mpdu(&ft_auth_resp[..pos], -40)
         .expect("push FT auth resp");
     now += 10;
     ctrl.poll(now).expect("poll FT auth resp");
+    assert_eq!(ctrl.state(), StaState::ReassocWait);
 
-    // STA must transmit ReassocReq (subtype 0x20) with current_ap = AP1 and FTIE.
-    let reassoc_tx = read_tx_mpdu(ctrl);
-    let reassoc = parse_reassoc_req(reassoc_tx).expect("STA must send ReassocReq");
+    // SEC-004: PTK must NOT be overwritten before ReassocResp FTE MIC is verified!
+    assert_eq!(ctrl.sta_tk_for_test(), Some(ptk.tk));
+
+    // SEC-004: STA ReassocReq (subtype 0x20) must carry a valid transaction_seq=5 FTE MIC.
+    let reassoc_tx = read_tx_mpdu(ctrl).to_vec();
+    let reassoc = parse_reassoc_req(&reassoc_tx).expect("STA must send ReassocReq");
     assert_eq!(reassoc.current_ap, AP_BSSID);
+    let mut ie_off = 0usize;
+    let mut req_rsne = &[][..];
+    let mut req_mdie = &[][..];
+    let mut req_ftie = &[][..];
+    while ie_off + 2 <= reassoc.ies.len() {
+        let id = reassoc.ies[ie_off];
+        let l = usize::from(reassoc.ies[ie_off + 1]);
+        let tlv = &reassoc.ies[ie_off..ie_off + 2 + l];
+        match id {
+            48 => req_rsne = tlv,
+            54 => req_mdie = tlv,
+            55 => req_ftie = tlv,
+            _ => {}
+        }
+        ie_off += 2 + l;
+    }
+    assert!(
+        verify_ftie_mic(
+            &expected_ptk_ft.kck,
+            &FtieMicInputs {
+                sta_addr: STA_MAC,
+                ap_addr: ap2_bssid,
+                transaction_seq: 5,
+                rsne: req_rsne,
+                mdie: req_mdie,
+                ftie: req_ftie,
+                ric: &[],
+            }
+        ),
+        "FT ReassocReq must carry valid transaction_seq=5 FTE MIC"
+    );
 
-    // AP2 responds with ReassocResp (subtype 0x30, status = 0, AID = 2).
-    let mut reassoc_resp = [0u8; 34];
+    // AP2 responds with ReassocResp (subtype 0x30, status = 0, AID = 2) carrying
+    // RSNE + MDIE + FTIE (with GTK subelement 2) + transaction_seq=6 FTE MIC.
+    let ap2_gtk = [0x66u8; 16];
+    let mut wrapped_ap2_gtk = [0u8; 24];
+    aes_wrap(&expected_ptk_ft.kek, &ap2_gtk, &mut wrapped_ap2_gtk).expect("wrap ap2 gtk");
+
+    let mut reassoc_resp = [0u8; 256];
     reassoc_resp[0] = 0x30;
     reassoc_resp[4..10].copy_from_slice(&STA_MAC);
     reassoc_resp[10..16].copy_from_slice(&ap2_bssid);
     reassoc_resp[16..22].copy_from_slice(&ap2_bssid);
+    reassoc_resp[24..26].copy_from_slice(&0x0411u16.to_le_bytes());
+    reassoc_resp[26..28].copy_from_slice(&0u16.to_le_bytes());
     reassoc_resp[28..30].copy_from_slice(&(2u16 | 0xC000).to_le_bytes());
-    ctrl.push_mock_rx_mpdu(&reassoc_resp, -40)
+    let mut rpos = 30usize;
+    let rsne_off = rpos;
+    reassoc_resp[rpos..rpos + rsn_len].copy_from_slice(&rsn_ft_psk[..rsn_len]);
+    rpos += rsn_len;
+    let mdie_off = rpos;
+    rpos += build_mdie(&mut reassoc_resp[rpos..], mdid, 0x01);
+    let ftie_off = rpos;
+    let base_ftie_len = build_ftie_with_mic(
+        &mut reassoc_resp[rpos..],
+        3u16 << 8,
+        &[0u8; 16],
+        &ap2_anonce,
+        &ft_snonce,
+        Some(&ap2_bssid),
+        Some(r0kh_id),
+    );
+    let mut sub_end = ftie_off + base_ftie_len;
+    // FTIE subelement 2 (GTK: key_id = 2, key_len = 16, rsc = 0, 24B wrapped GTK)
+    reassoc_resp[sub_end] = 2;
+    reassoc_resp[sub_end + 1] = 35;
+    reassoc_resp[sub_end + 2..sub_end + 4].copy_from_slice(&2u16.to_le_bytes());
+    reassoc_resp[sub_end + 4] = 16;
+    reassoc_resp[sub_end + 5..sub_end + 13].copy_from_slice(&0u64.to_le_bytes());
+    reassoc_resp[sub_end + 13..sub_end + 37].copy_from_slice(&wrapped_ap2_gtk);
+    sub_end += 37;
+    reassoc_resp[ftie_off + 1] = (sub_end - ftie_off - 2) as u8;
+
+    let resp_mic = compute_ftie_mic(
+        &expected_ptk_ft.kck,
+        &FtieMicInputs {
+            sta_addr: STA_MAC,
+            ap_addr: ap2_bssid,
+            transaction_seq: 6,
+            rsne: &reassoc_resp[rsne_off..mdie_off],
+            mdie: &reassoc_resp[mdie_off..ftie_off],
+            ftie: &reassoc_resp[ftie_off..sub_end],
+            ric: &[],
+        },
+    )
+    .expect("compute seq=6 FTE MIC");
+    reassoc_resp[ftie_off + 4..ftie_off + 20].copy_from_slice(&resp_mic);
+
+    ctrl.push_mock_rx_mpdu(&reassoc_resp[..sub_end], -40)
         .expect("push ReassocResp");
     now += 10;
     ctrl.poll(now).expect("poll ReassocResp");
@@ -1209,9 +1301,297 @@ fn roam_80211v_btm_and_80211r_ft_seamless_roam() {
     // Seamless transition straight to Connected on AP2 without 4-way handshake!
     assert_eq!(ctrl.state(), StaState::Connected);
     assert_eq!(ctrl.bssid(), Some(ap2_bssid));
-    let expected_ptk_ft =
-        derive_ptk_ft(&pmk_r1, &ft_snonce, &ap2_anonce, ap2_bssid, STA_MAC).expect("ptk_ft");
     assert_eq!(ctrl.sta_tk_for_test(), Some(expected_ptk_ft.tk));
+
+    // LOGIC-002a: Old AP1 GTK (key_id=1) must be cleared; AP2 FTIE GTK (key_id=2) must work.
+    let (old_bcast, old_bcast_len) = wrap_fromds_ccmp_more_data(
+        ([0xFF; 6], ap2_bssid, PEER_MAC),
+        40,
+        false,
+        &ap1_gtk,
+        1,
+        1,
+        b"STALE_GTK",
+    );
+    assert!(
+        ctrl.push_mock_rx_mpdu(&old_bcast[..old_bcast_len], -40)
+            .is_err(),
+        "stale AP1 GTK must fail decryption with MissingKey"
+    );
+    now += 2;
+    ctrl.poll(now).expect("poll stale gtk");
+    {
+        let (mut dev, _ap_dev) = ctrl.split_devices();
+        assert!(
+            dev.receive(Instant::from_millis(now as i64)).is_none(),
+            "stale AP1 GTK must be cleared on FT roam"
+        );
+    }
+
+    let (new_bcast, new_bcast_len) = wrap_fromds_ccmp_more_data(
+        ([0xFF; 6], ap2_bssid, PEER_MAC),
+        41,
+        false,
+        &ap2_gtk,
+        2,
+        1,
+        b"AP2_FT_GTK",
+    );
+    ctrl.push_mock_rx_mpdu(&new_bcast[..new_bcast_len], -40)
+        .expect("push ap2 gtk bcast");
+    now += 2;
+    ctrl.poll(now).expect("poll ap2 gtk");
+    {
+        let (mut dev, _ap_dev) = ctrl.split_devices();
+        let (rx, _tx) = dev
+            .receive(Instant::from_millis(now as i64))
+            .expect("AP2 FTIE GTK broadcast must decapsulate");
+        rx.consume(|buf| assert_eq!(&buf[14..], b"AP2_FT_GTK"));
+    }
+
+    // LOGIC-002b: WpaStaStateMachine must be synchronized to AP2 BSSID + FT KCK/KEK/TK
+    // so a post-roam CCMP-protected Group Key Handshake (G1) from AP2 succeeds.
+    let rotated_gtk = [0x77u8; 16];
+    let mut g1_plain = [0u8; 24];
+    g1_plain[0] = 0xDD;
+    g1_plain[1] = 22;
+    g1_plain[2..6].copy_from_slice(&[0x00, 0x0F, 0xAC, 0x01]);
+    g1_plain[6] = 1; // key_id = 1
+    g1_plain[7] = 0;
+    g1_plain[8..24].copy_from_slice(&rotated_gtk);
+    let mut g1_wrapped = [0u8; 32];
+    aes_wrap(&expected_ptk_ft.kek, &g1_plain, &mut g1_wrapped).expect("wrap rotated gtk");
+
+    let g1_total = 99 + g1_wrapped.len();
+    let mut g1_eapol = [0u8; 160];
+    g1_eapol[0] = 0x02;
+    g1_eapol[1] = 0x03;
+    g1_eapol[2..4].copy_from_slice(&((g1_total - 4) as u16).to_be_bytes());
+    g1_eapol[4] = 0x02;
+    g1_eapol[5..7].copy_from_slice(&0x1383u16.to_be_bytes()); // kver=3 | Ack | MIC | Secure | Enc
+    g1_eapol[9..17].copy_from_slice(&10u64.to_be_bytes());
+    g1_eapol[97..99].copy_from_slice(&(g1_wrapped.len() as u16).to_be_bytes());
+    g1_eapol[99..g1_total].copy_from_slice(&g1_wrapped);
+    let g1_mic = omac1_aes_128(&expected_ptk_ft.kck, &g1_eapol[..g1_total]);
+    g1_eapol[81..97].copy_from_slice(&g1_mic);
+
+    let mut g1_hdr = [0u8; 24];
+    g1_hdr[0] = 0x08;
+    g1_hdr[1] = 0x42; // FromDS | Protected
+    g1_hdr[4..10].copy_from_slice(&STA_MAC);
+    g1_hdr[10..16].copy_from_slice(&ap2_bssid);
+    g1_hdr[16..22].copy_from_slice(&ap2_bssid);
+    g1_hdr[22..24].copy_from_slice(&(50u16 << 4).to_le_bytes());
+    let mut g1_llc = [0u8; 160];
+    g1_llc[0..8].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E]);
+    g1_llc[8..8 + g1_total].copy_from_slice(&g1_eapol[..g1_total]);
+    let mut g1_mpdu = [0u8; 256];
+    let g1_mpdu_len = ccmp_encrypt_mpdu(
+        &expected_ptk_ft.tk,
+        0,
+        1,
+        &g1_hdr,
+        &g1_llc[..8 + g1_total],
+        &mut g1_mpdu,
+    )
+    .expect("encrypt G1");
+    ctrl.push_mock_rx_mpdu(&g1_mpdu[..g1_mpdu_len], -40)
+        .expect("push G1");
+    now += 5;
+    ctrl.poll(now).expect("poll G1 on AP2");
+    assert_eq!(ctrl.state(), StaState::Connected);
+
+    let (rot_bcast, rot_bcast_len) = wrap_fromds_ccmp_more_data(
+        ([0xFF; 6], ap2_bssid, PEER_MAC),
+        51,
+        false,
+        &rotated_gtk,
+        1,
+        1,
+        b"ROTATED_OK",
+    );
+    ctrl.push_mock_rx_mpdu(&rot_bcast[..rot_bcast_len], -40)
+        .expect("push rotated gtk bcast");
+    now += 2;
+    ctrl.poll(now).expect("poll rotated gtk");
+    {
+        let (mut dev, _ap_dev) = ctrl.split_devices();
+        let (rx, _tx) = dev
+            .receive(Instant::from_millis(now as i64))
+            .expect("rotated GTK from AP2 group rekey must decapsulate");
+        rx.consume(|buf| assert_eq!(&buf[14..], b"ROTATED_OK"));
+    }
+
+    ctrl.shutdown();
+}
+
+#[test]
+fn roam_80211r_ft_rejects_unauthenticated_reassoc_resp() {
+    use esp32_wifi_mac::roam_11kvr::{build_ftie, build_mdie, parse_ft_auth_req};
+    use esp32_wpa2::crypto::aes::omac1_aes_128;
+    use esp32_wpa2::ie::WPA_KEY_MGMT_FT_PSK;
+
+    let _guard = HOST_MOCK_TEST_LOCK.lock().expect("host mock lock");
+    host_mock_reset();
+    host_mock_set_phy_enabled(true);
+
+    let mut bus = MockWifiMmioBus::new();
+    bus.auto_init_3d24 = true;
+    bus.auto_tx_done = true;
+    bus.auto_tx_status = 0;
+
+    let mut boxed = Box::<WifiController<Esp32Chip, MockWifiMmioBus>>::new_uninit();
+    WifiController::init_in_place(&mut boxed, bus);
+    // SAFETY: `boxed` is fully initialized and stays at a fixed heap address.
+    let mut ctrl_box = unsafe { boxed.assume_init() };
+    let ctrl = &mut *ctrl_box;
+    // SAFETY: `ctrl` heap allocation is never moved for the duration of this test.
+    unsafe { Pin::new_unchecked(&mut *ctrl) }
+        .init_pinned(Some(STA_MAC))
+        .expect("init");
+
+    let mut pmk = [0u8; 32];
+    pbkdf2_hmac_sha1(b"password123", b"FtNet", 4096, &mut pmk).expect("PMK");
+    let mdid = [0x12, 0x34];
+    let r0kh_id = b"R0KH-TEST";
+    let ap2_bssid = [0x02, 0x11, 0x22, 0x33, 0x44, 0x66];
+
+    let mut rsn_ft_psk = [0u8; 32];
+    let rsn_len = gen_wpa_ie(
+        WPA_PROTO_RSN,
+        WPA_CIPHER_CCMP,
+        WPA_CIPHER_CCMP,
+        WPA_KEY_MGMT_FT_PSK,
+        0,
+        0,
+        &mut rsn_ft_psk,
+    )
+    .expect("RSN IE");
+
+    let cfg = StaConnectConfig::from_slices(b"FtNet", b"password123", None, -90).expect("cfg");
+    ctrl.connect(cfg, 10).expect("connect");
+
+    let (mut bcn, mut bcn_len) = build_beacon_with_tim(
+        AP_BSSID,
+        b"FtNet",
+        1,
+        &rsn_ft_psk[..rsn_len],
+        1000,
+        100,
+        None,
+    );
+    bcn_len += build_mdie(&mut bcn[bcn_len..], mdid, 0x01);
+    ctrl.push_mock_rx_mpdu(&bcn[..bcn_len], -45)
+        .expect("push AP1 beacon");
+
+    let mut now = 20u64;
+    for _ in 0..20 {
+        now += 150;
+        ctrl.poll(now).expect("scan poll");
+        if ctrl.state() == StaState::AuthWait {
+            break;
+        }
+    }
+    ctrl.push_mock_rx_mpdu(&build_auth_resp(AP_BSSID, STA_MAC), -45)
+        .expect("auth resp");
+    now += 10;
+    ctrl.poll(now).expect("poll auth");
+    ctrl.push_mock_rx_mpdu(&build_assoc_resp(AP_BSSID, STA_MAC, 1), -45)
+        .expect("assoc resp");
+    now += 10;
+    ctrl.poll(now).expect("poll assoc");
+
+    let anonce = [0xAAu8; 32];
+    let (mut m1, m1_len) = build_eapol_m1(&anonce, 1);
+    m1[5..7].copy_from_slice(&0x008Bu16.to_be_bytes());
+    let (m1_mpdu, m1_mpdu_len) = wrap_fromds_eapol(AP_BSSID, STA_MAC, 1, &m1[..m1_len]);
+    ctrl.push_mock_rx_mpdu(&m1_mpdu[..m1_mpdu_len], -45)
+        .expect("M1");
+    now += 10;
+    ctrl.poll(now).expect("poll M1");
+    let m2_mpdu = read_tx_mpdu(ctrl);
+    let snonce: [u8; 32] = m2_mpdu[32 + 17..32 + 49].try_into().expect("snonce");
+    let ptk = wpa_pmk_to_ptk(
+        &pmk,
+        b"Pairwise key expansion",
+        &STA_MAC,
+        &AP_BSSID,
+        &snonce,
+        &anonce,
+        true,
+    );
+    let gtk = [0x55u8; 16];
+    let (mut m3, m3_len) = build_eapol_m3(&anonce, 2, &rsn_ft_psk[..rsn_len], &gtk, 1, &ptk);
+    m3[5..7].copy_from_slice(&0x13CBu16.to_be_bytes());
+    m3[81..97].fill(0);
+    let m3_cmac = omac1_aes_128(&ptk.kck, &m3[..m3_len]);
+    m3[81..97].copy_from_slice(&m3_cmac);
+    let (m3_mpdu, m3_mpdu_len) = wrap_fromds_eapol(AP_BSSID, STA_MAC, 2, &m3[..m3_len]);
+    ctrl.push_mock_rx_mpdu(&m3_mpdu[..m3_mpdu_len], -45)
+        .expect("M3");
+    now += 10;
+    ctrl.poll(now).expect("poll M3");
+    assert_eq!(ctrl.state(), StaState::Connected);
+
+    ctrl.set_ft_r0kh_id(r0kh_id);
+    let mut btm_req = [0u8; 46];
+    btm_req[0] = 0xD0;
+    btm_req[4..10].copy_from_slice(&STA_MAC);
+    btm_req[10..16].copy_from_slice(&AP_BSSID);
+    btm_req[16..22].copy_from_slice(&AP_BSSID);
+    btm_req[24] = 10;
+    btm_req[25] = 7;
+    btm_req[26] = 1;
+    btm_req[27] = 0x05;
+    btm_req[28..30].copy_from_slice(&100u16.to_le_bytes());
+    btm_req[30] = 10;
+    btm_req[31] = 52;
+    btm_req[32] = 13;
+    btm_req[33..39].copy_from_slice(&ap2_bssid);
+    btm_req[43] = 81;
+    btm_req[44] = 6;
+    btm_req[45] = 7;
+    ctrl.push_mock_rx_mpdu(&btm_req, -50).expect("push BTM req");
+    now += 10;
+    ctrl.poll(now).expect("poll BTM req");
+
+    let ft_req = parse_ft_auth_req(read_tx_mpdu(ctrl)).expect("FT Auth Req");
+    let ap2_anonce = [0xBBu8; 32];
+    let mut ft_auth_resp = [0u8; 192];
+    ft_auth_resp[0] = 0xB0;
+    ft_auth_resp[4..10].copy_from_slice(&STA_MAC);
+    ft_auth_resp[10..16].copy_from_slice(&ap2_bssid);
+    ft_auth_resp[16..22].copy_from_slice(&ap2_bssid);
+    ft_auth_resp[24..26].copy_from_slice(&2u16.to_le_bytes());
+    ft_auth_resp[26..28].copy_from_slice(&2u16.to_le_bytes());
+    let mut pos = 30;
+    pos += build_mdie(&mut ft_auth_resp[pos..], mdid, 0x01);
+    pos += build_ftie(
+        &mut ft_auth_resp[pos..],
+        &ap2_anonce,
+        &ft_req.snonce,
+        Some(&ap2_bssid),
+        Some(r0kh_id),
+    );
+    ctrl.push_mock_rx_mpdu(&ft_auth_resp[..pos], -40)
+        .expect("push FT auth resp");
+    now += 10;
+    ctrl.poll(now).expect("poll FT auth resp");
+    assert_eq!(ctrl.state(), StaState::ReassocWait);
+
+    // Spoofed ReassocResp without MDIE/FTIE/MIC MUST be rejected and trigger Disconnected!
+    let mut spoofed_resp = [0u8; 30];
+    spoofed_resp[0] = 0x30;
+    spoofed_resp[4..10].copy_from_slice(&STA_MAC);
+    spoofed_resp[10..16].copy_from_slice(&ap2_bssid);
+    spoofed_resp[16..22].copy_from_slice(&ap2_bssid);
+    spoofed_resp[28..30].copy_from_slice(&(2u16 | 0xC000).to_le_bytes());
+    ctrl.push_mock_rx_mpdu(&spoofed_resp, -40)
+        .expect("push spoofed ReassocResp");
+    now += 10;
+    ctrl.poll(now).expect("poll spoofed ReassocResp");
+    assert_eq!(ctrl.state(), StaState::Disconnected);
+    assert_eq!(ctrl.sta_tk_for_test(), None);
 
     ctrl.shutdown();
 }

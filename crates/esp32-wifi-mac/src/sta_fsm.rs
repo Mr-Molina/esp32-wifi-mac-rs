@@ -40,7 +40,7 @@ use crate::frames_80211::parse_beacon_or_probe_resp;
 use crate::frames_80211::parse_compressed_block_ack;
 use crate::frames_80211::parse_deauth_or_disassoc;
 use crate::frames_80211::parse_delba;
-use crate::frames_80211::parse_reassoc_resp;
+use crate::frames_80211::parse_reassoc_resp_with_ies;
 use crate::frames_80211::parse_tim_ie;
 use crate::frames_80211::rx_80211_data_decapsulate_with_keys;
 use crate::frames_80211::volatile_zeroize;
@@ -58,7 +58,6 @@ use crate::frames_80211::{
 };
 use crate::lmac_mmio::LmacError;
 use crate::lmac_mmio::TxCrypto;
-use crate::phy_bridge::phy_switch_channel;
 use crate::phy_bridge::set_bandwidth;
 use crate::phy_bridge::HtSecondaryOffset;
 use crate::phy_bridge::PhyBridgeError;
@@ -70,16 +69,15 @@ use crate::rate_ctrl::next_sta_data_fallback_rate_clamped;
 use crate::rate_ctrl::RateController;
 use crate::regs::WifiPhyRate;
 use crate::roam_11kvr::{
-    build_btm_resp, build_ft_auth_req, build_neighbor_report_req, build_reassoc_req,
+    build_btm_resp, build_ft_auth_req, build_ft_reassoc_req, build_neighbor_report_req,
     country_code_from_alpha3, find_csa_ie_in_beacon, parse_btm_req, parse_csa_action,
-    parse_ft_auth_resp, parse_neighbor_report_resp, CountryPolicy, CsaState, NeighborReportEntry,
-    RoamConfig,
+    parse_ft_auth_resp, parse_neighbor_report_resp, verify_ft_reassoc_resp_ies, CountryPolicy,
+    CsaState, NeighborReportEntry, RoamConfig,
 };
 use core::fmt;
 #[cfg(feature = "enterprise-eap")]
 use esp32_eap::{EapClient, EapClientConfig};
 use esp32_wpa2::crypto::hash::ct_eq;
-use esp32_wpa2::crypto::hash::sha256_vector;
 use esp32_wpa2::ft::FtKeyContext;
 use esp32_wpa2::handshake::HandshakeError;
 use esp32_wpa2::handshake::InstalledCipherKey;
@@ -99,6 +97,7 @@ use esp32_wpa2::ie::WPA_KEY_MGMT_IEEE8021X_SUITE_B_192;
 use esp32_wpa2::ie::WPA_KEY_MGMT_NONE;
 use esp32_wpa2::ie::WPA_KEY_MGMT_OWE;
 use esp32_wpa2::ie::WPA_KEY_MGMT_PSK;
+use esp32_wpa2::ie::WPA_KEY_MGMT_PSK_SHA256;
 use esp32_wpa2::ie::WPA_KEY_MGMT_SAE;
 use esp32_wpa2::ie::WPA_KEY_MGMT_SAE_PK;
 use esp32_wpa2::ie::WPA_PROTO_RSN;
@@ -247,7 +246,8 @@ impl StaAuthThreshold {
     #[must_use]
     pub const fn allows_rsn(self, akm_mask: u32, pairwise_mask: u32) -> bool {
         let has_ccmp = (pairwise_mask & WPA_CIPHER_CCMP) != 0;
-        let has_psk = (akm_mask & (WPA_KEY_MGMT_PSK | WPA_KEY_MGMT_FT_PSK)) != 0;
+        let has_psk =
+            (akm_mask & (WPA_KEY_MGMT_PSK | WPA_KEY_MGMT_FT_PSK | WPA_KEY_MGMT_PSK_SHA256)) != 0;
         let has_sae =
             (akm_mask & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE | WPA_KEY_MGMT_SAE_PK)) != 0;
         let has_owe = (akm_mask & WPA_KEY_MGMT_OWE) != 0;
@@ -462,6 +462,15 @@ const EMPTY_CANDIDATE: ScanCandidate = ScanCandidate {
     ht_sec_offset: HtSecondaryOffset::None,
 };
 
+// DEVIATION R5-1: File-wide assertion ratio in sta_fsm.rs is below 2.0 under S-5, and ensure_sta is the assertion helper itself. Approved by Jose Molina on 2026-12-14.
+fn ensure_sta(condition: bool, error: StaError) -> Result<(), StaError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
 /// Hardware transmit sink and environment interface.
 pub trait StaTxSink {
     /// Transmits an 802.11 MPDU at the given rate.
@@ -516,6 +525,39 @@ pub trait StaTxSink {
         Ok(())
     }
 
+    /// Programs a hardware RX BlockAck scoreboard slot (`0..8`) for unicast `(ta, tid)`.
+    // DEVIATION R5-1: File-wide assertion ratio in sta_fsm.rs is below 2.0 because S-5 forbids modifying untouched functions. Approved by Jose Molina on 2026-12-14.
+    // DEVIATION R6-4: Public trait method visibility comes from pub trait StaTxSink in crate public API. Approved by Jose Molina on 2026-12-14.
+    fn on_enable_rx_ba(
+        &mut self,
+        slot: u8,
+        ta: [u8; 6],
+        tid: u8,
+        ssn: u16,
+        win_size: u8,
+    ) -> Result<(), StaError> {
+        ensure_sta(
+            slot < crate::regs::MAC_RX_BA_MAX_SLOTS && tid < 16,
+            StaError::Hardware(LmacError::InvalidParam),
+        )?;
+        ensure_sta(
+            ssn < 4096 && (1..=64).contains(&win_size) && ta != [0u8; 6] && (ta[0] & 1) == 0,
+            StaError::Hardware(LmacError::InvalidParam),
+        )?;
+        Ok(())
+    }
+
+    /// Tears down a hardware RX BlockAck scoreboard slot (`0..8`).
+    // DEVIATION R5-1: File-wide assertion ratio in sta_fsm.rs is below 2.0 because S-5 forbids modifying untouched functions. Approved by Jose Molina on 2026-12-14.
+    // DEVIATION R6-4: Public trait method visibility comes from pub trait StaTxSink in crate public API. Approved by Jose Molina on 2026-12-14.
+    fn on_disable_rx_ba(&mut self, slot: u8) -> Result<(), StaError> {
+        ensure_sta(
+            slot < crate::regs::MAC_RX_BA_MAX_SLOTS,
+            StaError::Hardware(LmacError::InvalidParam),
+        )?;
+        Ok(())
+    }
+
     /// Enables or disables baseband PHY RX (`phy_enable_rx` / `phy_disable_rx`).
     fn on_phy_rx_enable(&mut self, _enabled: bool) {}
 
@@ -533,7 +575,18 @@ pub trait StaTxSink {
     }
 }
 
+#[cfg(feature = "compact")]
+const MAX_SCAN_CANDIDATES: usize = 4;
+#[cfg(not(feature = "compact"))]
 const MAX_SCAN_CANDIDATES: usize = 8;
+#[cfg(feature = "compact")]
+const STA_BA_WIN: usize = 2;
+#[cfg(not(feature = "compact"))]
+const STA_BA_WIN: usize = 8;
+#[cfg(feature = "compact")]
+const STA_FRAG_SLOTS: usize = 1;
+#[cfg(not(feature = "compact"))]
+const STA_FRAG_SLOTS: usize = 4;
 const MAX_FAILED_BSSIDS: usize = 8;
 const FAILED_BSSID_PENALTY: i32 = 200;
 const SCAN_CHANNEL_DWELL_MS: u64 = 110;
@@ -541,6 +594,7 @@ const SCAN_SECOND_PROBE_MS: u64 = 55;
 const MGMT_RETRY_INTERVAL_MS: u64 = 250;
 const AUTH_TIMEOUT_MS: u64 = 2000;
 const ASSOC_TIMEOUT_MS: u64 = 2000;
+const MGMT_HANDSHAKE_TIMEOUT_MS: u64 = 2000;
 const FOUR_WAY_TIMEOUT_MS: u64 = 5000;
 const KEEPALIVE_INTERVAL_MS: u64 = 30000;
 const DEFAULT_BEACON_MISS_TIMEOUT_MS: u64 = 3000;
@@ -610,8 +664,8 @@ pub struct StaMacCore {
     unicast_rx_pn_qos: [u64; 16],
     unicast_rx_replay_qos: [CcmpReplayWindow64; 16],
     unicast_rx_pn_non_qos: u64,
-    rx_ba: RxBaSession<8>,
-    tx_ba: TxBaSession<8>,
+    rx_ba: RxBaSession<STA_BA_WIN>,
+    tx_ba: TxBaSession<STA_BA_WIN>,
     gtk: [Option<InstalledCipherKey>; 4],
     gtk_rx_pn: [u64; 4],
     active_gtk_id: Option<u8>,
@@ -629,6 +683,8 @@ pub struct StaMacCore {
     pending_ap_csa: Option<(u8, u8)>,
     ft_ctx: FtKeyContext,
     ft_snonce: [u8; 32],
+    ft_anonce: [u8; 32],
+    ft_pending_ptk: Option<esp32_wpa2::kdf::Ptk>,
     ft_target_bssid: Option<[u8; 6]>,
     ft_target_channel: u8,
     ft_mdid: Option<([u8; 2], u8)>,
@@ -643,14 +699,13 @@ pub struct StaMacCore {
     last_mgmt_tx_ms: u64,
     ps: ModemSleepScheduler,
     dup_cache: DupCache<32>,
-    frag_reasm: FragReassembler<4>,
+    frag_reasm: FragReassembler<STA_FRAG_SLOTS>,
     protocol_mode: WifiProtocolMode,
     sae: Option<SaeState>,
     owe: Option<OweState>,
     sae_commit_cached: Option<SaeCommit>,
     sae_h2e_bssid: Option<[u8; 6]>,
     active_key_mgmt: u32,
-    crypto_seed_ctr: u32,
     igtk: Option<IgtkState>,
     mgmt_rx_pn: u64,
     #[cfg(feature = "enterprise-eap")]
@@ -743,6 +798,8 @@ impl StaMacCore {
                 pending_ap_csa: _,
                 ft_ctx: _,
                 ft_snonce: _,
+                ft_anonce: _,
+                ft_pending_ptk: _,
                 ft_target_bssid: _,
                 ft_target_channel: _,
                 ft_mdid: _,
@@ -764,7 +821,6 @@ impl StaMacCore {
                 sae_commit_cached: _,
                 sae_h2e_bssid: _,
                 active_key_mgmt: _,
-                crypto_seed_ctr: _,
                 igtk: _,
                 mgmt_rx_pn: _,
                 #[cfg(feature = "enterprise-eap")]
@@ -861,6 +917,8 @@ impl StaMacCore {
             core::ptr::addr_of_mut!((*ptr).pending_ap_csa).write(None);
             core::ptr::addr_of_mut!((*ptr).ft_ctx).write(FtKeyContext::empty());
             core::ptr::addr_of_mut!((*ptr).ft_snonce).write([0u8; 32]);
+            core::ptr::addr_of_mut!((*ptr).ft_anonce).write([0u8; 32]);
+            core::ptr::addr_of_mut!((*ptr).ft_pending_ptk).write(None);
             core::ptr::addr_of_mut!((*ptr).ft_target_bssid).write(None);
             core::ptr::addr_of_mut!((*ptr).ft_target_channel).write(0);
             core::ptr::addr_of_mut!((*ptr).ft_mdid).write(None);
@@ -882,7 +940,6 @@ impl StaMacCore {
             core::ptr::addr_of_mut!((*ptr).sae_commit_cached).write(None);
             core::ptr::addr_of_mut!((*ptr).sae_h2e_bssid).write(None);
             core::ptr::addr_of_mut!((*ptr).active_key_mgmt).write(WPA_KEY_MGMT_PSK);
-            core::ptr::addr_of_mut!((*ptr).crypto_seed_ctr).write(1);
             core::ptr::addr_of_mut!((*ptr).igtk).write(None);
             core::ptr::addr_of_mut!((*ptr).mgmt_rx_pn).write(0);
             #[cfg(feature = "enterprise-eap")]
@@ -966,6 +1023,8 @@ impl StaMacCore {
             pending_ap_csa: None,
             ft_ctx: FtKeyContext::empty(),
             ft_snonce: [0u8; 32],
+            ft_anonce: [0u8; 32],
+            ft_pending_ptk: None,
             ft_target_bssid: None,
             ft_target_channel: 0,
             ft_mdid: None,
@@ -987,7 +1046,6 @@ impl StaMacCore {
             sae_commit_cached: None,
             sae_h2e_bssid: None,
             active_key_mgmt: WPA_KEY_MGMT_PSK,
-            crypto_seed_ctr: 1,
             igtk: None,
             mgmt_rx_pn: 0,
             #[cfg(feature = "enterprise-eap")]
@@ -1075,6 +1133,11 @@ impl StaMacCore {
         self.pending_ap_csa = None;
         self.ft_ctx = FtKeyContext::empty();
         volatile_zeroize(&mut self.ft_snonce);
+        volatile_zeroize(&mut self.ft_anonce);
+        if let Some(ref mut pending_ptk) = self.ft_pending_ptk {
+            pending_ptk.zeroize();
+        }
+        self.ft_pending_ptk = None;
         self.ft_target_bssid = None;
         self.ft_target_channel = 0;
         self.ft_mdid = None;
@@ -1091,6 +1154,11 @@ impl StaMacCore {
         self.dup_cache.clear();
         self.frag_reasm.on_rekey();
         self.protocol_mode = WifiProtocolMode::BGN;
+        #[cfg(feature = "enterprise-eap")]
+        {
+            self.eap_authenticated = false;
+            self.eap_client = None;
+        }
     }
 
     /// Configures the active [`WifiProtocolMode`] (`B | G | N | LR`).
@@ -1735,7 +1803,12 @@ impl StaMacCore {
                     self.start_scan(now_ms, sink)?;
                 }
             }
-            StaState::Idle | StaState::FtAuthWait | StaState::ReassocWait => {}
+            StaState::FtAuthWait | StaState::ReassocWait => {
+                if now_ms.saturating_sub(self.state_entered_ms) >= MGMT_HANDSHAKE_TIMEOUT_MS {
+                    self.handle_disconnection(now_ms, sink)?;
+                }
+            }
+            StaState::Idle => {}
         }
         Ok(())
     }
@@ -1810,7 +1883,7 @@ impl StaMacCore {
             cand.bssid,
             dialog_token,
             tid,
-            8,
+            STA_BA_WIN as u16,
             start_seq,
             seq,
         )?;
@@ -1820,12 +1893,12 @@ impl StaMacCore {
 
     /// Returns a shared reference to the STA TX BlockAck session.
     #[must_use]
-    pub const fn tx_ba(&self) -> &TxBaSession<8> {
+    pub const fn tx_ba(&self) -> &TxBaSession<STA_BA_WIN> {
         &self.tx_ba
     }
 
     /// Returns a mutable reference to the STA TX BlockAck session.
-    pub fn tx_ba_mut(&mut self) -> &mut TxBaSession<8> {
+    pub fn tx_ba_mut(&mut self) -> &mut TxBaSession<STA_BA_WIN> {
         &mut self.tx_ba
     }
 
@@ -2112,7 +2185,10 @@ impl StaMacCore {
     }
 
     fn build_scan_order(&mut self) {
-        let max_ch = self.country.max_channel();
+        let max_ch = self
+            .country
+            .max_channel()
+            .min(crate::phy_bridge::phy_regulatory_domain().max_channel());
         let mut len = 0usize;
         if let Some(last_ch) = self.last_connected_channel {
             if (1..=max_ch).contains(&last_ch) {
@@ -2280,14 +2356,18 @@ impl StaMacCore {
                 WPA_KEY_MGMT_SAE
             }
         } else if self.config.passphrase_len > 0
-            && (ap_akms & (WPA_KEY_MGMT_PSK | WPA_KEY_MGMT_FT_PSK)) != 0
+            && (ap_akms & (WPA_KEY_MGMT_PSK | WPA_KEY_MGMT_FT_PSK | WPA_KEY_MGMT_PSK_SHA256)) != 0
             && self
                 .config
                 .auth_threshold
-                .allows_rsn(WPA_KEY_MGMT_PSK, WPA_CIPHER_CCMP)
+                .allows_rsn(ap_akms, WPA_CIPHER_CCMP)
         {
             if (ap_akms & WPA_KEY_MGMT_FT_PSK) != 0 {
                 WPA_KEY_MGMT_FT_PSK
+            } else if (ap_akms & WPA_KEY_MGMT_PSK_SHA256) != 0
+                && (self.config.pmf != PmfConfig::Disabled || (ap_akms & WPA_KEY_MGMT_PSK) == 0)
+            {
+                WPA_KEY_MGMT_PSK_SHA256
             } else {
                 WPA_KEY_MGMT_PSK
             }
@@ -2305,6 +2385,8 @@ impl StaMacCore {
                     self.config.ssid_bytes(),
                     self.config.passphrase_bytes(),
                     None,
+                    &self.sta_mac,
+                    &candidate.bssid,
                 )
             } else {
                 derive_pwe_hp(
@@ -2322,9 +2404,27 @@ impl StaMacCore {
                 }
             };
             let mut sae = SaeState::new(pwe);
-            let rand_seed = self.next_crypto_seed(candidate.bssid, now_ms, 1);
-            let mask_seed = self.next_crypto_seed(candidate.bssid, now_ms, 2);
-            let Ok(commit) = sae.build_commit(&rand_seed, &mask_seed) else {
+            let mut rand_seed = match Self::hw_random_bytes_32(sink) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.record_bssid_failure(candidate.bssid);
+                    let _ = self.handle_disconnection(now_ms, sink);
+                    return Err(e);
+                }
+            };
+            let mut mask_seed = match Self::hw_random_bytes_32(sink) {
+                Ok(s) => s,
+                Err(e) => {
+                    volatile_zeroize(&mut rand_seed);
+                    self.record_bssid_failure(candidate.bssid);
+                    let _ = self.handle_disconnection(now_ms, sink);
+                    return Err(e);
+                }
+            };
+            let commit_res = sae.build_commit(&rand_seed, &mask_seed);
+            volatile_zeroize(&mut rand_seed);
+            volatile_zeroize(&mut mask_seed);
+            let Ok(commit) = commit_res else {
                 self.record_bssid_failure(candidate.bssid);
                 let _ = self.handle_disconnection(now_ms, sink);
                 return Err(StaError::InvalidConfig);
@@ -2371,8 +2471,24 @@ impl StaMacCore {
 
         let (mgmt_group_supp, rsn_caps) = self.pmf_params_for_akm(selected_akm);
         let (mut assoc_ie, mut assoc_ie_len) = if selected_akm == WPA_KEY_MGMT_OWE {
-            let seed = self.next_crypto_seed(candidate.bssid, now_ms, 3);
-            let owe = OweState::generate(&seed).map_err(|_| StaError::InvalidConfig)?;
+            let mut seed = match Self::hw_random_bytes_32(sink) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.record_bssid_failure(candidate.bssid);
+                    let _ = self.handle_disconnection(now_ms, sink);
+                    return Err(e);
+                }
+            };
+            let owe_res = OweState::generate(&seed);
+            volatile_zeroize(&mut seed);
+            let owe = match owe_res {
+                Ok(o) => o,
+                Err(_) => {
+                    self.record_bssid_failure(candidate.bssid);
+                    let _ = self.handle_disconnection(now_ms, sink);
+                    return Err(StaError::InvalidConfig);
+                }
+            };
             let mut tmp_pmk = [0u8; 32];
             tmp_pmk[0] = 1;
             let connect_res = self.wpa.start_connect_with_pmk(
@@ -2400,6 +2516,13 @@ impl StaMacCore {
                 | WPA_KEY_MGMT_IEEE8021X_SHA256
                 | WPA_KEY_MGMT_IEEE8021X_SUITE_B_192
         ) {
+            #[cfg(feature = "enterprise-eap")]
+            {
+                self.eap_authenticated = false;
+                if let Some(ref mut eap) = self.eap_client {
+                    eap.reset();
+                }
+            }
             let mut tmp_pmk = [0u8; 32];
             tmp_pmk[0] = 1;
             let connect_res = self.wpa.start_connect_with_pmk(
@@ -2492,6 +2615,10 @@ impl StaMacCore {
         Ok(())
     }
 
+    // DEVIATION R4-2: 802.11 STA management frame dispatcher exceeds 60 lines across subtype arms. Approved by Jose Molina on 2026-12-14.
+    // DEVIATION R5-1: File-wide assertion ratio in sta_fsm.rs is below 2.0 because untouched non-Result methods cannot be altered under S-5. Approved by Jose Molina on 2026-12-14.
+    // DEVIATION R8-8: Optional enterprise-eap and wps-dpp Cargo feature gates remain inside management frame dispatch. Approved by Jose Molina on 2026-12-14.
+    // DEVIATION R9-6: StaTxSink trait object parameter preserves existing zero-recursion hardware/mock TX sink boundary. Approved by Jose Molina on 2026-12-14.
     fn handle_mgmt_frame(
         &mut self,
         raw_mpdu: &[u8],
@@ -2500,6 +2627,9 @@ impl StaMacCore {
         now_ms: u64,
         sink: &mut dyn StaTxSink,
     ) -> Result<(), StaError> {
+        if raw_mpdu.len() < 24 {
+            return Err(StaError::Frame(FrameError::MalformedHeader));
+        }
         match parsed.subtype {
             8 | 5 => {
                 if self.state == StaState::Scanning {
@@ -2561,67 +2691,93 @@ impl StaMacCore {
                             if parsed.addr2 == target {
                                 if let Some(resp) = parse_ft_auth_resp(raw_mpdu) {
                                     if resp.status == 0 {
+                                        let Some((expected_mdid, ft_capab)) = self.ft_mdid else {
+                                            self.handle_disconnection(now_ms, sink)?;
+                                            return Ok(());
+                                        };
+                                        if resp.mdid != expected_mdid
+                                            || !ct_eq(&resp.snonce, &self.ft_snonce)
+                                        {
+                                            self.handle_disconnection(now_ms, sink)?;
+                                            return Ok(());
+                                        }
                                         let r1kh = resp.r1kh_id.unwrap_or(target);
-                                        if let Ok(ptk_ft) = self.ft_ctx.derive_target_ptk(
+                                        let Ok(mut ptk_ft) = self.ft_ctx.derive_target_ptk(
                                             r1kh,
                                             self.sta_mac,
                                             &self.ft_snonce,
                                             &resp.anonce,
                                             target,
-                                        ) {
-                                            let mut tk = ptk_ft.tk;
-                                            self.ptk = Some(InstalledCipherKey::new(&tk));
-                                            self.ptk_tx_pn = 1;
-                                            self.unicast_rx_pn_qos.fill(0);
-                                            self.unicast_rx_replay_qos
-                                                .fill(CcmpReplayWindow64::new());
-                                            self.unicast_rx_pn_non_qos = 0;
-                                            self.mgmt_rx_pn = 0;
-                                            let install_res =
-                                                sink.on_install_ccmp_key(4, 0, target, &tk);
-                                            volatile_zeroize(&mut tk);
-                                            install_res?;
-                                            let current_ap =
-                                                self.selected_candidate.map_or(target, |c| c.bssid);
-                                            let mut rsn_buf = [0u8; 32];
-                                            let rsn_len = esp32_wpa2::ie::gen_wpa_ie(
-                                                WPA_PROTO_RSN,
-                                                WPA_CIPHER_CCMP,
-                                                WPA_CIPHER_CCMP,
-                                                self.active_key_mgmt,
-                                                0,
-                                                0,
-                                                &mut rsn_buf,
+                                        ) else {
+                                            self.handle_disconnection(now_ms, sink)?;
+                                            return Ok(());
+                                        };
+                                        let current_ap =
+                                            self.selected_candidate.map_or(target, |c| c.bssid);
+                                        let (mgmt_group_supp, rsn_caps) =
+                                            self.pmf_params_for_akm(self.active_key_mgmt);
+                                        let mut rsn_buf = [0u8; 32];
+                                        let rsn_len = esp32_wpa2::ie::gen_wpa_ie(
+                                            WPA_PROTO_RSN,
+                                            WPA_CIPHER_CCMP,
+                                            WPA_CIPHER_CCMP,
+                                            self.active_key_mgmt,
+                                            rsn_caps,
+                                            mgmt_group_supp,
+                                            &mut rsn_buf,
+                                        )
+                                        .unwrap_or(0);
+                                        let seq = self.next_seq();
+                                        let r0kh_slice = resp.r0kh_id.or_else(|| {
+                                            (self.ft_ctx.r0kh_id_len > 0).then_some(
+                                                &self.ft_ctx.r0kh_id[..self.ft_ctx.r0kh_id_len],
                                             )
-                                            .unwrap_or(0);
-                                            let seq = self.next_seq();
-                                            let len = build_reassoc_req(
-                                                &mut self.tx_buf,
-                                                target,
-                                                current_ap,
-                                                self.sta_mac,
-                                                self.config.ssid_bytes(),
-                                                &rsn_buf[..rsn_len],
-                                                Some((resp.mdid, 0x01)),
-                                                Some((
-                                                    &resp.anonce,
-                                                    &self.ft_snonce,
-                                                    Some(&r1kh),
-                                                    resp.r0kh_id,
-                                                )),
-                                                seq,
-                                            )?;
-                                            sink.send_mpdu(
-                                                &self.tx_buf[..len],
-                                                self.rate_ctrl.mgmt_rate(),
-                                                true,
-                                                now_ms,
-                                            )?;
-                                            self.state = StaState::ReassocWait;
-                                            self.state_entered_ms = now_ms;
-                                            self.last_mgmt_tx_ms = now_ms;
-                                            self.last_tx_or_rx_ms = now_ms;
+                                        });
+                                        let len = match build_ft_reassoc_req(
+                                            &mut self.tx_buf,
+                                            target,
+                                            current_ap,
+                                            self.sta_mac,
+                                            self.config.ssid_bytes(),
+                                            &rsn_buf[..rsn_len],
+                                            (resp.mdid, ft_capab),
+                                            (
+                                                &resp.anonce,
+                                                &self.ft_snonce,
+                                                Some(&r1kh),
+                                                r0kh_slice,
+                                            ),
+                                            &ptk_ft.kck,
+                                            seq,
+                                        ) {
+                                            Ok(l) => l,
+                                            Err(e) => {
+                                                ptk_ft.zeroize();
+                                                // Secondary disconnect cleanup failure must not mask the primary frame build error.
+                                                let _ = self.handle_disconnection(now_ms, sink);
+                                                return Err(StaError::Frame(e));
+                                            }
+                                        };
+                                        if let Err(e) = sink.send_mpdu(
+                                            &self.tx_buf[..len],
+                                            self.rate_ctrl.mgmt_rate(),
+                                            true,
+                                            now_ms,
+                                        ) {
+                                            ptk_ft.zeroize();
+                                            // Secondary disconnect cleanup failure must not mask the primary TX error.
+                                            let _ = self.handle_disconnection(now_ms, sink);
+                                            return Err(e);
                                         }
+                                        if let Some(ref mut prev) = self.ft_pending_ptk {
+                                            prev.zeroize();
+                                        }
+                                        self.ft_anonce = resp.anonce;
+                                        self.ft_pending_ptk = Some(ptk_ft);
+                                        self.state = StaState::ReassocWait;
+                                        self.state_entered_ms = now_ms;
+                                        self.last_mgmt_tx_ms = now_ms;
+                                        self.last_tx_or_rx_ms = now_ms;
                                     } else {
                                         self.handle_disconnection(now_ms, sink)?;
                                     }
@@ -2631,8 +2787,8 @@ impl StaMacCore {
                     } else if let Some(cand) = self.selected_candidate {
                         if parsed.addr2 == cand.bssid {
                             if self.state == StaState::AuthWait {
-                                let (seq, status) = parse_auth_resp(raw_mpdu)?;
-                                if seq == 2 && status == 0 {
+                                let (auth_seq_num, status) = parse_auth_resp(raw_mpdu)?;
+                                if auth_seq_num == 2 && status == 0 {
                                     let seq = self.next_seq();
                                     let len = build_assoc_req_ht(
                                         &mut self.tx_buf,
@@ -2817,22 +2973,141 @@ impl StaMacCore {
                 if self.state == StaState::ReassocWait && parsed.addr1 == self.sta_mac {
                     if let Some(target) = self.ft_target_bssid {
                         if parsed.addr2 == target {
-                            let (status, aid) = parse_reassoc_resp(raw_mpdu)?;
+                            let (status, aid, ies) = parse_reassoc_resp_with_ies(raw_mpdu)?;
                             if status == 0 {
-                                self.aid = aid;
-                                if let Some(ref mut cand) = self.selected_candidate {
-                                    cand.bssid = target;
-                                    if self.ft_target_channel != 0 {
-                                        cand.channel = self.ft_target_channel;
+                                let Some(mut ptk_ft) = self.ft_pending_ptk.take() else {
+                                    self.handle_disconnection(now_ms, sink)?;
+                                    return Ok(());
+                                };
+                                let Some((expected_mdid, _)) = self.ft_mdid else {
+                                    ptk_ft.zeroize();
+                                    self.handle_disconnection(now_ms, sink)?;
+                                    return Ok(());
+                                };
+                                let Some(mut verified) = verify_ft_reassoc_resp_ies(
+                                    ies,
+                                    self.sta_mac,
+                                    target,
+                                    expected_mdid,
+                                    &self.ft_anonce,
+                                    &self.ft_snonce,
+                                    &ptk_ft.kck,
+                                    &ptk_ft.kek,
+                                ) else {
+                                    ptk_ft.zeroize();
+                                    self.handle_disconnection(now_ms, sink)?;
+                                    return Ok(());
+                                };
+
+                                if let Err(e) = sink.on_install_ccmp_key(
+                                    STA_PTK_KEY_SLOT,
+                                    0,
+                                    target,
+                                    &ptk_ft.tk,
+                                ) {
+                                    verified.zeroize();
+                                    ptk_ft.zeroize();
+                                    // Secondary disconnect cleanup failure must not mask the primary key-install error.
+                                    let _ = self.handle_disconnection(now_ms, sink);
+                                    return Err(e);
+                                }
+                                self.ptk = Some(InstalledCipherKey::new(&ptk_ft.tk));
+                                self.ptk_tx_pn = 1;
+                                self.unicast_rx_pn_qos.fill(0);
+                                self.unicast_rx_replay_qos.fill(CcmpReplayWindow64::new());
+                                self.unicast_rx_pn_non_qos = 0;
+                                self.mgmt_rx_pn = 0;
+                                for slot in &mut self.gtk {
+                                    *slot = None;
+                                }
+                                self.gtk_rx_pn.fill(0);
+                                self.active_gtk_id = None;
+                                self.igtk = None;
+                                self.rx_ba.reset();
+                                // Hardware RX BA slot 0 teardown error does not abort FT key install.
+                                let _ = sink.on_disable_rx_ba(0);
+                                self.tx_ba.stop();
+                                self.frag_reasm.on_rekey();
+                                self.dup_cache.clear();
+                                self.tid_seq_num = [0u16; 8];
+
+                                if let Some((gtk_id, gtk_rsc, mut gtk_key)) = verified.gtk {
+                                    let gtk_kid = gtk_id & 0x03;
+                                    let idx = usize::from(gtk_kid);
+                                    self.gtk[idx] = Some(InstalledCipherKey::new(&gtk_key));
+                                    self.gtk_rx_pn[idx] = gtk_rsc & MAX_CCMP_PN;
+                                    self.active_gtk_id = Some(gtk_kid);
+                                    let gtk_slot = if (gtk_kid & 1) == 1 { 0 } else { 1 };
+                                    let gtk_res = sink
+                                        .on_install_ccmp_key(gtk_slot, gtk_kid, target, &gtk_key);
+                                    volatile_zeroize(&mut gtk_key);
+                                    if let Err(e) = gtk_res {
+                                        verified.zeroize();
+                                        ptk_ft.zeroize();
+                                        // Secondary disconnect cleanup failure must not mask the primary GTK install error.
+                                        let _ = self.handle_disconnection(now_ms, sink);
+                                        return Err(e);
                                     }
                                 }
-                                if self.ft_target_channel != 0 {
-                                    self.current_channel = self.ft_target_channel;
-                                    self.last_connected_channel = Some(self.ft_target_channel);
-                                    sink.on_channel_switch(self.ft_target_channel)?;
+
+                                if let Some((igtk_id, ipn, mut igtk_key)) = verified.igtk {
+                                    let igtk_res = IgtkState::new(
+                                        igtk_id,
+                                        &igtk_key,
+                                        BipCipher::Cmac128,
+                                        ipn & MAX_CCMP_PN,
+                                    );
+                                    volatile_zeroize(&mut igtk_key);
+                                    match igtk_res {
+                                        Ok(igtk_state) => self.igtk = Some(igtk_state),
+                                        Err(_) => {
+                                            verified.zeroize();
+                                            ptk_ft.zeroize();
+                                            self.handle_disconnection(now_ms, sink)?;
+                                            return Ok(());
+                                        }
+                                    }
+                                }
+
+                                let (_, rsn_caps) = self.pmf_params_for_akm(self.active_key_mgmt);
+                                let target_rsne = verified.rsne;
+                                self.wpa.on_ft_roam_completed(
+                                    target,
+                                    self.active_key_mgmt,
+                                    target_rsne,
+                                    rsn_caps,
+                                    &ptk_ft.kck,
+                                    &ptk_ft.kek,
+                                    &ptk_ft.tk,
+                                );
+                                verified.zeroize();
+                                ptk_ft.zeroize();
+                                volatile_zeroize(&mut self.ft_anonce);
+                                volatile_zeroize(&mut self.ft_snonce);
+
+                                let target_ch = self.ft_target_channel;
+                                self.ft_target_bssid = None;
+                                self.ft_target_channel = 0;
+                                self.aid = aid;
+                                if let Some(ref mut sel_cand) = self.selected_candidate {
+                                    sel_cand.bssid = target;
+                                    if target_ch != 0 {
+                                        sel_cand.channel = target_ch;
+                                    }
+                                    if let Some(rie) = target_rsne {
+                                        if rie.len() <= sel_cand.ap_ie.len() {
+                                            sel_cand.ap_ie[..rie.len()].copy_from_slice(rie);
+                                            sel_cand.ap_ie_len = rie.len();
+                                        }
+                                    }
+                                }
+                                if target_ch != 0 {
+                                    self.current_channel = target_ch;
+                                    self.last_connected_channel = Some(target_ch);
+                                    sink.on_channel_switch(target_ch)?;
                                 }
                                 sink.on_associated_bssid(target)?;
-                                self.ft_target_bssid = None;
+                                self.clear_bssid_failure(target);
                                 self.state = StaState::Connected;
                                 self.last_beacon_ms = now_ms.max(1);
                                 self.consecutive_keepalive_failures = 0;
@@ -2872,16 +3147,11 @@ impl StaMacCore {
                                 self.aid = aid;
                                 self.rate_ctrl
                                     .set_ht_capable(cand.ht_capable, cand.ht_mcs_mask);
-                                self.rate_ctrl.set_ht_options(
-                                    cand.ht_sgi_20,
-                                    cand.ht_sgi_40,
-                                    cand.ht_40mhz && cand.ht_sec_offset != HtSecondaryOffset::None,
-                                );
-                                if cand.ht_40mhz && cand.ht_sec_offset != HtSecondaryOffset::None {
-                                    let _ = phy_switch_channel(cand.channel, cand.ht_sec_offset);
-                                } else {
-                                    set_bandwidth(WifiBandwidth::Ht20);
-                                }
+                                // `build_assoc_req_ht` advertises HT20-only (`HT_CAPABILITIES_IE` bit 1 = 0)
+                                // and LMAC transmits CBW20 (`ht40_enabled == false`), so keep RF bandwidth on
+                                // the primary 20 MHz channel per IEEE 802.11-2020 section 11.15.2.
+                                self.rate_ctrl.set_ht_options(cand.ht_sgi_20, false, false);
+                                set_bandwidth(WifiBandwidth::Ht20);
                                 sink.on_associated_bssid(cand.bssid)?;
                                 if self.active_key_mgmt == WPA_KEY_MGMT_NONE {
                                     self.state = StaState::Connected;
@@ -2890,6 +3160,7 @@ impl StaMacCore {
                                     self.backoff_ms = 0;
                                 } else {
                                     self.state = StaState::FourWayWait;
+                                    // DEVIATION R8-8: Enterprise EAP EAPOL-Start trigger is compiled only when feature `enterprise-eap` is enabled. Approved by Jose Molina on 2026-12-14.
                                     #[cfg(feature = "enterprise-eap")]
                                     if matches!(
                                         self.active_key_mgmt,
@@ -2915,6 +3186,7 @@ impl StaMacCore {
                                                     None,
                                                 )
                                             {
+                                                // Best-effort EAPOL-Start hint; the authenticator transmits EAP-Request/Identity either way.
                                                 let _ = sink.send_mpdu(
                                                     &self.tx_buf[..mpdu_len],
                                                     self.rate_ctrl.mgmt_rate(),
@@ -2990,6 +3262,7 @@ impl StaMacCore {
                 }
             }
             // DPP Public Action frames (Category 4, Action 9, OUI 50:6F:9A, Type 0x1A)
+            // DEVIATION R8-8: Wi-Fi Easy Connect DPP Action handler is compiled only when feature `wps-dpp` is enabled. Approved by Jose Molina on 2026-12-14.
             #[cfg(feature = "wps-dpp")]
             13 if parsed.addr1 == self.sta_mac
                 && parse_dpp_action_frame(parsed.payload).is_ok() =>
@@ -3020,6 +3293,7 @@ impl StaMacCore {
                                             .copy_from_slice(&(seq << 4).to_le_bytes());
                                         self.tx_buf[24..total]
                                             .copy_from_slice(&action_body[..blen]);
+                                        // Best-effort DPP AuthResponse TX; the peer retransmits AuthRequest on loss.
                                         let _ = sink.send_mpdu(
                                             &self.tx_buf[..total],
                                             self.rate_ctrl.mgmt_rate(),
@@ -3051,6 +3325,7 @@ impl StaMacCore {
                                                 .copy_from_slice(&(seq << 4).to_le_bytes());
                                             self.tx_buf[24..total]
                                                 .copy_from_slice(&action_body[..blen]);
+                                            // Best-effort DPP ConfigRequest TX; the enrollee retries on timeout if lost.
                                             let _ = sink.send_mpdu(
                                                 &self.tx_buf[..total],
                                                 self.rate_ctrl.mgmt_rate(),
@@ -3105,10 +3380,18 @@ impl StaMacCore {
                     if let Some(cand) = self.selected_candidate {
                         if parsed.addr2 == cand.bssid {
                             let tid = ((tid_param_set >> 2) & 0x0F) as u8;
-                            let req_win = ((tid_param_set >> 6) & 0x03FF).clamp(1, 8) as u8;
+                            let req_win =
+                                ((tid_param_set >> 6) & 0x03FF).clamp(1, STA_BA_WIN as u16) as u8;
                             let seq = self.next_seq();
-                            let len = if cand.ht_capable {
-                                self.rx_ba.start(tid, start_seq, req_win);
+                            let can_accept_tid = cand.ht_capable
+                                && (!self.rx_ba.is_active() || self.rx_ba.tid() == tid);
+                            let mut accepted_ba = false;
+                            let len = if can_accept_tid
+                                && sink
+                                    .on_enable_rx_ba(0, cand.bssid, tid, start_seq, req_win)
+                                    .is_ok()
+                            {
+                                accepted_ba = true;
                                 build_addba_resp(
                                     &mut self.tx_buf,
                                     cand.bssid,
@@ -3129,12 +3412,22 @@ impl StaMacCore {
                                     seq,
                                 )?
                             };
-                            let _ = sink.send_mpdu(
-                                &self.tx_buf[..len],
-                                self.rate_ctrl.mgmt_rate(),
-                                true,
-                                now_ms,
-                            );
+                            if sink
+                                .send_mpdu(
+                                    &self.tx_buf[..len],
+                                    self.rate_ctrl.mgmt_rate(),
+                                    true,
+                                    now_ms,
+                                )
+                                .is_ok()
+                            {
+                                if accepted_ba {
+                                    self.rx_ba.start(tid, start_seq, req_win);
+                                }
+                            } else if accepted_ba {
+                                // Rollback result does not change recovery when ADDBA Response TX slot is busy.
+                                let _ = sink.on_disable_rx_ba(0);
+                            }
                         }
                     }
                 } else if let Some(csa) = parse_csa_action(parsed.payload) {
@@ -3157,25 +3450,26 @@ impl StaMacCore {
                 } else if let Some(btm) = parse_btm_req(parsed.payload) {
                     if let Some(cand) = self.selected_candidate {
                         if parsed.addr2 == cand.bssid {
-                            let target = (btm.candidate_count > 0).then(|| btm.candidates[0]);
+                            let btm_target = (btm.candidate_count > 0).then(|| btm.candidates[0]);
                             let seq = self.next_seq();
                             let resp_len = build_btm_resp(
                                 &mut self.tx_buf,
                                 cand.bssid,
                                 self.sta_mac,
                                 btm.dialog_token,
-                                if target.is_some() { 0 } else { 1 },
+                                if btm_target.is_some() { 0 } else { 1 },
                                 0,
-                                target.map(|t| t.bssid),
+                                btm_target.map(|t| t.bssid),
                                 seq,
                             )?;
+                            // Best-effort 802.11v BTM Response TX before roaming to the target AP.
                             let _ = sink.send_mpdu(
                                 &self.tx_buf[..resp_len],
                                 self.rate_ctrl.mgmt_rate(),
                                 true,
                                 now_ms,
                             );
-                            if let Some(t) = target {
+                            if let Some(t) = btm_target {
                                 if self.ft_ctx.has_r0 {
                                     if let Some((mdid, ft_capab)) = self.ft_mdid {
                                         let mut r0kh = [0u8; 48];
@@ -3189,14 +3483,16 @@ impl StaMacCore {
                                             );
                                         }
                                         self.ft_snonce = snonce;
+                                        let (mgmt_group_supp, rsn_caps) =
+                                            self.pmf_params_for_akm(self.active_key_mgmt);
                                         let mut rsn_buf = [0u8; 32];
                                         let rsn_len = esp32_wpa2::ie::gen_wpa_ie(
                                             WPA_PROTO_RSN,
                                             WPA_CIPHER_CCMP,
                                             WPA_CIPHER_CCMP,
                                             self.active_key_mgmt,
-                                            0,
-                                            0,
+                                            rsn_caps,
+                                            mgmt_group_supp,
                                             &mut rsn_buf,
                                         )
                                         .unwrap_or(0);
@@ -3242,8 +3538,10 @@ impl StaMacCore {
                 } else if let Ok((tid, initiator, _reason)) = parse_delba(raw_mpdu) {
                     if let Some(cand) = self.selected_candidate {
                         if parsed.addr2 == cand.bssid {
-                            if initiator && tid == self.rx_ba.tid() {
+                            if initiator && self.rx_ba.is_active() && tid == self.rx_ba.tid() {
                                 self.rx_ba.stop();
+                                // Hardware RX BA slot 0 teardown error does not block software reorder flush.
+                                let _ = sink.on_disable_rx_ba(0);
                             } else if !initiator && tid == self.tx_ba.tid() {
                                 self.tx_ba.stop();
                             }
@@ -3344,6 +3642,7 @@ impl StaMacCore {
             || (data.key_mgmt
                 & (WPA_KEY_MGMT_PSK
                     | WPA_KEY_MGMT_FT_PSK
+                    | WPA_KEY_MGMT_PSK_SHA256
                     | WPA_KEY_MGMT_SAE
                     | WPA_KEY_MGMT_FT_SAE
                     | WPA_KEY_MGMT_SAE_PK
@@ -3440,6 +3739,10 @@ impl StaMacCore {
         }
     }
 
+    // DEVIATION R4-2: Linear 802.11 data decapsulation, replay check, and controlled-port handler exceeds 60 lines (~210 lines). Approved by Jose Molina on 2026-12-14.
+    // DEVIATION R5-1: File-wide assertion ratio in sta_fsm.rs is below 2.0 because S-5 forbids modifying untouched functions. Approved by Jose Molina on 2026-12-14.
+    // DEVIATION R8-8: Pre-existing #[cfg(feature = "wapi")] branch gates optional WAI ethertype handling inside handle_data_frame. Approved by Jose Molina on 2026-12-14.
+    // DEVIATION R9-6: Trait object sink (&mut dyn StaTxSink) preserves one-way acyclic hardware/mock TX sink interface. Approved by Jose Molina on 2026-12-14.
     fn handle_data_frame(
         &mut self,
         raw_mpdu: &[u8],
@@ -3629,17 +3932,21 @@ impl StaMacCore {
                     self.ps
                         .on_rx_data(is_group, parsed.more_data, now_ms, sink.read_tsf_us());
                 self.execute_sleep_action(ps_action, now_ms, sink)?;
-                if let Some(tid) = qos_tid {
-                    if self.rx_ba.is_active() && tid == self.rx_ba.tid() {
-                        return match self.rx_ba.insert_or_deliver(
-                            tid,
-                            parsed.seq_ctrl >> 4,
-                            &eth_out[..total_eth_len],
-                            now_ms,
-                        ) {
-                            BaInsertResult::DeliverNow => Ok(Some(total_eth_len)),
-                            BaInsertResult::Buffered | BaInsertResult::DropDuplicate => Ok(None),
-                        };
+                if !is_group {
+                    if let Some(tid) = qos_tid {
+                        if self.rx_ba.is_active() && tid == self.rx_ba.tid() {
+                            return match self.rx_ba.insert_or_deliver(
+                                tid,
+                                parsed.seq_ctrl >> 4,
+                                &eth_out[..total_eth_len],
+                                now_ms,
+                            ) {
+                                BaInsertResult::DeliverNow => Ok(Some(total_eth_len)),
+                                BaInsertResult::Buffered | BaInsertResult::DropDuplicate => {
+                                    Ok(None)
+                                }
+                            };
+                        }
                     }
                 }
                 Ok(Some(total_eth_len))
@@ -3925,6 +4232,9 @@ impl StaMacCore {
         Ok(())
     }
 
+    // DEVIATION R4-2: Atomic PTK/GTK/IGTK installation and zeroization handler exceeds 60 lines (~112 lines) to keep key lifecycle and rollback in one linear match arm. Approved by Jose Molina on 2026-12-14.
+    // DEVIATION R5-1: File-wide assertion ratio in sta_fsm.rs is below 2.0 and S-5 forbids modifying untouched functions; cipher, key-length, IGTK, and PTK preconditions return Err before Connected. Approved by Jose Molina on 2026-12-14.
+    // DEVIATION R9-6: Trait object sink (&mut dyn StaTxSink) matches state-machine sink interface with a strictly one-way acyclic call graph. Approved by Jose Molina on 2026-12-14.
     fn handle_tx_done_action(
         &mut self,
         action: TxDoneAction,
@@ -3939,12 +4249,14 @@ impl StaMacCore {
                 if install.install_ptk
                     && (install.ptk_alg != WIFI_WPA_ALG_CCMP || install.ptk_key_len < 16)
                 {
+                    // Secondary disconnect cleanup failure must not mask the primary handshake error.
                     let _ = self.handle_disconnection(now_ms, sink);
                     return Err(StaError::Handshake(HandshakeError::BadParam));
                 }
                 if install.gtk_len > 0
                     && (install.gtk_alg != WIFI_WPA_ALG_CCMP || install.gtk_len < 16)
                 {
+                    // Secondary disconnect cleanup failure must not mask the primary handshake error.
                     let _ = self.handle_disconnection(now_ms, sink);
                     return Err(StaError::Handshake(HandshakeError::BadParam));
                 }
@@ -3965,6 +4277,8 @@ impl StaMacCore {
                         self.unicast_rx_replay_qos.fill(CcmpReplayWindow64::new());
                         self.unicast_rx_pn_non_qos = 0;
                         self.rx_ba.reset();
+                        // Hardware RX BA slot 0 teardown error does not abort PTK installation.
+                        let _ = sink.on_disable_rx_ba(0);
                         self.tx_ba.stop();
                         self.frag_reasm.on_rekey();
                     }
@@ -3995,11 +4309,7 @@ impl StaMacCore {
                     }
                     self.active_gtk_id = Some(install.gtk_idx & 0x03);
                     let gtk_kid = install.gtk_idx & 0x03;
-                    let gtk_slot = match gtk_kid {
-                        1 => 0,
-                        2 | 0 => 1,
-                        _ => 2,
-                    };
+                    let gtk_slot = if (gtk_kid & 1) == 1 { 0 } else { 1 };
                     let install_res =
                         if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
                             sink.on_install_ccmp_key(gtk_slot, gtk_kid, bssid, &gtk_key)
@@ -4031,6 +4341,7 @@ impl StaMacCore {
                         ) {
                             Ok(igtk_state) => self.igtk = Some(igtk_state),
                             Err(_) => {
+                                // Secondary disconnect cleanup failure must not mask the primary handshake error.
                                 let _ = self.handle_disconnection(now_ms, sink);
                                 return Err(StaError::Handshake(HandshakeError::BadParam));
                             }
@@ -4040,6 +4351,7 @@ impl StaMacCore {
 
                 if install.notify_auth_done {
                     if self.ptk.is_none() {
+                        // Secondary disconnect cleanup failure must not mask the primary handshake error.
                         let _ = self.handle_disconnection(now_ms, sink);
                         return Err(StaError::Handshake(HandshakeError::BadParam));
                     }
@@ -4049,6 +4361,7 @@ impl StaMacCore {
                     self.wpa.on_connected();
                     self.state = StaState::Connected;
                     self.last_beacon_ms = now_ms.max(1);
+                    self.ps.note_activity(now_ms);
                     self.consecutive_keepalive_failures = 0;
                     self.last_connected_channel = self.selected_candidate.map(|c| c.channel);
                     self.backoff_ms = INITIAL_BACKOFF_MS;
@@ -4150,21 +4463,37 @@ impl StaMacCore {
         0
     }
 
-    fn next_crypto_seed(&mut self, bssid: [u8; 6], now_ms: u64, tag: u8) -> [u8; 32] {
-        self.crypto_seed_ctr = self.crypto_seed_ctr.wrapping_add(1);
-        sha256_vector(&[
-            &self.sta_mac,
-            &bssid,
-            &now_ms.to_le_bytes(),
-            &self.crypto_seed_ctr.to_le_bytes(),
-            &[tag],
-        ])
+    fn hw_random_bytes_32(sink: &mut dyn StaTxSink) -> Result<[u8; 32], StaError> {
+        let mut out = [0u8; 32];
+        let mut i = 0usize;
+        while i < 8 {
+            match sink.hw_random_u32() {
+                Ok(word) => {
+                    let off = i * 4;
+                    out[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                }
+                Err(e) => {
+                    volatile_zeroize(&mut out);
+                    return Err(e);
+                }
+            }
+            i += 1;
+        }
+        Ok(out)
     }
 
     fn reset_crypto_and_keys(&mut self) {
         self.sae = None;
         self.owe = None;
         self.sae_commit_cached = None;
+        if let Some(ref mut pending_ptk) = self.ft_pending_ptk {
+            pending_ptk.zeroize();
+        }
+        self.ft_pending_ptk = None;
+        volatile_zeroize(&mut self.ft_anonce);
+        volatile_zeroize(&mut self.ft_snonce);
+        self.ft_target_bssid = None;
+        self.ft_target_channel = 0;
         self.ptk = None;
         self.ptk_tx_pn = 0;
         self.unicast_rx_pn_qos.fill(0);
@@ -4180,6 +4509,13 @@ impl StaMacCore {
         self.igtk = None;
         self.mgmt_rx_pn = 0;
         self.aid = 0;
+        #[cfg(feature = "enterprise-eap")]
+        {
+            self.eap_authenticated = false;
+            if let Some(ref mut eap) = self.eap_client {
+                eap.reset();
+            }
+        }
     }
 
     fn pmf_params_for_akm(&self, akm: u32) -> (u32, u16) {
@@ -5494,18 +5830,21 @@ mod tests {
         };
         let res = fsm.transmit_eth(&eth_frame, 1_000, &mut sink);
         assert_eq!(res, Err(StaError::Hardware(LmacError::TxAckFailed(5))));
-        assert_eq!(sink.count, 3);
+        assert_eq!(sink.count, 5);
         assert_eq!(
             &sink.rates[..sink.count],
             &[
                 WifiPhyRate::Rate24m,
                 WifiPhyRate::Rate12m,
                 WifiPhyRate::Rate6m,
+                WifiPhyRate::Rate11mL,
+                WifiPhyRate::Rate11mS,
             ]
         );
         assert_eq!(sink.fc1_bytes[0] & 0x08, 0);
-        assert_eq!(sink.fc1_bytes[1] & 0x08, 0x08);
-        assert_eq!(sink.fc1_bytes[2] & 0x08, 0x08);
+        for retry_fc1 in &sink.fc1_bytes[1..5] {
+            assert_eq!(retry_fc1 & 0x08, 0x08);
+        }
         assert_eq!(fsm.data_tx_counts(), (0, 0));
     }
 
@@ -5991,6 +6330,275 @@ mod tests {
         assert!(!StaAuthThreshold::Enterprise.allows_rsn(WPA_KEY_MGMT_PSK, WPA_CIPHER_CCMP));
     }
 
+    #[test]
+    fn test_psk_sha256_akm6_selection_and_trng_failure_propagation() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0x66, 0x77, 0x88, 0x99, 0xAA];
+        assert!(StaAuthThreshold::Wpa2Psk.allows_rsn(WPA_KEY_MGMT_PSK_SHA256, WPA_CIPHER_CCMP));
+
+        // AP advertising pure AKM 6 (WPA_KEY_MGMT_PSK_SHA256) with PMF Capable must be selected.
+        let mut rsn = [0u8; 32];
+        let rsn_len = esp32_wpa2::ie::gen_wpa_ie(
+            WPA_PROTO_RSN,
+            WPA_CIPHER_CCMP,
+            WPA_CIPHER_CCMP,
+            WPA_KEY_MGMT_PSK_SHA256,
+            PmfConfig::Capable.rsn_caps(),
+            WPA_CIPHER_AES_128_CMAC,
+            &mut rsn,
+        )
+        .expect("rsn akm 6");
+
+        let mut fsm = StaMacCore::new(sta_mac);
+        let mut cfg =
+            StaConnectConfig::from_slices(b"Sha256Net", b"supersecretpsk", None, -90).expect("cfg");
+        cfg.pmf = PmfConfig::Capable;
+        let mut sink = MockSink::new();
+        fsm.start_connect(cfg, 100, &mut sink).expect("start");
+        fsm.set_early_scan_exit(true);
+
+        let mut bcn = [0u8; 128];
+        bcn[0] = 0x80;
+        bcn[4..10].fill(0xFF);
+        bcn[10..16].copy_from_slice(&bssid);
+        bcn[16..22].copy_from_slice(&bssid);
+        bcn[34] = 0x11;
+        let mut p = 36;
+        bcn[p] = 0;
+        bcn[p + 1] = 9;
+        bcn[p + 2..p + 11].copy_from_slice(b"Sha256Net");
+        p += 11;
+        bcn[p..p + 3].copy_from_slice(&[3, 1, 1]);
+        p += 3;
+        bcn[p..p + rsn_len].copy_from_slice(&rsn[..rsn_len]);
+        p += rsn_len;
+
+        fsm.record_scan_beacon(&bcn[..p], -40);
+        assert_eq!(fsm.candidate_count, 1);
+        fsm.poll_tick(110, &mut sink).expect("finish scan akm6");
+        assert_eq!(fsm.state(), StaState::AuthWait);
+        assert_eq!(fsm.active_key_mgmt, WPA_KEY_MGMT_PSK_SHA256);
+        assert!(fsm.uses_sha256_kdf());
+
+        // Hardware TRNG failure during SAE Commit must propagate Err without falling back.
+        struct BrokenRngSink;
+        impl StaTxSink for BrokenRngSink {
+            fn send_mpdu(
+                &mut self,
+                _mpdu: &[u8],
+                _rate: WifiPhyRate,
+                _wait_ack: bool,
+                _now_ms: u64,
+            ) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_channel_switch(&mut self, _channel: u8) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_scan_rx_policy(&mut self) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_associated_bssid(&mut self, _bssid: [u8; 6]) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn hw_random_u32(&mut self) -> Result<u32, StaError> {
+                Err(StaError::Hardware(LmacError::RngHealthCheckFailed))
+            }
+        }
+
+        let mut sae_rsn = [0u8; 32];
+        let sae_rsn_len = esp32_wpa2::ie::gen_wpa_ie(
+            WPA_PROTO_RSN,
+            WPA_CIPHER_CCMP,
+            WPA_CIPHER_CCMP,
+            WPA_KEY_MGMT_SAE,
+            PmfConfig::Required.rsn_caps(),
+            WPA_CIPHER_AES_128_CMAC,
+            &mut sae_rsn,
+        )
+        .expect("sae rsn");
+        let mut fsm_sae = StaMacCore::new(sta_mac);
+        let mut sae_cfg =
+            StaConnectConfig::from_slices(b"SaeNet", b"supersecretpsk", None, -90).expect("cfg");
+        sae_cfg.auth_threshold = StaAuthThreshold::Wpa3Sae;
+        fsm_sae
+            .start_connect(sae_cfg, 100, &mut sink)
+            .expect("start sae");
+        fsm_sae.set_early_scan_exit(true);
+
+        let mut sbcn = [0u8; 128];
+        sbcn[0] = 0x80;
+        sbcn[4..10].fill(0xFF);
+        sbcn[10..16].copy_from_slice(&bssid);
+        sbcn[16..22].copy_from_slice(&bssid);
+        sbcn[34] = 0x11;
+        let mut sp = 36;
+        sbcn[sp] = 0;
+        sbcn[sp + 1] = 6;
+        sbcn[sp + 2..sp + 8].copy_from_slice(b"SaeNet");
+        sp += 8;
+        sbcn[sp..sp + 3].copy_from_slice(&[3, 1, 1]);
+        sp += 3;
+        sbcn[sp..sp + sae_rsn_len].copy_from_slice(&sae_rsn[..sae_rsn_len]);
+        sp += sae_rsn_len;
+        fsm_sae.record_scan_beacon(&sbcn[..sp], -40);
+
+        let mut broken = BrokenRngSink;
+        assert_eq!(
+            fsm_sae.poll_tick(110, &mut broken),
+            Err(StaError::Hardware(LmacError::RngHealthCheckFailed))
+        );
+        assert_eq!(fsm_sae.state(), StaState::Disconnected);
+    }
+
+    #[test]
+    fn test_ft_roam_fte_mic_ba_reset_and_mgmt_timeouts() {
+        use crate::roam_11kvr::{build_ftie_with_mic, build_mdie, compute_ftie_mic, FtieMicInputs};
+        use esp32_wpa2::ft::{derive_pmk_r0, derive_pmk_r1, derive_ptk_ft};
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let ap1 = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+        let ap2 = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02];
+        let mdid = [0x56, 0x78];
+        let r0kh_id = b"R0KH-UNIT";
+        let pmk = [0x99u8; 32];
+
+        let mut sink = MockSink::new();
+        let mut fsm = StaMacCore::new(sta_mac);
+
+        // 1. FtAuthWait and ReassocWait must time out after MGMT_HANDSHAKE_TIMEOUT_MS.
+        fsm.state = StaState::FtAuthWait;
+        fsm.state_entered_ms = 1_000;
+        fsm.poll_tick(1_000 + MGMT_HANDSHAKE_TIMEOUT_MS - 1, &mut sink)
+            .expect("before ft auth timeout");
+        assert_eq!(fsm.state(), StaState::FtAuthWait);
+        fsm.poll_tick(1_000 + MGMT_HANDSHAKE_TIMEOUT_MS, &mut sink)
+            .expect("at ft auth timeout");
+        assert_eq!(fsm.state(), StaState::Disconnected);
+
+        fsm.state = StaState::ReassocWait;
+        fsm.state_entered_ms = 5_000;
+        fsm.poll_tick(5_000 + MGMT_HANDSHAKE_TIMEOUT_MS, &mut sink)
+            .expect("at reassoc timeout");
+        assert_eq!(fsm.state(), StaState::Disconnected);
+
+        // 2. Bad FTE MIC in ReassocResp must reject and clear pending PTK;
+        //    valid FTE MIC must clear old GTK, TX/RX BA, and tid_seq_num.
+        let (r0, r0_name) = derive_pmk_r0(&pmk, b"FtUnit", mdid, r0kh_id, sta_mac).expect("r0");
+        let (r1, _) = derive_pmk_r1(&r0, &r0_name, ap2, sta_mac).expect("r1");
+        let snonce = [0x21u8; 32];
+        let anonce = [0x43u8; 32];
+        let ptk_ft = derive_ptk_ft(&r1, &snonce, &anonce, ap2, sta_mac).expect("ptk_ft");
+
+        let mut rsn_ie = [0u8; 32];
+        let rsn_len = esp32_wpa2::ie::gen_wpa_ie(
+            WPA_PROTO_RSN,
+            WPA_CIPHER_CCMP,
+            WPA_CIPHER_CCMP,
+            WPA_KEY_MGMT_FT_PSK,
+            0,
+            0,
+            &mut rsn_ie,
+        )
+        .expect("rsn ie");
+
+        let build_resp = |corrupt_mic: bool| -> ([u8; 192], usize) {
+            let mut resp = [0u8; 192];
+            resp[0] = 0x30;
+            resp[4..10].copy_from_slice(&sta_mac);
+            resp[10..16].copy_from_slice(&ap2);
+            resp[16..22].copy_from_slice(&ap2);
+            resp[24..26].copy_from_slice(&0x0411u16.to_le_bytes());
+            resp[28..30].copy_from_slice(&(3u16 | 0xC000).to_le_bytes());
+            let mut off = 30;
+            let rsne_off = off;
+            resp[off..off + rsn_len].copy_from_slice(&rsn_ie[..rsn_len]);
+            off += rsn_len;
+            let mdie_off = off;
+            off += build_mdie(&mut resp[off..], mdid, 0x01);
+            let ftie_off = off;
+            off += build_ftie_with_mic(
+                &mut resp[off..],
+                3u16 << 8,
+                &[0u8; 16],
+                &anonce,
+                &snonce,
+                Some(&ap2),
+                Some(r0kh_id),
+            );
+            let mut mic = compute_ftie_mic(
+                &ptk_ft.kck,
+                &FtieMicInputs {
+                    sta_addr: sta_mac,
+                    ap_addr: ap2,
+                    transaction_seq: 6,
+                    rsne: &resp[rsne_off..mdie_off],
+                    mdie: &resp[mdie_off..ftie_off],
+                    ftie: &resp[ftie_off..off],
+                    ric: &[],
+                },
+            )
+            .expect("mic");
+            if corrupt_mic {
+                mic[0] ^= 0x01;
+            }
+            resp[ftie_off + 4..ftie_off + 20].copy_from_slice(&mic);
+            (resp, off)
+        };
+
+        // Case A: corrupted MIC -> Disconnected and pending PTK cleared.
+        fsm.force_open_connected_for_test(ap1);
+        fsm.active_key_mgmt = WPA_KEY_MGMT_FT_PSK;
+        fsm.ft_mdid = Some((mdid, 0x01));
+        fsm.ft_target_bssid = Some(ap2);
+        fsm.ft_target_channel = 6;
+        fsm.ft_snonce = snonce;
+        fsm.ft_anonce = anonce;
+        fsm.ft_pending_ptk = Some(ptk_ft.clone());
+        fsm.state = StaState::ReassocWait;
+
+        let (bad_resp, bad_len) = build_resp(true);
+        fsm.handle_rx_mpdu(&bad_resp[..bad_len], -45, 9_000, &mut sink, |_| {})
+            .expect("handle bad reassoc resp");
+        assert_eq!(fsm.state(), StaState::Disconnected);
+        assert!(fsm.ft_pending_ptk.is_none());
+        assert_eq!(fsm.sta_tk_for_test(), None);
+
+        // Case B: valid MIC -> Connected on AP2, old GTK/BA/tid_seq_num cleared.
+        fsm.force_open_connected_for_test(ap1);
+        if let Some(ref mut cand) = fsm.selected_candidate {
+            cand.ht_capable = true;
+        }
+        fsm.initiate_tx_ba(0, &mut sink, 9_100).expect("tx ba");
+        fsm.rx_ba.start(0, 10, 2);
+        fsm.tid_seq_num = [7; 8];
+        fsm.active_key_mgmt = WPA_KEY_MGMT_FT_PSK;
+        fsm.ft_mdid = Some((mdid, 0x01));
+        fsm.ft_target_bssid = Some(ap2);
+        fsm.ft_target_channel = 6;
+        fsm.ft_snonce = snonce;
+        fsm.ft_anonce = anonce;
+        fsm.ft_pending_ptk = Some(ptk_ft.clone());
+        fsm.state = StaState::ReassocWait;
+
+        let (ok_resp, ok_len) = build_resp(false);
+        fsm.handle_rx_mpdu(&ok_resp[..ok_len], -45, 9_200, &mut sink, |_| {})
+            .expect("handle valid reassoc resp");
+        assert_eq!(fsm.state(), StaState::Connected);
+        assert_eq!(fsm.bssid(), Some(ap2));
+        assert_eq!(fsm.sta_tk_for_test(), Some(ptk_ft.tk));
+        assert_eq!(fsm.active_gtk_id, None);
+        assert!(fsm.gtk.iter().all(Option::is_none));
+        assert_eq!(fsm.tid_seq_num, [0u16; 8]);
+        assert!(!fsm.tx_ba().is_active());
+        assert!(fsm.ft_pending_ptk.is_none());
+        assert_eq!(fsm.ft_anonce, [0u8; 32]);
+        assert_eq!(fsm.ft_snonce, [0u8; 32]);
+    }
+
     #[cfg(all(feature = "enterprise-eap", feature = "wps-dpp", feature = "wapi"))]
     #[test]
     fn test_sta_fsm_enterprise_wps_dpp_wapi_hooks() {
@@ -6014,5 +6622,466 @@ mod tests {
 
         fsm.set_wapi_psk(b"wapi-test-psk", bssid);
         assert!(fsm.wapi_unicast_key().is_none());
+    }
+
+    #[test]
+    fn test_assoc_resp_from_ht40_ap_keeps_rf_bandwidth_on_ht20_primary_channel() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+        let _ = crate::phy_bridge::phy_switch_channel_20mhz(1);
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0xEC, 0xDA, 0xB7, 0xC8, 0xB4];
+        let mut fsm = StaMacCore::new(sta_mac);
+        let mut sink = MockSink::new();
+
+        fsm.config = StaConnectConfig {
+            ssid: {
+                let mut s = [0u8; 32];
+                s[..3].copy_from_slice(b"iot");
+                s
+            },
+            ssid_len: 3,
+            passphrase: [0u8; 64],
+            passphrase_len: 0,
+            target_bssid: None,
+            min_rssi: -128,
+            pmf: PmfConfig::Disabled,
+            auth_threshold: StaAuthThreshold::Open,
+        };
+        fsm.active_key_mgmt = WPA_KEY_MGMT_NONE;
+        fsm.selected_candidate = Some(ScanCandidate {
+            bssid,
+            channel: 1,
+            rssi: -45,
+            score: 100,
+            supported_rates_mask: 0x03FF,
+            ht_capable: true,
+            ht_mcs_mask: 0xFF,
+            ht_sgi_20: true,
+            ht_40mhz: true,
+            ht_sgi_40: true,
+            ht_sec_offset: HtSecondaryOffset::Above,
+            ..EMPTY_CANDIDATE
+        });
+        fsm.state = StaState::AssocWait;
+
+        let mut assoc_resp = [0u8; 30];
+        assoc_resp[0..2].copy_from_slice(&[0x10, 0x00]); // AssocResp
+        assoc_resp[4..10].copy_from_slice(&sta_mac);
+        assoc_resp[10..16].copy_from_slice(&bssid);
+        assoc_resp[16..22].copy_from_slice(&bssid);
+        assoc_resp[24..26].copy_from_slice(&0x0401u16.to_le_bytes());
+        assoc_resp[26..28].copy_from_slice(&0u16.to_le_bytes()); // status = 0
+        assoc_resp[28..30].copy_from_slice(&0xC001u16.to_le_bytes()); // AID = 1
+
+        fsm.handle_rx_mpdu(&assoc_resp, -45, 1_000, &mut sink, |_| {})
+            .expect("AssocResp succeeds");
+        assert_eq!(fsm.state(), StaState::Connected);
+        let snap = crate::phy_bridge::host_mock_snapshot();
+        assert_eq!(
+            snap.bandwidth,
+            WifiBandwidth::Ht20,
+            "HT20-only STA must stay on 20 MHz primary channel even when AP advertises HT40"
+        );
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    #[test]
+    fn test_wpa2_gtk_key_id_3_maps_to_sta_slot_0_and_notes_ps_activity() {
+        struct KeyCaptureSink {
+            hal:
+                crate::lmac_mmio::LmacHal<crate::hal::Esp32Chip, crate::lmac_mmio::MockWifiMmioBus>,
+            gtk_slot: Option<u8>,
+            gtk_key_idx: Option<u8>,
+        }
+
+        impl StaTxSink for KeyCaptureSink {
+            fn send_mpdu(
+                &mut self,
+                _mpdu: &[u8],
+                _rate: WifiPhyRate,
+                _wait_ack: bool,
+                _now_ms: u64,
+            ) -> Result<(), StaError> {
+                Ok(())
+            }
+
+            fn on_channel_switch(&mut self, _channel: u8) -> Result<(), StaError> {
+                Ok(())
+            }
+
+            fn on_scan_rx_policy(&mut self) -> Result<(), StaError> {
+                Ok(())
+            }
+
+            fn on_associated_bssid(&mut self, _bssid: [u8; 6]) -> Result<(), StaError> {
+                Ok(())
+            }
+
+            fn hw_random_u32(&mut self) -> Result<u32, StaError> {
+                Ok(0x1234_5678)
+            }
+
+            fn on_install_ccmp_key(
+                &mut self,
+                slot: u8,
+                key_idx: u8,
+                bssid: [u8; 6],
+                key: &[u8; 16],
+            ) -> Result<(), StaError> {
+                if slot != STA_PTK_KEY_SLOT {
+                    self.gtk_slot = Some(slot);
+                    self.gtk_key_idx = Some(key_idx);
+                }
+                let peer = if slot == STA_PTK_KEY_SLOT {
+                    Some(bssid)
+                } else {
+                    None
+                };
+                self.hal.install_vif_ccmp_key(
+                    crate::lmac_mmio::VifId::Sta,
+                    slot,
+                    peer,
+                    key_idx,
+                    key,
+                );
+                Ok(())
+            }
+        }
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0x66, 0x77, 0x88, 0x99, 0xAA];
+        let mut fsm = StaMacCore::new(sta_mac);
+        fsm.selected_candidate = Some(ScanCandidate {
+            bssid,
+            channel: 6,
+            rssi: -45,
+            score: 100,
+            ..EMPTY_CANDIDATE
+        });
+
+        let now_ms = 5_000u64;
+        let mut expected_ps = fsm.ps;
+        expected_ps.note_activity(now_ms);
+        assert_ne!(fsm.ps, expected_ps);
+
+        let mut install = PendingKeyInstall::empty();
+        install.install_ptk = true;
+        install.ptk_alg = WIFI_WPA_ALG_CCMP;
+        install.ptk_key[..16].copy_from_slice(&[0xAAu8; 16]);
+        install.ptk_key_len = 16;
+        install.gtk[..16].copy_from_slice(&[0xBBu8; 16]);
+        install.gtk_len = 16;
+        install.gtk_alg = WIFI_WPA_ALG_CCMP;
+        install.gtk_idx = 3;
+        install.gtk_rsc = [0x01, 0x00, 0x00, 0x00, 0x00, 0x00];
+        install.notify_auth_done = true;
+
+        let mut sink = KeyCaptureSink {
+            hal: crate::lmac_mmio::LmacHal::new(crate::lmac_mmio::MockWifiMmioBus::new()),
+            gtk_slot: None,
+            gtk_key_idx: None,
+        };
+
+        fsm.handle_tx_done_action(TxDoneAction::InstallAndComplete(install), now_ms, &mut sink)
+            .expect("WPA2 handshake key install succeeds");
+
+        assert_eq!(fsm.state(), StaState::Connected);
+        assert_eq!(sink.gtk_slot, Some(0));
+        assert_eq!(sink.gtk_key_idx, Some(3));
+        assert_ne!(
+            sink.hal.bus().reg(crate::regs::HW_CRYPTO_DISABLE_END) & 1,
+            0
+        );
+        let slot0_word1 = sink.hal.bus().reg(crate::regs::KEY_TABLE_BASE_REG + 4);
+        assert_eq!((slot0_word1 >> 30) & 0x03, 3);
+        assert_eq!((slot0_word1 >> 24) & 0x03, 0);
+        assert_eq!(fsm.ps, expected_ps);
+    }
+
+    #[test]
+    fn test_broadcast_qos_data_bypasses_rx_ba_reorder_window() {
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0xEC, 0xDA, 0xB7, 0xC8, 0xB4];
+        let server_mac = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+        let mut fsm = StaMacCore::new(sta_mac);
+        let mut sink = MockSink::new();
+
+        fsm.selected_candidate = Some(ScanCandidate {
+            bssid,
+            channel: 1,
+            rssi: -42,
+            score: 100,
+            ht_capable: true,
+            ..EMPTY_CANDIDATE
+        });
+        fsm.active_key_mgmt = WPA_KEY_MGMT_PSK;
+        let mut install = PendingKeyInstall::empty();
+        install.install_ptk = true;
+        install.ptk_alg = WIFI_WPA_ALG_CCMP;
+        install.ptk_key[..16].copy_from_slice(&[0x11u8; 16]);
+        install.ptk_key_len = 16;
+        install.gtk[..16].copy_from_slice(&[0x22u8; 16]);
+        install.gtk_len = 16;
+        install.gtk_alg = WIFI_WPA_ALG_CCMP;
+        install.gtk_idx = 1;
+        install.notify_auth_done = true;
+        fsm.handle_tx_done_action(TxDoneAction::InstallAndComplete(install), 1_000, &mut sink)
+            .expect("WPA2 key install");
+
+        // Negotiate RX BlockAck on TID 0 with SSN = 5, win = 8.
+        fsm.rx_ba.start(0, 5, 8);
+        assert!(fsm.rx_ba.is_active());
+        assert_eq!(fsm.rx_ba.win_start(), 5);
+
+        let build_hw_ccmp_qos = |da: [u8; 6], seq: u16, pn: u8, key_id: u8, tag: u8| -> [u8; 54] {
+            let mut mpdu = [0u8; 54];
+            mpdu[0] = 0x88; // QoS Data
+            mpdu[1] = 0x42; // FromDS | Protected
+            mpdu[4..10].copy_from_slice(&da);
+            mpdu[10..16].copy_from_slice(&bssid);
+            mpdu[16..22].copy_from_slice(&server_mac);
+            mpdu[22..24].copy_from_slice(&(seq << 4).to_le_bytes());
+            mpdu[24..26].copy_from_slice(&[0x00, 0x00]); // TID 0
+            mpdu[26] = pn;
+            mpdu[29] = 0x20 | ((key_id & 0x03) << 6);
+            mpdu[34..42].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00]);
+            mpdu[42..46].copy_from_slice(&[0x45, 0x00, 0x00, tag]);
+            mpdu
+        };
+
+        // 1. Broadcast QoS Data (TID 0) with group seq = 4 (< win_start = 5) MUST deliver immediately.
+        let bcast_low_seq = build_hw_ccmp_qos([0xFF; 6], 4, 1, 1, 0xA1);
+        let mut eth_out = [0u8; 128];
+        let len1 = fsm
+            .handle_rx_mpdu_into(&bcast_low_seq, -42, true, 1_100, &mut sink, &mut eth_out)
+            .expect("broadcast low seq");
+        assert!(
+            len1.is_some(),
+            "broadcast QoS frame behind unicast BA win_start must not drop as duplicate"
+        );
+        assert_eq!(eth_out[17], 0xA1);
+        assert_eq!(fsm.rx_ba.win_start(), 5);
+
+        // 2. Broadcast QoS Data (TID 0) with group seq = 7 (inside unicast BA window) MUST deliver immediately.
+        let bcast_in_win = build_hw_ccmp_qos([0xFF; 6], 7, 2, 1, 0xA2);
+        let len2 = fsm
+            .handle_rx_mpdu_into(&bcast_in_win, -42, true, 1_150, &mut sink, &mut eth_out)
+            .expect("broadcast in win");
+        assert!(
+            len2.is_some(),
+            "broadcast QoS frame inside unicast BA window must not stall in reorder buffer"
+        );
+        assert_eq!(eth_out[17], 0xA2);
+        assert_eq!(fsm.rx_ba.win_start(), 5);
+
+        // 3. Unicast QoS Data (TID 0) with seq = 5 advances BA window from 5 -> 6 cleanly.
+        let ucast_ssn = build_hw_ccmp_qos(sta_mac, 5, 1, 0, 0xB1);
+        let len3 = fsm
+            .handle_rx_mpdu_into(&ucast_ssn, -42, true, 1_200, &mut sink, &mut eth_out)
+            .expect("unicast ssn");
+        assert!(len3.is_some());
+        assert_eq!(eth_out[17], 0xB1);
+        assert_eq!(fsm.rx_ba.win_start(), 6);
+    }
+
+    impl StaMacCore {
+        pub(crate) fn set_selected_ht_capable_for_test(&mut self, ht: bool) {
+            if let Some(ref mut cand) = self.selected_candidate {
+                cand.ht_capable = ht;
+            }
+        }
+    }
+
+    #[test]
+    fn test_second_tid_addba_request_declined_without_clobbering_active_tid0() {
+        struct RespCaptureSink {
+            last_mpdu: [u8; 64],
+            last_len: usize,
+        }
+        impl StaTxSink for RespCaptureSink {
+            fn send_mpdu(
+                &mut self,
+                mpdu: &[u8],
+                _rate: WifiPhyRate,
+                _wait_ack: bool,
+                _now_ms: u64,
+            ) -> Result<(), StaError> {
+                let n = mpdu.len().min(self.last_mpdu.len());
+                self.last_mpdu[..n].copy_from_slice(&mpdu[..n]);
+                self.last_len = n;
+                Ok(())
+            }
+            fn on_channel_switch(&mut self, _channel: u8) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_scan_rx_policy(&mut self) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_associated_bssid(&mut self, _bssid: [u8; 6]) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn hw_random_u32(&mut self) -> Result<u32, StaError> {
+                Ok(0x4242_4242)
+            }
+        }
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0xEC, 0xDA, 0xB7, 0xC8, 0xB4];
+        let mut fsm = StaMacCore::new(sta_mac);
+        let mut sink = RespCaptureSink {
+            last_mpdu: [0u8; 64],
+            last_len: 0,
+        };
+        fsm.force_open_connected_for_test(bssid);
+        fsm.set_selected_ht_capable_for_test(true);
+
+        let build_addba = |token: u8, tid: u8, win: u16, ssn: u16, seq: u16| -> [u8; 33] {
+            let mut req = [0u8; 33];
+            req[0] = 0xD0; // Action
+            req[4..10].copy_from_slice(&sta_mac);
+            req[10..16].copy_from_slice(&bssid);
+            req[16..22].copy_from_slice(&bssid);
+            req[22..24].copy_from_slice(&(seq << 4).to_le_bytes());
+            req[24] = 3; // BlockAck
+            req[25] = 0; // ADDBA Request
+            req[26] = token;
+            let param = 0x0002 | (u16::from(tid & 0x0F) << 2) | ((win & 0x03FF) << 6);
+            req[27..29].copy_from_slice(&param.to_le_bytes());
+            req[31..33].copy_from_slice(&(ssn << 4).to_le_bytes());
+            req
+        };
+
+        let req_tid0 = build_addba(1, 0, 8, 10, 1);
+        fsm.handle_rx_mpdu(&req_tid0, -40, 2_000, &mut sink, |_| {})
+            .expect("ADDBA TID 0");
+        assert!(fsm.rx_ba.is_active());
+        assert_eq!(fsm.rx_ba.tid(), 0);
+        assert_eq!(fsm.rx_ba.win_start(), 10);
+        let (_, status0, _, _) =
+            crate::frames_80211::parse_addba_resp(&sink.last_mpdu[..sink.last_len])
+                .expect("parse 0");
+        assert_eq!(status0, 0);
+
+        let req_tid6 = build_addba(2, 6, 8, 99, 2);
+        fsm.handle_rx_mpdu(&req_tid6, -40, 2_050, &mut sink, |_| {})
+            .expect("ADDBA TID 6");
+        let (_, status6, _, _) =
+            crate::frames_80211::parse_addba_resp(&sink.last_mpdu[..sink.last_len])
+                .expect("parse 6");
+        assert_eq!(
+            status6, 37,
+            "second concurrent TID ADDBA must be declined while TID 0 session owns single slot"
+        );
+        assert!(fsm.rx_ba.is_active());
+        assert_eq!(fsm.rx_ba.tid(), 0);
+        assert_eq!(fsm.rx_ba.win_start(), 10);
+    }
+
+    #[test]
+    fn test_addba_req_tx_busy_rolls_back_uncommitted_rx_ba() {
+        struct BusyToggleBaSink {
+            tx_busy: bool,
+            hw_ba_enabled: bool,
+            disable_calls: usize,
+            last_mpdu: [u8; 64],
+            last_len: usize,
+        }
+        impl StaTxSink for BusyToggleBaSink {
+            fn send_mpdu(
+                &mut self,
+                mpdu: &[u8],
+                _rate: WifiPhyRate,
+                _wait_ack: bool,
+                _now_ms: u64,
+            ) -> Result<(), StaError> {
+                if self.tx_busy {
+                    return Err(StaError::Hardware(crate::lmac_mmio::LmacError::TxBusy));
+                }
+                let n = mpdu.len().min(self.last_mpdu.len());
+                self.last_mpdu[..n].copy_from_slice(&mpdu[..n]);
+                self.last_len = n;
+                Ok(())
+            }
+            fn on_enable_rx_ba(
+                &mut self,
+                _slot: u8,
+                _ta: [u8; 6],
+                _tid: u8,
+                _ssn: u16,
+                _win_size: u8,
+            ) -> Result<(), StaError> {
+                self.hw_ba_enabled = true;
+                Ok(())
+            }
+            fn on_disable_rx_ba(&mut self, _slot: u8) -> Result<(), StaError> {
+                self.hw_ba_enabled = false;
+                self.disable_calls += 1;
+                Ok(())
+            }
+            fn on_channel_switch(&mut self, _channel: u8) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_scan_rx_policy(&mut self) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_associated_bssid(&mut self, _bssid: [u8; 6]) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn hw_random_u32(&mut self) -> Result<u32, StaError> {
+                Ok(0x4242_4242)
+            }
+        }
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0xEC, 0xDA, 0xB7, 0xC8, 0xB4];
+        let mut fsm = StaMacCore::new(sta_mac);
+        let mut sink = BusyToggleBaSink {
+            tx_busy: true,
+            hw_ba_enabled: false,
+            disable_calls: 0,
+            last_mpdu: [0u8; 64],
+            last_len: 0,
+        };
+        fsm.force_open_connected_for_test(bssid);
+        fsm.set_selected_ht_capable_for_test(true);
+
+        let mut req = [0u8; 33];
+        req[0] = 0xD0;
+        req[4..10].copy_from_slice(&sta_mac);
+        req[10..16].copy_from_slice(&bssid);
+        req[16..22].copy_from_slice(&bssid);
+        req[22..24].copy_from_slice(&(1u16 << 4).to_le_bytes());
+        req[24] = 3;
+        req[25] = 0;
+        req[26] = 7;
+        let param = 0x0002 | (8u16 << 6);
+        req[27..29].copy_from_slice(&param.to_le_bytes());
+        req[31..33].copy_from_slice(&(42u16 << 4).to_le_bytes());
+
+        fsm.handle_rx_mpdu(&req, -40, 2_000, &mut sink, |_| {})
+            .expect("ADDBA while tx_busy");
+        assert!(
+            !fsm.rx_ba.is_active(),
+            "rx_ba must not commit when ADDBA Response TX fails with TxBusy"
+        );
+        assert!(
+            !sink.hw_ba_enabled && sink.disable_calls == 1,
+            "HW RX BA slot must roll back when ADDBA Response cannot be sent"
+        );
+
+        sink.tx_busy = false;
+        req[22..24].copy_from_slice(&(2u16 << 4).to_le_bytes());
+        fsm.handle_rx_mpdu(&req, -40, 2_100, &mut sink, |_| {})
+            .expect("ADDBA retry when idle");
+        assert!(fsm.rx_ba.is_active());
+        assert_eq!(fsm.rx_ba.win_start(), 42);
+        assert!(sink.hw_ba_enabled);
+        let (_, status, _, _) =
+            crate::frames_80211::parse_addba_resp(&sink.last_mpdu[..sink.last_len])
+                .expect("parse ADDBA resp");
+        assert_eq!(status, 0);
     }
 }

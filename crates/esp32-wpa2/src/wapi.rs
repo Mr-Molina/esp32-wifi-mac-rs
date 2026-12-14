@@ -507,6 +507,25 @@ pub fn wapi_derive_bk_psk(psk: &[u8]) -> [u8; 16] {
     bk
 }
 
+#[derive(Clone, Copy)]
+struct PendingWapiUnicast {
+    sta_challenge: [u8; 32],
+    ap_challenge: [u8; 32],
+    usk: WapiKeyPair,
+    mak: [u8; 16],
+    mck: [u8; 16],
+}
+
+impl PendingWapiUnicast {
+    fn zeroize(&mut self) {
+        zeroize_bytes(&mut self.sta_challenge);
+        zeroize_bytes(&mut self.ap_challenge);
+        self.usk.zeroize();
+        zeroize_bytes(&mut self.mak);
+        zeroize_bytes(&mut self.mck);
+    }
+}
+
 /// Pure-Rust WAPI STA supplicant state machine (PSK and Cert WAI key negotiation).
 pub struct WapiStaStateMachine {
     mode: WapiAuthMode,
@@ -522,6 +541,7 @@ pub struct WapiStaStateMachine {
     mak: [u8; 16],
     /// Key Encryption Key (KEK, derived[48..64]) for decrypting multicast NMK.
     mck: [u8; 16],
+    pending_unicast: Option<PendingWapiUnicast>,
     pkt_seq: u16,
     state: WapiState,
 }
@@ -539,6 +559,9 @@ impl Drop for WapiStaStateMachine {
         }
         if let Some(ref mut m) = self.msk {
             m.zeroize();
+        }
+        if let Some(ref mut p) = self.pending_unicast {
+            p.zeroize();
         }
     }
 }
@@ -562,6 +585,7 @@ impl WapiStaStateMachine {
             msk: None,
             mak: [0u8; 16],
             mck: [0u8; 16],
+            pending_unicast: None,
             pkt_seq: 1,
             state: WapiState::WaitUnicastReq,
         }
@@ -584,6 +608,7 @@ impl WapiStaStateMachine {
             msk: None,
             mak: [0u8; 16],
             mck: [0u8; 16],
+            pending_unicast: None,
             pkt_seq: 1,
             state: WapiState::Init,
         }
@@ -630,7 +655,12 @@ impl WapiStaStateMachine {
                 Ok(WaiAction::Ignore)
             }
             WaiSubtype::UnicastKeyNegReq => {
-                if self.state != WapiState::WaitUnicastReq && self.state != WapiState::Connected {
+                if !matches!(
+                    self.state,
+                    WapiState::WaitUnicastReq
+                        | WapiState::WaitUnicastConfirm
+                        | WapiState::Connected
+                ) {
                     return Err(WapiError::InvalidState);
                 }
                 // Body: flags(1) + bkid(16) + usk_id(1) + addid(12) + ap_challenge(32)
@@ -670,7 +700,7 @@ impl WapiStaStateMachine {
                 kek.copy_from_slice(&derived[48..64]);
                 zeroize_bytes(&mut derived);
 
-                // Build UnicastKeyNegResp: flags(1)+bkid(16)+usk_id(1)+addid(12)+sta_nonce(32)+ap_nonce(32)+wie(0)+mic(20)
+                // Build UnicastKeyNegResp without mutating live session keys.
                 let mut resp = [0u8; 114];
                 resp[0] = 0x00;
                 resp[1..17].copy_from_slice(&self.bkaid);
@@ -696,47 +726,72 @@ impl WapiStaStateMachine {
                     }
                 };
                 self.next_seq();
-                self.ap_challenge = ap_challenge;
-                self.sta_challenge = *sta_nonce;
-                self.mak = mak;
-                self.mck = kek;
-                self.usk = Some(WapiKeyPair {
-                    enc_key: uek,
-                    mic_key: uck,
-                    key_idx: usk_id & 0x01,
+                if let Some(ref mut prev) = self.pending_unicast {
+                    prev.zeroize();
+                }
+                self.pending_unicast = Some(PendingWapiUnicast {
+                    sta_challenge: *sta_nonce,
+                    ap_challenge,
+                    usk: WapiKeyPair {
+                        enc_key: uek,
+                        mic_key: uck,
+                        key_idx: usk_id & 0x01,
+                    },
+                    mak,
+                    mck: kek,
                 });
                 zeroize_bytes(&mut uek);
                 zeroize_bytes(&mut uck);
                 zeroize_bytes(&mut mak);
                 zeroize_bytes(&mut kek);
-                self.state = WapiState::WaitUnicastConfirm;
+                if self.state == WapiState::WaitUnicastReq {
+                    self.state = WapiState::WaitUnicastConfirm;
+                }
                 Ok(WaiAction::SendWai(n))
             }
             WaiSubtype::UnicastKeyNegConfirm => {
-                if self.state != WapiState::WaitUnicastConfirm {
+                if !matches!(
+                    self.state,
+                    WapiState::WaitUnicastConfirm | WapiState::Connected
+                ) {
                     return Err(WapiError::InvalidState);
                 }
-                let usk = self.usk.ok_or(WapiError::InvalidState)?;
+                let pending = self.pending_unicast.ok_or(WapiError::InvalidState)?;
                 // Body: flags(1)+bkid(16)+usk_id(1)+addid(12)+sta_nonce(32)+[wie]+mic(20)
                 if body.len() < 82 {
                     return Err(WapiError::InvalidLength);
                 }
                 if !ct_eq(&body[1..17], &self.bkaid)
-                    || (body[17] & 0x01) != usk.key_idx
+                    || (body[17] & 0x01) != pending.usk.key_idx
                     || body[18..24] != self.ap_mac
                     || body[24..30] != self.sta_mac
-                    || !ct_eq(&body[30..62], &self.sta_challenge)
+                    || !ct_eq(&body[30..62], &pending.sta_challenge)
                 {
                     return Err(WapiError::InvalidFrame);
                 }
                 let mic_off = body.len() - 20;
-                let mut expected_mic = hmac_sha256_vector(&self.mak, &[&body[..mic_off]]);
+                let mut expected_mic = hmac_sha256_vector(&pending.mak, &[&body[..mic_off]]);
                 let ok = ct_eq(&expected_mic[..20], &body[mic_off..]);
                 zeroize_bytes(&mut expected_mic);
                 if !ok {
                     return Err(WapiError::MicMismatch);
                 }
-                self.state = WapiState::WaitMulticastNotif;
+                if let Some(ref mut old_usk) = self.usk {
+                    old_usk.zeroize();
+                }
+                self.ap_challenge = pending.ap_challenge;
+                self.sta_challenge = pending.sta_challenge;
+                self.mak = pending.mak;
+                self.mck = pending.mck;
+                let usk = pending.usk;
+                self.usk = Some(usk);
+                if let Some(ref mut p) = self.pending_unicast {
+                    p.zeroize();
+                }
+                self.pending_unicast = None;
+                if self.state != WapiState::Connected {
+                    self.state = WapiState::WaitMulticastNotif;
+                }
                 Ok(WaiAction::KeysInstalled { usk, msk: self.msk })
             }
             WaiSubtype::MulticastKeyNotif => {
@@ -993,6 +1048,137 @@ mod tests {
             cert_sta.on_rx_wai(&pkt[..ulen], &sta_nonce, &mut out),
             Err(WapiError::InvalidState)
         );
+    }
+
+    #[test]
+    fn test_wapi_connected_spoofed_unicast_req_preserves_live_keys() {
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let ap_mac = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+        let psk = b"wapi-rekey-secret";
+        let mut sta = WapiStaStateMachine::from_psk(psk, sta_mac, ap_mac);
+        let bk = wapi_derive_bk_psk(psk);
+        let bkid_hash = sha256_vector(&[&bk, &ap_mac, &sta_mac]);
+
+        let mut pkt = [0u8; 256];
+        let mut out = [0u8; 256];
+        let nonce1 = [0x11u8; 32];
+        let ap_chal1 = [0x22u8; 32];
+
+        // 1. Complete initial unicast + multicast negotiation to reach Connected.
+        let mut req1 = [0u8; 62];
+        req1[1..17].copy_from_slice(&bkid_hash[..16]);
+        req1[17] = 0;
+        req1[18..24].copy_from_slice(&ap_mac);
+        req1[24..30].copy_from_slice(&sta_mac);
+        req1[30..62].copy_from_slice(&ap_chal1);
+        let rlen =
+            build_wai_packet(WaiSubtype::UnicastKeyNegReq, 1, &req1, &mut pkt).expect("req1");
+        assert!(sta.unicast_key().is_none());
+        sta.on_rx_wai(&pkt[..rlen], &nonce1, &mut out)
+            .expect("rx req1");
+        assert!(
+            sta.unicast_key().is_none(),
+            "UnicastKeyNegReq must not install USK before UnicastKeyNegConfirm"
+        );
+
+        let mut ctx1 = [0u8; 76];
+        ctx1[0..6].copy_from_slice(&ap_mac);
+        ctx1[6..12].copy_from_slice(&sta_mac);
+        ctx1[12..44].copy_from_slice(&ap_chal1);
+        ctx1[44..76].copy_from_slice(&nonce1);
+        let mut der1 = [0u8; 96];
+        wapi_kd_hmac_sha256(
+            &bk,
+            b"pairwise key expansion for unicast and additional keys and nonce",
+            &ctx1,
+            &mut der1,
+        );
+        let mak1: [u8; 16] = der1[32..48].try_into().expect("mak1");
+        let kek1: [u8; 16] = der1[48..64].try_into().expect("kek1");
+
+        let mut conf1 = [0u8; 82];
+        conf1[1..17].copy_from_slice(&bkid_hash[..16]);
+        conf1[17] = 0;
+        conf1[18..24].copy_from_slice(&ap_mac);
+        conf1[24..30].copy_from_slice(&sta_mac);
+        conf1[30..62].copy_from_slice(&nonce1);
+        let cmic1 = hmac_sha256_vector(&mak1, &[&conf1[..62]]);
+        conf1[62..82].copy_from_slice(&cmic1[..20]);
+        let clen1 =
+            build_wai_packet(WaiSubtype::UnicastKeyNegConfirm, 2, &conf1, &mut pkt).expect("conf1");
+        sta.on_rx_wai(&pkt[..clen1], &nonce1, &mut out)
+            .expect("rx conf1");
+        let orig_usk = sta.unicast_key().expect("orig usk");
+
+        let mut mnotif = [0u8; 84];
+        mnotif[1] = 1;
+        mnotif[3..9].copy_from_slice(&ap_mac);
+        mnotif[9..15].copy_from_slice(&sta_mac);
+        let key_ann = [0x33u8; 16];
+        mnotif[15..31].copy_from_slice(&key_ann);
+        mnotif[31] = 32;
+        let mut enc_nmk = [0x44u8; 32];
+        sms4_ofb_crypt(&kek1, &key_ann, &mut enc_nmk);
+        mnotif[32..64].copy_from_slice(&enc_nmk);
+        let mmic = hmac_sha256_vector(&mak1, &[&mnotif[..64]]);
+        mnotif[64..84].copy_from_slice(&mmic[..20]);
+        let mlen =
+            build_wai_packet(WaiSubtype::MulticastKeyNotif, 3, &mnotif, &mut pkt).expect("mnotif");
+        sta.on_rx_wai(&pkt[..mlen], &nonce1, &mut out)
+            .expect("rx mnotif");
+
+        // 2. Spoofed UnicastKeyNegReq in Connected state must NOT overwrite live USK/MAK/MCK.
+        let mut spoof_req = req1;
+        spoof_req[17] = 1;
+        spoof_req[30..62].copy_from_slice(&[0xEE; 32]);
+        let srlen = build_wai_packet(WaiSubtype::UnicastKeyNegReq, 4, &spoof_req, &mut pkt)
+            .expect("spoof req");
+        let nonce2 = [0x99u8; 32];
+        sta.on_rx_wai(&pkt[..srlen], &nonce2, &mut out)
+            .expect("rx spoof req");
+        assert_eq!(sta.unicast_key(), Some(orig_usk));
+
+        // Bad-MIC confirm must fail and leave live USK/MAK/MCK intact.
+        let mut bad_conf = conf1;
+        bad_conf[17] = 1;
+        bad_conf[30..62].copy_from_slice(&nonce2);
+        let bclen = build_wai_packet(WaiSubtype::UnicastKeyNegConfirm, 5, &bad_conf, &mut pkt)
+            .expect("bad conf");
+        assert_eq!(
+            sta.on_rx_wai(&pkt[..bclen], &nonce2, &mut out),
+            Err(WapiError::MicMismatch)
+        );
+        assert_eq!(sta.unicast_key(), Some(orig_usk));
+
+        // MulticastKeyNotif signed with original live MAK1/KEK1 must still succeed!
+        let mlen2 =
+            build_wai_packet(WaiSubtype::MulticastKeyNotif, 6, &mnotif, &mut pkt).expect("mnotif2");
+        assert!(sta.on_rx_wai(&pkt[..mlen2], &nonce2, &mut out).is_ok());
+
+        // 3. Valid UnicastKeyNegConfirm with matching MAK2 rotates USK cleanly.
+        let mut ctx2 = [0u8; 76];
+        ctx2[0..6].copy_from_slice(&ap_mac);
+        ctx2[6..12].copy_from_slice(&sta_mac);
+        ctx2[12..44].copy_from_slice(&[0xEE; 32]);
+        ctx2[44..76].copy_from_slice(&nonce2);
+        let mut der2 = [0u8; 96];
+        wapi_kd_hmac_sha256(
+            &bk,
+            b"pairwise key expansion for unicast and additional keys and nonce",
+            &ctx2,
+            &mut der2,
+        );
+        let mak2 = &der2[32..48];
+        let mut conf2 = bad_conf;
+        let cmic2 = hmac_sha256_vector(mak2, &[&conf2[..62]]);
+        conf2[62..82].copy_from_slice(&cmic2[..20]);
+        let clen2 =
+            build_wai_packet(WaiSubtype::UnicastKeyNegConfirm, 7, &conf2, &mut pkt).expect("conf2");
+        sta.on_rx_wai(&pkt[..clen2], &nonce2, &mut out)
+            .expect("rx conf2");
+        let rotated_usk = sta.unicast_key().expect("rotated usk");
+        assert_eq!(rotated_usk.key_idx, 1);
+        assert_ne!(rotated_usk.enc_key, orig_usk.enc_key);
     }
 
     #[test]

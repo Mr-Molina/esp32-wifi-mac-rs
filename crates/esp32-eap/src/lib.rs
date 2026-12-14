@@ -533,6 +533,18 @@ impl EapClient {
     pub fn has_client_key(&self) -> bool {
         self.client_key_der.is_some()
     }
+
+    /// Reset per-association session state while preserving credentials,
+    /// certificates, options, `seed_entropy`, and `session_counter`.
+    pub fn reset(&mut self) {
+        self.active = ActiveMethod::None;
+        if let Some(ref mut msk) = self.msk {
+            zeroize_bytes(msk);
+        }
+        self.msk = None;
+        self.succeeded = false;
+        self.failed = false;
+    }
 }
 
 #[cfg(test)]
@@ -816,5 +828,91 @@ mod tests {
             next_id = next_id.wrapping_add(1);
         }
         assert!(saw_auth_err);
+    }
+
+    fn run_peap_handshake(supplicant: &mut EapClient) -> [u8; 64] {
+        let srv_tls_cfg = server_tls_config(0x44, false);
+        let mut authenticator = PeapServer::new(&srv_tls_cfg, b"alice", b"s3cr3tPass!", [0x99; 16]);
+        let mut msg_from_srv = authenticator.build_start_request(1);
+        let mut next_id = 2u8;
+
+        for _ in 0..32 {
+            let resp_opt = supplicant.handle_eap(&msg_from_srv).expect("peap client");
+            let Some(resp_eap) = resp_opt else {
+                break;
+            };
+            let parsed = parse_eap(&resp_eap).expect("parse eap");
+            msg_from_srv = authenticator
+                .step(next_id, parsed.data)
+                .expect("peap server");
+            next_id = next_id.wrapping_add(1);
+        }
+
+        assert!(supplicant.is_succeeded(), "PEAP handshake must succeed");
+        let client_msk = *supplicant.msk().expect("client PEAP MSK");
+        let server_msk = *authenticator.msk().expect("server PEAP MSK");
+        assert_eq!(client_msk, server_msk);
+        assert_eq!(supplicant.pmk().expect("client PEAP PMK"), client_msk[..32]);
+        client_msk
+    }
+
+    #[test]
+    fn reset_clears_session_state_and_preserves_monotonic_counter() {
+        let mut client_cfg = EapClientConfig::new(test_seed(0xA1));
+        client_cfg.method = EapMethod::Peap;
+        client_cfg.identity = b"anonymous";
+        client_cfg.username = b"alice";
+        client_cfg.password = b"s3cr3tPass!";
+        client_cfg.ca_cert_der = Some(CA_CERT_DER);
+        client_cfg.domain_match = Some("radius.example.com");
+        client_cfg.now_unix = Some(TEST_NOW_UNIX);
+        let mut supplicant = EapClient::new(&client_cfg);
+        assert_eq!(supplicant.session_counter, 0);
+
+        let first_msk = run_peap_handshake(&mut supplicant);
+        assert!(supplicant.is_succeeded());
+        assert!(!supplicant.is_failed());
+        assert_eq!(supplicant.session_counter, 1);
+
+        supplicant.reset();
+        assert!(!supplicant.is_succeeded());
+        assert!(!supplicant.is_failed());
+        assert!(supplicant.msk().is_none());
+        assert!(supplicant.pmk().is_none());
+        assert_eq!(supplicant.session_counter, 1);
+
+        let peap_start = build_eap(EapCode::Request, 1, Some(EapType::Peap), &[0x20]);
+        let _ = supplicant.handle_eap(&peap_start).expect("peap start");
+        assert_eq!(supplicant.session_counter, 2);
+
+        let eap_failure = build_eap(EapCode::Failure, 2, None, &[]);
+        assert_eq!(
+            supplicant.handle_eap(&eap_failure),
+            Err(EapError::AuthenticationFailed)
+        );
+        assert!(supplicant.is_failed());
+        assert!(!supplicant.is_succeeded());
+        assert!(supplicant.msk().is_none());
+        assert!(supplicant.pmk().is_none());
+
+        supplicant.reset();
+        assert!(!supplicant.is_succeeded());
+        assert!(!supplicant.is_failed());
+        assert!(supplicant.msk().is_none());
+        assert!(supplicant.pmk().is_none());
+        assert_eq!(supplicant.session_counter, 2);
+
+        let id_req = build_eap(EapCode::Request, 1, Some(EapType::Identity), &[]);
+        let id_resp = supplicant
+            .handle_eap(&id_req)
+            .expect("identity req")
+            .expect("identity resp");
+        assert_eq!(parse_eap(&id_resp).expect("parse id").data, b"anonymous");
+
+        let second_msk = run_peap_handshake(&mut supplicant);
+        assert!(supplicant.is_succeeded());
+        assert!(!supplicant.is_failed());
+        assert_eq!(supplicant.session_counter, 3);
+        assert_ne!(first_msk, second_msk);
     }
 }

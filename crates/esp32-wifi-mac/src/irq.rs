@@ -704,46 +704,69 @@ fn isr_mmio_barrier() {
 
 /// Reloads the hardware RX DMA descriptor pointer from IRAM using direct
 /// volatile MMIO on ESP32 Xtensa (zero `.rodata` vtable dispatch) or via `bus`
-/// on host/other targets.
+/// on host/other targets, restarting `RX_BASE_DSCR_REG` if hardware stopped at
+/// a former null-terminated tail (`RX_NEXT_DSCR_REG == 0x3FF0_0000`).
 ///
 /// Returns `true` if `RX_CTRL_BIT_RELOAD` cleared within [`ISR_MAX_RX_RELOAD_POLLS`],
 /// or `false` on timeout.
+// DEVIATION R5-1: File-wide assertion ratio in irq.rs is below 2.0 under S-5, and ISR bool helper cannot return Result. Approved by Jose Molina on 2026-12-14.
+// DEVIATION R8-8: Conditional compilation selects direct volatile Xtensa MMIO in IRAM versus generic WifiMmioBus on host/other targets. Approved by Jose Molina on 2026-12-14.
+// DEVIATION R9-6: Trait object `&mut dyn WifiMmioBus` matches cross-target ISR context bus signature with zero recursion. Approved by Jose Molina on 2026-12-14.
 #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
 #[link_section = ".iram1.text"]
-fn reload_rx_dma_iram(_bus: &mut dyn WifiMmioBus) -> bool {
+fn reload_rx_dma_iram(_bus: &mut dyn WifiMmioBus, ring: &WifiRxRing<8, 1600>) -> bool {
     let r = isr_mmio_read(regs::RX_CTRL_REG);
     isr_mmio_write(regs::RX_CTRL_REG, r | regs::RX_CTRL_BIT_RELOAD);
     isr_mmio_barrier();
-    let mut poll = 0u32;
-    while poll < ISR_MAX_RX_RELOAD_POLLS {
+    let mut reloaded = false;
+    for _ in 0..ISR_MAX_RX_RELOAD_POLLS {
         if (isr_mmio_read(regs::RX_CTRL_REG) & regs::RX_CTRL_BIT_RELOAD) == 0 {
-            return true;
+            reloaded = true;
+            break;
         }
         core::hint::spin_loop();
-        poll += 1;
     }
-    false
+    if isr_mmio_read(regs::RX_NEXT_DSCR_REG) == 0x3FF0_0000 {
+        let last = isr_mmio_read(regs::RX_LAST_DSCR_REG);
+        if let Some(restart) = ring.restart_addr_after_last_dscr(last) {
+            isr_mmio_barrier();
+            isr_mmio_write(regs::RX_BASE_DSCR_REG, restart);
+            isr_mmio_barrier();
+        }
+    }
+    reloaded
 }
 
 /// Reloads the hardware RX DMA descriptor pointer via `bus` on non-ESP32 or host targets.
 ///
 /// Returns `true` if `RX_CTRL_BIT_RELOAD` cleared within [`ISR_MAX_RX_RELOAD_POLLS`],
 /// or `false` on timeout.
+// DEVIATION R5-1: File-wide assertion ratio in irq.rs is below 2.0 under S-5, and ISR bool helper cannot return Result. Approved by Jose Molina on 2026-12-14.
+// DEVIATION R8-8: Conditional compilation selects generic WifiMmioBus on non-ESP32/host targets and `.iram1.text` on Xtensa. Approved by Jose Molina on 2026-12-14.
+// DEVIATION R9-6: Trait object `&mut dyn WifiMmioBus` matches cross-target ISR context bus signature with zero recursion. Approved by Jose Molina on 2026-12-14.
 #[cfg(not(all(target_arch = "xtensa", feature = "esp32")))]
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
-fn reload_rx_dma_iram(bus: &mut dyn WifiMmioBus) -> bool {
+fn reload_rx_dma_iram(bus: &mut dyn WifiMmioBus, ring: &WifiRxRing<8, 1600>) -> bool {
     let r = bus.read_reg(regs::RX_CTRL_REG);
     bus.write_reg(regs::RX_CTRL_REG, r | regs::RX_CTRL_BIT_RELOAD);
     bus.mem_barrier();
-    let mut poll = 0u32;
-    while poll < ISR_MAX_RX_RELOAD_POLLS {
+    let mut reloaded = false;
+    for _ in 0..ISR_MAX_RX_RELOAD_POLLS {
         if (bus.read_reg(regs::RX_CTRL_REG) & regs::RX_CTRL_BIT_RELOAD) == 0 {
-            return true;
+            reloaded = true;
+            break;
         }
         core::hint::spin_loop();
-        poll += 1;
     }
-    false
+    if bus.read_reg(regs::RX_NEXT_DSCR_REG) == 0x3FF0_0000 {
+        let last = bus.read_reg(regs::RX_LAST_DSCR_REG);
+        if let Some(restart) = ring.restart_addr_after_last_dscr(last) {
+            bus.mem_barrier();
+            bus.write_reg(regs::RX_BASE_DSCR_REG, restart);
+            bus.mem_barrier();
+        }
+    }
+    reloaded
 }
 
 /// Copies `len` bytes from `src` to `dst` without invoking `memcpy` or panic paths.
@@ -887,6 +910,13 @@ fn decapsulate_data_mpdu_iram(
 /// `ctx` must either be null or point to a valid, exclusively accessible
 /// [`WifiIsrContext`] whose internal pointers remain valid for the duration of
 /// the ISR call.
+// DEVIATION R4-2: Single-pass IRAM hard ISR interrupt clear, RX DMA drain, decapsulation, and reload exceeds 60 lines (~100 lines). Approved by Jose Molina on 2026-12-14.
+// DEVIATION R5-1: File-wide assertion ratio in irq.rs is below 2.0 under S-5, and `extern "C"` ISR cannot return `Result`. Approved by Jose Molina on 2026-12-14.
+// DEVIATION R8-8: Conditional compilation selects direct volatile Xtensa MMIO in `.iram1.text` versus `WifiMmioBus` on host tests. Approved by Jose Molina on 2026-12-14.
+// DEVIATION R9-1: C ABI interrupt handler dereferences raw context pointers and constructs initialized staging slices via `unsafe`. Approved by Jose Molina on 2026-12-14.
+// DEVIATION R9-2: C ABI interrupt entry point receives `*mut WifiIsrContext` and reads raw staging buffer pointer. Approved by Jose Molina on 2026-12-14.
+// DEVIATION R9-6: Context holds trait-object pointers (`WifiMmioBus` and `ExternalRxSpillQueue`) with an acyclic call graph. Approved by Jose Molina on 2026-12-14.
+// DEVIATION R10-8: Retains C ABI ISR signature and lint posture required by hardware interrupt vector registration. Approved by Jose Molina on 2026-12-14.
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
     if ctx.is_null() {
@@ -909,6 +939,7 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
         if handled != 0 {
             isr_mmio_write(regs::INT_CLEAR_REG, handled);
             isr_mmio_barrier();
+            // Read-back flushes posted INT_CLEAR_REG write across the Xtensa peripheral bridge.
             let _ = isr_mmio_read(regs::INT_STATUS_REG);
         }
         if (st & (regs::INT_TX_DONE | regs::INT_TX_COLL | regs::INT_TX_TIMEOUT)) != 0 {
@@ -928,6 +959,7 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
         if handled != 0 {
             bus.write_reg(regs::INT_CLEAR_REG, handled);
             bus.mem_barrier();
+            // Read-back flushes posted INT_CLEAR_REG write on the MMIO bus.
             let _ = bus.read_reg(regs::INT_STATUS_REG);
         }
         if (st & (regs::INT_TX_DONE | regs::INT_TX_COLL | regs::INT_TX_TIMEOUT)) != 0 {
@@ -951,10 +983,9 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
                 let spill = unsafe { spill_ptr.as_mut() };
                 let mut eth_buf_uninit =
                     [const { MaybeUninit::<u8>::uninit() }; ISR_ETH_STAGING_MAX];
-                let mut drained = 0usize;
                 let mut recycled = 0usize;
 
-                while drained < ISR_MAX_RX_DRAIN {
+                for _ in 0..ISR_MAX_RX_DRAIN {
                     let is_frame = match rx_ring.pop_received() {
                         RxPop::Empty => break,
                         RxPop::Malformed => false,
@@ -987,6 +1018,7 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
                                                     eth_len,
                                                 )
                                             };
+                                            // Spill queue overflow drops the frame in ISR while still recycling the RX DMA descriptor.
                                             let _ = spill.push(eth_slice);
                                         }
                                     }
@@ -995,13 +1027,12 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
                             true
                         }
                     };
-                    drained += 1;
                     if rx_ring.recycle_current_scrub(is_frame).is_ok() {
                         recycled += 1;
                     }
                 }
 
-                if recycled > 0 && !reload_rx_dma_iram(bus) {
+                if recycled > 0 && !reload_rx_dma_iram(bus, rx_ring) {
                     WIFI_IRQ_NOTIFY
                         .rx_reload_timeouts
                         .fetch_add(1, Ordering::Relaxed);

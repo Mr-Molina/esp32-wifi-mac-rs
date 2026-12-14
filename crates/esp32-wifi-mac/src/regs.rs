@@ -420,8 +420,11 @@ pub const DPORT_WIFIMAC_RST: u32 = 1 << 2;
 
 /// MAC clock gating and reset register (`0x3FF7_3CB8`).
 pub const MAC_CLK_RST_REG: u32 = 0x3FF7_3CB8;
-/// Mask to un-gate MAC clocks (`0x17FF`).
+/// Mask set by `libpp.a::hal_mac_deinit` (`0x17FF`, bits `0..=10` and `12`).
 pub const MAC_CLK_RST_MASK_UNGATE: u32 = 0x17FF;
+/// Complete clock-ungate mask cleared by `init_mac` (`0x1FFF` = `0x17FF | 0x1800`,
+/// covering `libpp.a::hal_mac_init` bits `11..=12` plus `hal_mac_deinit` bits `0..=10, 12`).
+pub(crate) const MAC_CLK_RST_MASK_INIT_CLEAR: u32 = 0x1FFF;
 /// Transmitter active status bit (`1 << 13`).
 pub const MAC_CLK_RST_BIT_TX_ACTIVE: u32 = 1 << 13;
 
@@ -663,8 +666,12 @@ pub const TX_PLCP1_RATE_MASK: u32 = 0x1F << TX_PLCP1_RATE_SHIFT;
 pub const TX_PLCP1_KEY_SLOT_SHIFT: u32 = 17;
 /// Hardware key table slot mask (`[21:17]`) in `TX_PLCP1_REG`.
 pub const TX_PLCP1_KEY_SLOT_MASK: u32 = 0x1F << TX_PLCP1_KEY_SLOT_SHIFT;
-/// Hardware TX CCMP encryption enable bit (`1 << 23`) in `TX_PLCP1_REG`.
+/// SoftAP VIF-1 hardware TX crypto virtual-interface bit (`1 << 23`) in `TX_PLCP1_REG[24:23]`.
 pub const TX_PLCP1_HW_CRYPTO_BIT: u32 = 1 << 23;
+/// Hardware TX crypto virtual-interface shift (`[24:23]`) in `TX_PLCP1_REG`.
+pub const TX_PLCP1_CRYPTO_VIF_SHIFT: u32 = 23;
+/// Hardware TX crypto virtual-interface mask (`[24:23]`) in `TX_PLCP1_REG`.
+pub const TX_PLCP1_CRYPTO_VIF_MASK: u32 = 0x3 << TX_PLCP1_CRYPTO_VIF_SHIFT;
 /// Software-CCMP TX bypass bits (`tx_info[16] = 0xC0 << 17`) in `TX_PLCP1_REG[24:17]`.
 pub const TX_PLCP1_SW_CRYPTO_BYPASS_BITS: u32 = 0xC0 << TX_PLCP1_KEY_SLOT_SHIFT;
 /// 802.11n HT PHY rate flag (`1 << 25`) in `TX_PLCP1_REG`.

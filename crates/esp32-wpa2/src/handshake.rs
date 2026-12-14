@@ -7,9 +7,10 @@ use crate::crypto::hash::{
 };
 use crate::ie::{
     gen_wpa_ie, parse_key_data_kdes, parse_wpa_or_rsn_ie, ParsedKeyData, WPA_CIPHER_AES_128_CMAC,
-    WPA_CIPHER_AES_GMAC_128, WPA_CIPHER_AES_GMAC_256, WPA_CIPHER_TKIP, WPA_KEY_MGMT_FT_SAE,
-    WPA_KEY_MGMT_OWE, WPA_KEY_MGMT_PSK_SHA256, WPA_KEY_MGMT_SAE, WPA_KEY_MGMT_SAE_PK,
-    WPA_PROTO_RSN, WPA_PROTO_WPA,
+    WPA_CIPHER_AES_GMAC_128, WPA_CIPHER_AES_GMAC_256, WPA_CIPHER_CCMP, WPA_CIPHER_TKIP,
+    WPA_KEY_MGMT_FT_PSK, WPA_KEY_MGMT_FT_SAE, WPA_KEY_MGMT_IEEE8021X_SHA256,
+    WPA_KEY_MGMT_IEEE8021X_SUITE_B_192, WPA_KEY_MGMT_OWE, WPA_KEY_MGMT_PSK_SHA256,
+    WPA_KEY_MGMT_SAE, WPA_KEY_MGMT_SAE_PK, WPA_PROTO_RSN, WPA_PROTO_WPA,
 };
 use crate::kdf::{pbkdf2_hmac_sha1, wpa_pmk_to_ptk, Ptk};
 
@@ -434,21 +435,24 @@ impl WpaStaStateMachine {
 
     fn expected_kver(&self) -> Result<u16, HandshakeError> {
         if (self.key_mgmt
-            & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE | WPA_KEY_MGMT_OWE | WPA_KEY_MGMT_SAE_PK))
+            & (WPA_KEY_MGMT_SAE
+                | WPA_KEY_MGMT_FT_SAE
+                | WPA_KEY_MGMT_OWE
+                | WPA_KEY_MGMT_SAE_PK
+                | WPA_KEY_MGMT_IEEE8021X_SUITE_B_192))
             != 0
         {
             Ok(0)
-        } else if (self.key_mgmt & WPA_KEY_MGMT_PSK_SHA256) != 0 || self.mfpr_active() {
+        } else if (self.key_mgmt
+            & (WPA_KEY_MGMT_PSK_SHA256 | WPA_KEY_MGMT_IEEE8021X_SHA256 | WPA_KEY_MGMT_FT_PSK))
+            != 0
+        {
             Ok(3)
         } else if self.pairwise_supp == WPA_CIPHER_TKIP {
             Ok(1)
         } else {
             Ok(2)
         }
-    }
-
-    fn mfpr_active(&self) -> bool {
-        self.proto == WPA_PROTO_RSN && (self.rsn_caps & 0x0040) != 0
     }
 
     /// Returns `true` when 802.11w Protected Management Frames are negotiated.
@@ -458,16 +462,67 @@ impl WpaStaStateMachine {
                 || ((self.rsn_caps & 0x0080) != 0 && (self.ap_rsn_caps & 0x0080) != 0))
     }
 
-    /// Returns `true` when SHA-256 KDF is used for PTK derivation.
+    /// Returns `true` when SHA-256 KDF is used for PTK derivation per negotiated AKM.
     pub fn uses_sha256_kdf(&self) -> bool {
         (self.key_mgmt
             & (WPA_KEY_MGMT_PSK_SHA256
+                | WPA_KEY_MGMT_IEEE8021X_SHA256
+                | WPA_KEY_MGMT_FT_PSK
                 | WPA_KEY_MGMT_SAE
                 | WPA_KEY_MGMT_FT_SAE
                 | WPA_KEY_MGMT_OWE
-                | WPA_KEY_MGMT_SAE_PK))
+                | WPA_KEY_MGMT_SAE_PK
+                | WPA_KEY_MGMT_IEEE8021X_SUITE_B_192))
             != 0
-            || self.mfpr_active()
+    }
+
+    /// Synchronizes supplicant session state after an 802.11r FT roam completes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_ft_roam_completed(
+        &mut self,
+        target_bssid: [u8; 6],
+        key_mgmt: u32,
+        target_rsn_ie: Option<&[u8]>,
+        rsn_caps: u16,
+        kck: &[u8; 16],
+        kek: &[u8; 16],
+        tk: &[u8; 16],
+    ) {
+        self.clear_ephemeral_secrets();
+        self.bssid = target_bssid;
+        self.proto = WPA_PROTO_RSN;
+        self.pairwise_supp = WPA_CIPHER_CCMP;
+        if self.group_supp == 0 {
+            self.group_supp = WPA_CIPHER_CCMP;
+        }
+        self.key_mgmt = key_mgmt;
+        self.rsn_caps = rsn_caps;
+        self.ap_ie_len = 0;
+        self.ap_rsn_caps = rsn_caps;
+        if let Some(rie) = target_rsn_ie {
+            if rie.len() <= self.ap_ie.len() {
+                self.ap_ie[..rie.len()].copy_from_slice(rie);
+                self.ap_ie_len = rie.len();
+            }
+            if let Ok(parsed) = parse_wpa_or_rsn_ie(rie) {
+                self.ap_rsn_caps = parsed.capabilities;
+                if parsed.group_cipher != 0 {
+                    self.group_supp = parsed.group_cipher;
+                }
+                if parsed.mgmt_group_cipher != 0 {
+                    self.mgmt_group_supp = parsed.mgmt_group_cipher;
+                }
+            }
+        }
+        self.ptk.kck = *kck;
+        self.ptk.kek = *kek;
+        self.ptk.tk = *tk;
+        self.ptk_set = true;
+        self.installed_ptk[..16].copy_from_slice(tk);
+        self.installed_ptk_len = 16;
+        self.ptk_installed = true;
+        self.snonce_renew = true;
+        self.state = HandshakeState::Completed;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -676,6 +731,7 @@ impl WpaStaStateMachine {
             let m2 = build_eapol(
                 d_type,
                 m2_ki,
+                self.key_mgmt,
                 kl,
                 rep,
                 self.snonce,
@@ -698,9 +754,11 @@ impl WpaStaStateMachine {
             if !self.tptk_set && !self.ptk_set {
                 return Err(HandshakeError::BadParam);
             }
-            let tptk_verified = self.tptk_set && verify_mic(frame, kver, &self.tptk.kck, &rx_mic)?;
-            let ptk_verified =
-                !tptk_verified && self.ptk_set && verify_mic(frame, kver, &self.ptk.kck, &rx_mic)?;
+            let tptk_verified =
+                self.tptk_set && verify_mic(frame, kver, self.key_mgmt, &self.tptk.kck, &rx_mic)?;
+            let ptk_verified = !tptk_verified
+                && self.ptk_set
+                && verify_mic(frame, kver, self.key_mgmt, &self.ptk.kck, &rx_mic)?;
             if !tptk_verified && !ptk_verified {
                 return Err(HandshakeError::MicMismatch);
             }
@@ -797,7 +855,16 @@ impl WpaStaStateMachine {
             self.replay_set = true;
 
             let m4_ki = (kver & 0x07) | 0x0108 | if sec { 0x0200 } else { 0 };
-            let m4 = build_eapol(d_type, m4_ki, 0, rep, [0u8; 32], &[], &self.ptk.kck)?;
+            let m4 = build_eapol(
+                d_type,
+                m4_ki,
+                self.key_mgmt,
+                0,
+                rep,
+                [0u8; 32],
+                &[],
+                &self.ptk.kck,
+            )?;
             if pi.install_ptk || pi.gtk_len > 0 || pi.has_igtk || !self.ptk_installed {
                 self.pending_install = Some(pi);
                 self.state = HandshakeState::FourWayM3PendingTx;
@@ -822,7 +889,7 @@ impl WpaStaStateMachine {
             if kd.is_empty() {
                 return Err(HandshakeError::InvalidFrame);
             }
-            if !verify_mic(frame, kver, &self.ptk.kck, &rx_mic)? {
+            if !verify_mic(frame, kver, self.key_mgmt, &self.ptk.kck, &rx_mic)? {
                 return Err(HandshakeError::MicMismatch);
             }
             let mut pbuf = ZeroizeBuf::<256>::new();
@@ -856,7 +923,16 @@ impl WpaStaStateMachine {
                 } else {
                     0
                 };
-            let gm2 = build_eapol(d_type, gm2_ki, 0, rep, [0u8; 32], &[], &self.ptk.kck)?;
+            let gm2 = build_eapol(
+                d_type,
+                gm2_ki,
+                self.key_mgmt,
+                0,
+                rep,
+                [0u8; 32],
+                &[],
+                &self.ptk.kck,
+            )?;
             if pi.gtk_len > 0 || pi.has_igtk {
                 self.pending_install = Some(pi);
                 self.state = HandshakeState::GroupRekeyPendingTx;
@@ -954,14 +1030,23 @@ impl Default for WpaStaStateMachine {
     }
 }
 
-fn compute_mic(kver: u16, kck: &[u8; 16], frame: &[u8]) -> Result<[u8; 16], HandshakeError> {
+fn compute_mic(
+    kver: u16,
+    key_mgmt: u32,
+    kck: &[u8; 16],
+    frame: &[u8],
+) -> Result<[u8; 16], HandshakeError> {
     match kver {
         0 => {
-            let mut full = ZeroizeBuf::<32>::new();
-            full.0 = hmac_sha256_vector(kck, &[frame]);
-            let mut mic = [0u8; 16];
-            mic.copy_from_slice(&full.0[..16]);
-            Ok(mic)
+            if (key_mgmt & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE | WPA_KEY_MGMT_SAE_PK)) != 0 {
+                Ok(omac1_aes_128(kck, frame))
+            } else {
+                let mut full = ZeroizeBuf::<32>::new();
+                full.0 = hmac_sha256_vector(kck, &[frame]);
+                let mut mic = [0u8; 16];
+                mic.copy_from_slice(&full.0[..16]);
+                Ok(mic)
+            }
         }
         1 => Ok(hmac_md5_vector(kck, &[frame])),
         2 => {
@@ -976,7 +1061,13 @@ fn compute_mic(kver: u16, kck: &[u8; 16], frame: &[u8]) -> Result<[u8; 16], Hand
     }
 }
 
-fn verify_mic(f: &[u8], kv: u16, kck: &[u8; 16], rx: &[u8; 16]) -> Result<bool, HandshakeError> {
+fn verify_mic(
+    f: &[u8],
+    kv: u16,
+    key_mgmt: u32,
+    kck: &[u8; 16],
+    rx: &[u8; 16],
+) -> Result<bool, HandshakeError> {
     let mut z = ZeroizeBuf::<384>::new();
     if f.len() > z.0.len() {
         return Err(HandshakeError::InvalidFrame);
@@ -984,7 +1075,7 @@ fn verify_mic(f: &[u8], kv: u16, kck: &[u8; 16], rx: &[u8; 16]) -> Result<bool, 
     z.0[..f.len()].copy_from_slice(f);
     z.0[81..97].fill(0);
     let mut expected = ZeroizeBuf::<16>::new();
-    expected.0 = compute_mic(kv, kck, &z.0[..f.len()])?;
+    expected.0 = compute_mic(kv, key_mgmt, kck, &z.0[..f.len()])?;
     Ok(ct_eq(&expected.0, rx))
 }
 
@@ -992,6 +1083,7 @@ fn verify_mic(f: &[u8], kv: u16, kck: &[u8; 16], rx: &[u8; 16]) -> Result<bool, 
 fn build_eapol(
     desc: u8,
     ki: u16,
+    key_mgmt: u32,
     kl: u16,
     rep: [u8; 8],
     nonce: [u8; 32],
@@ -1023,7 +1115,7 @@ fn build_eapol(
     if !kd.is_empty() {
         tx.data[99..total].copy_from_slice(kd);
     }
-    let mic = compute_mic(ki & 0x07, kck, &tx.data[..total])?;
+    let mic = compute_mic(ki & 0x07, key_mgmt, kck, &tx.data[..total])?;
     tx.data[81..97].copy_from_slice(&mic);
     Ok(tx)
 }
@@ -1323,7 +1415,8 @@ mod tests {
         f[97..99].copy_from_slice(&(kd.len() as u16).to_be_bytes());
         f[99..total].copy_from_slice(kd);
         if let Some(k) = kck {
-            let mic = compute_mic(ki & 0x07, k, &f[..total]).expect("compute_mic should succeed");
+            let mic = compute_mic(ki & 0x07, WPA_KEY_MGMT_SAE, k, &f[..total])
+                .expect("compute_mic should succeed");
             f[81..97].copy_from_slice(&mic);
         }
         (f, total)
@@ -2000,7 +2093,13 @@ mod tests {
         let mut m2_mic = [0u8; 16];
         m2_mic.copy_from_slice(&m2.data[81..97]);
         assert_eq!(
-            verify_mic(&m2.data[..m2.len], 2, &sm.tptk.kck, &m2_mic),
+            verify_mic(
+                &m2.data[..m2.len],
+                2,
+                WPA_KEY_MGMT_PSK,
+                &sm.tptk.kck,
+                &m2_mic
+            ),
             Ok(true)
         );
     }
@@ -2146,5 +2245,151 @@ mod tests {
         bad_id[2] = 75;
         assert!(!verify_bip_cmac_mmie(&igtk, fc, a1, a2, a3, &bad_id));
         assert!(!verify_bip_cmac_mmie(&igtk, fc, a1, a2, a3, &body[..17]));
+    }
+
+    #[test]
+    fn test_sae_cmac_mic_and_akm2_mfpr_sha1_hostap_known_answer_vectors() {
+        let aa = [0x02, 0x00, 0x00, 0x00, 0x01, 0x00];
+        let spa = [0x02, 0x00, 0x00, 0x00, 0x02, 0x00];
+        let mut snonce = [0u8; 32];
+        let mut anonce = [0u8; 32];
+        for i in 0..32 {
+            snonce[i] = i as u8;
+            anonce[i] = (0xa0 + i) as u8;
+        }
+
+        // 1. SEC-005: SAE (AKM 8) PTK (SHA-256 KDF) + AES-128-CMAC EAPOL-Key MIC vector.
+        let sae_pmk: [u8; 32] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+            0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67,
+            0x89, 0xab, 0xcd, 0xef,
+        ];
+        let sae_ptk = wpa_pmk_to_ptk(
+            &sae_pmk,
+            b"Pairwise key expansion",
+            &aa,
+            &spa,
+            &snonce,
+            &anonce,
+            true,
+        );
+        assert_eq!(
+            sae_ptk.kck,
+            [
+                0xec, 0x93, 0x5a, 0xb5, 0xbd, 0x05, 0x73, 0x4f, 0xd2, 0x1c, 0xaa, 0x1b, 0x7e, 0x68,
+                0xd1, 0x1f
+            ]
+        );
+        assert_eq!(
+            sae_ptk.kek,
+            [
+                0x7a, 0x96, 0x94, 0xd1, 0x3c, 0xa3, 0x7f, 0xce, 0xad, 0xdb, 0xfa, 0x4c, 0xaa, 0x7d,
+                0x83, 0x33
+            ]
+        );
+        assert_eq!(
+            sae_ptk.tk,
+            [
+                0x17, 0xb5, 0x26, 0xb0, 0x8c, 0x6e, 0xc1, 0xf2, 0x36, 0x06, 0x3f, 0x73, 0xbb, 0x47,
+                0xab, 0xcd
+            ]
+        );
+
+        let sae_rsne: [u8; 22] = [
+            0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+            0x01, 0x00, 0x00, 0x0f, 0xac, 0x08, 0xc0, 0x00,
+        ];
+        let mut sae_frame = [0u8; 121];
+        sae_frame[0] = 2;
+        sae_frame[1] = 3;
+        sae_frame[2..4].copy_from_slice(&117u16.to_be_bytes());
+        sae_frame[4] = 2;
+        sae_frame[5..7].copy_from_slice(&0x0108u16.to_be_bytes());
+        sae_frame[7..9].copy_from_slice(&16u16.to_be_bytes());
+        sae_frame[16] = 1;
+        sae_frame[17..49].copy_from_slice(&snonce);
+        sae_frame[97..99].copy_from_slice(&22u16.to_be_bytes());
+        sae_frame[99..121].copy_from_slice(&sae_rsne);
+
+        let sae_mic =
+            compute_mic(0, WPA_KEY_MGMT_SAE, &sae_ptk.kck, &sae_frame).expect("sae cmac mic");
+        assert_eq!(
+            sae_mic,
+            [
+                0x61, 0xd0, 0x81, 0xec, 0x5c, 0x08, 0xb1, 0x9d, 0xdf, 0x17, 0x32, 0xf5, 0x22, 0xfd,
+                0xe4, 0x12
+            ]
+        );
+        let owe_mic =
+            compute_mic(0, WPA_KEY_MGMT_OWE, &sae_ptk.kck, &sae_frame).expect("owe hmac mic");
+        assert_ne!(owe_mic, sae_mic, "OWE kver=0 must keep HMAC-SHA256-128");
+
+        // 2. LOGIC-003: AKM 2 (WPA_KEY_MGMT_PSK) with MFPR=1 (0x00C0) MUST use SHA-1 PRF & kver=2.
+        let mut sm = WpaStaStateMachine::new();
+        let mut ap_ie = [0u8; 40];
+        let ap_ie_len = gen_wpa_ie(
+            WPA_PROTO_RSN,
+            WPA_CIPHER_CCMP,
+            WPA_CIPHER_CCMP,
+            WPA_KEY_MGMT_PSK,
+            0x0080,
+            WPA_CIPHER_AES_128_CMAC,
+            &mut ap_ie,
+        )
+        .expect("gen rsn ie");
+        let pmk2: [u8; 32] = [
+            0xf0, 0xe1, 0xd2, 0xc3, 0xb4, 0xa5, 0x96, 0x87, 0x78, 0x69, 0x5a, 0x4b, 0x3c, 0x2d,
+            0x1e, 0x0f, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+            0xcc, 0xdd, 0xee, 0xff,
+        ];
+        sm.start_connect_with_pmk(
+            spa,
+            aa,
+            Some(&pmk2),
+            &ap_ie[..ap_ie_len],
+            WPA_PROTO_RSN,
+            WPA_CIPHER_CCMP,
+            WPA_CIPHER_CCMP,
+            WPA_KEY_MGMT_PSK,
+            WPA_CIPHER_AES_128_CMAC,
+            0x00C0, // MFPR | MFPC
+        )
+        .expect("start connect akm2 mfpr");
+        assert!(sm.pmf_active());
+        assert!(!sm.uses_sha256_kdf(), "AKM 2 must not force SHA-256 KDF");
+        assert_eq!(sm.expected_kver(), Ok(2));
+
+        let psk_ptk = wpa_pmk_to_ptk(
+            &pmk2,
+            b"Pairwise key expansion",
+            &aa,
+            &spa,
+            &snonce,
+            &anonce,
+            false,
+        );
+        assert_eq!(
+            psk_ptk.kck,
+            [
+                0x3d, 0xe0, 0x35, 0x3b, 0xf8, 0xae, 0x42, 0x3f, 0xd1, 0xcf, 0x67, 0x89, 0x13, 0x3f,
+                0x76, 0xa3
+            ]
+        );
+        let psk_rsne: [u8; 22] = [
+            0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+            0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x00, 0x00,
+        ];
+        let mut psk_frame = sae_frame;
+        psk_frame[5..7].copy_from_slice(&0x010au16.to_be_bytes());
+        psk_frame[99..121].copy_from_slice(&psk_rsne);
+        let psk_mic =
+            compute_mic(2, WPA_KEY_MGMT_PSK, &psk_ptk.kck, &psk_frame).expect("akm2 sha1 mic");
+        assert_eq!(
+            psk_mic,
+            [
+                0x2e, 0x9c, 0xf6, 0xc2, 0x5d, 0x76, 0x03, 0x17, 0x22, 0x03, 0xe3, 0x65, 0x4d, 0xfb,
+                0xc5, 0x69
+            ]
+        );
     }
 }

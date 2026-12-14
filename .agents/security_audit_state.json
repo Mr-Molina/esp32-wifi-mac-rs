@@ -5,6 +5,7 @@
       "/home/console-admin/Github/esp32-wifi-mac-rs/Cargo.lock",
       "/home/console-admin/Github/esp32-wifi-mac-rs/Cargo.toml",
       "/home/console-admin/Github/esp32-wifi-mac-rs/crates/esp-wifi-sys-esp32-seam/Cargo.toml",
+      "/home/console-admin/Github/esp32-wifi-mac-rs/crates/esp-wifi-sys-esp32s3-seam/Cargo.toml",
       "/home/console-admin/Github/esp32-wifi-mac-rs/crates/esp32-eap/Cargo.toml",
       "/home/console-admin/Github/esp32-wifi-mac-rs/crates/esp32-rf-clock/Cargo.toml",
       "/home/console-admin/Github/esp32-wifi-mac-rs/crates/esp32-wifi-mac/Cargo.toml",
@@ -20,16 +21,16 @@
       "status": "completed",
       "findings_count": 0,
       "exit_code": 0,
-      "stdout_preview": "{\"database\":{\"advisory-count\":1641,\"last-commit\":\"9af89d8dc6de67777f9d58b78106c8add835ea2b\",\"last-updated\":\"2026-12-11T09:57:40+01:00\"},\"lockfile\":{\"dependency-count\":149},\"settings\":{\"target_arch\":[],\"target_os\":[],\"severity\":null,\"ignore\":[],\"informational_warnings\":[\"unmaintained\",\"unsound\",\"notice\"]},\"vulnerabilities\":{\"found\":false,\"count\":0,\"list\":[]},\"warnings\":{\"unmaintained\":[{\"kind\":\"unmaintained\",\"package\":{\"name\":\"paste\",\"version\":\"1.0.15\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"checksum\":\"57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a\",\"replace\":null},\"advisory\":{\"id\":\"RUSTSEC-2024-0436\",\"package\":\"paste\",\"title\":\"paste - no longer maintained\",\"description\":\"The creator of the crate `paste` has stated in the [`README.md`](https://github.com/dtolnay/paste/blob/master/README.md) \\nthat this project is not longer maintained as well as archived the repository\\n\\n## Possible Alternative(s)\\n\\n- [`pastey`]: a fork of paste and is aimed",
+      "stdout_preview": "{\"database\":{\"advisory-count\":1643,\"last-commit\":\"2aa72f01d9f4cb3f1a61fc63604a78a6c08caee1\",\"last-updated\":\"2026-12-14T12:51:05+01:00\"},\"lockfile\":{\"dependency-count\":149},\"settings\":{\"target_arch\":[],\"target_os\":[],\"severity\":null,\"ignore\":[],\"informational_warnings\":[\"unmaintained\",\"unsound\",\"notice\"]},\"vulnerabilities\":{\"found\":false,\"count\":0,\"list\":[]},\"warnings\":{\"unmaintained\":[{\"kind\":\"unmaintained\",\"package\":{\"name\":\"paste\",\"version\":\"1.0.15\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"checksum\":\"57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a\",\"replace\":null},\"advisory\":{\"id\":\"RUSTSEC-2024-0436\",\"package\":\"paste\",\"title\":\"paste - no longer maintained\",\"description\":\"The creator of the crate `paste` has stated in the [`README.md`](https://github.com/dtolnay/paste/blob/master/README.md) \\nthat this project is not longer maintained as well as archived the repository\\n\\n## Possible Alternative(s)\\n\\n- [`pastey`]: a fork of paste and is aimed",
       "stderr_preview": ""
     }
   },
   "total_findings": 0,
   "scanner_errors": {},
-  "timestamp": 1797199686.3452702,
-  "scanned_at": "2026-12-13T22:08:06.345279+00:00",
+  "timestamp": 1797254202.1472116,
+  "scanned_at": "2026-12-14T13:16:42.147216+00:00",
   "status": "success",
-  "manifest_hash": "0c2d33b12e99329072e8bbdef6df4c64a04f85225a8caabf47cd670dfe11d4fc",
+  "manifest_hash": "fffa85839f58fa3e0b2bcf00a98cc47d0a17b405b0344854bf832868af6321b1",
   "manifest_hash_persisted": "/home/console-admin/Github/esp32-wifi-mac-rs/.agents/.manifest_hash",
   "workspace_marked_scanned": true
 }

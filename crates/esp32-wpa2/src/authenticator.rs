@@ -9,7 +9,9 @@ use crate::crypto::aes::{aes_wrap, omac1_aes_128};
 use crate::crypto::hash::{
     ct_eq, hmac_sha1_vector, hmac_sha256_vector, sha256_vector, zeroize_bytes,
 };
-use crate::ie::{parse_rsn_ie, WPA_CIPHER_CCMP};
+use crate::ie::{
+    parse_rsn_ie, WPA_CIPHER_CCMP, WPA_KEY_MGMT_FT_SAE, WPA_KEY_MGMT_SAE, WPA_KEY_MGMT_SAE_PK,
+};
 
 /// ESP32 hardware TRNG data register address (`RNG_DATA_REG`).
 pub const RNG_DATA_REG: usize = 0x3FF7_5144;
@@ -340,11 +342,13 @@ pub fn validate_msg2_rsn_ie(
     Ok(())
 }
 
-/// Builds an EAPOL-Key Group Key Handshake Message 1 (`GM1`) frame into `out`.
-///
-/// Returns the total EAPOL frame length in bytes (`99 + wrapped_kd_len`).
-pub fn build_group_m1(
+/// Builds an EAPOL-Key Group Key Handshake Message 1 (`GM1`) frame into `out`
+/// using AKM-aware MIC selection for `kver == 0` (AES-128-CMAC for SAE,
+/// HMAC-SHA256-128 for OWE).
+#[allow(clippy::too_many_arguments)]
+pub fn build_group_m1_for_akm(
     kver: u16,
+    key_mgmt: u32,
     replay_counter: u64,
     gtk_key_id: u8,
     gtk: &[u8; 16],
@@ -362,7 +366,7 @@ pub fn build_group_m1(
         return Err(AuthRejectReason::BufferTooSmall);
     }
 
-    // GTK KDE: 0xDD, len=22, OUI=00:0F:AC, type=0x01, key_id|tx=0, reserved=0, GTK(16).
+    // GTK KDE: 0xDD, len=22, OUI=00:0F:AC, type=0x01, key_id|tx=0, res=0, GTK(16).
     let mut kd_plain = ZeroizeBuf::<24>::new();
     kd_plain.0[0] = 0xDD;
     kd_plain.0[1] = 22;
@@ -390,11 +394,15 @@ pub fn build_group_m1(
 
     let mic = match kver {
         0 => {
-            let mut d = ZeroizeBuf::<32>::new();
-            d.0 = hmac_sha256_vector(kck, &[&out[..total_eapol]]);
-            let mut m = [0u8; 16];
-            m.copy_from_slice(&d.0[..16]);
-            m
+            if (key_mgmt & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE | WPA_KEY_MGMT_SAE_PK)) != 0 {
+                omac1_aes_128(kck, &out[..total_eapol])
+            } else {
+                let mut d = ZeroizeBuf::<32>::new();
+                d.0 = hmac_sha256_vector(kck, &[&out[..total_eapol]]);
+                let mut m = [0u8; 16];
+                m.copy_from_slice(&d.0[..16]);
+                m
+            }
         }
         2 => {
             let mut d = ZeroizeBuf::<20>::new();
@@ -408,6 +416,30 @@ pub fn build_group_m1(
     };
     out[81..97].copy_from_slice(&mic);
     Ok(total_eapol)
+}
+
+/// Builds an EAPOL-Key Group Key Handshake Message 1 (`GM1`) frame into `out`.
+///
+/// Returns the total EAPOL frame length in bytes (`99 + wrapped_kd_len`).
+pub fn build_group_m1(
+    kver: u16,
+    replay_counter: u64,
+    gtk_key_id: u8,
+    gtk: &[u8; 16],
+    kck: &[u8; 16],
+    kek: &[u8; 16],
+    out: &mut [u8],
+) -> Result<usize, AuthRejectReason> {
+    build_group_m1_for_akm(
+        kver,
+        WPA_KEY_MGMT_SAE,
+        replay_counter,
+        gtk_key_id,
+        gtk,
+        kck,
+        kek,
+        out,
+    )
 }
 
 #[cfg(test)]
@@ -631,5 +663,32 @@ mod tests {
         zb.0.fill(0xA5);
         zeroize_bytes(&mut zb.0);
         assert_eq!(zb.0, [0u8; 24]);
+    }
+
+    #[test]
+    fn test_build_group_m1_for_akm_uses_cmac_for_sae_and_hmac_for_owe() {
+        use crate::ie::WPA_KEY_MGMT_OWE;
+        let gtk = [0x42u8; 16];
+        let kck = [0x11u8; 16];
+        let kek = [0x22u8; 16];
+        let mut sae_out = [0u8; 160];
+        let mut owe_out = [0u8; 160];
+        let sae_len =
+            build_group_m1_for_akm(0, WPA_KEY_MGMT_SAE, 1, 1, &gtk, &kck, &kek, &mut sae_out)
+                .expect("sae gm1");
+        let owe_len =
+            build_group_m1_for_akm(0, WPA_KEY_MGMT_OWE, 1, 1, &gtk, &kck, &kek, &mut owe_out)
+                .expect("owe gm1");
+        assert_eq!(sae_len, 131);
+        assert_eq!(owe_len, 131);
+
+        let mut zeroed = [0u8; 131];
+        zeroed.copy_from_slice(&sae_out[..131]);
+        zeroed[81..97].fill(0);
+        let expected_cmac = omac1_aes_128(&kck, &zeroed);
+        assert_eq!(&sae_out[81..97], &expected_cmac);
+
+        let expected_hmac = hmac_sha256_vector(&kck, &[&zeroed]);
+        assert_eq!(&owe_out[81..97], &expected_hmac[..16]);
     }
 }

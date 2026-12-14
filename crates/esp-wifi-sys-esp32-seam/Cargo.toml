@@ -17,6 +17,7 @@ doctest = false
 default = []
 sys-logs = ["esp32-rf-clock/sys-logs"]
 libcoexist = []
+btdm = ["libcoexist", "esp32-rf-clock/external-rtc"]
 defmt = ["dep:defmt"]
 log = ["dep:log"]
 

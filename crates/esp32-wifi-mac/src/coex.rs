@@ -7,9 +7,8 @@
 
 use crate::lmac_mmio::WifiMmioBus;
 use crate::regs::{
-    COEX_BT_PTA_BALANCED_BIAS, COEX_BT_PTA_LOW_MASK, COEX_BT_PTA_REG, COEX_BT_PTA_WIFI_BIAS,
-    COEX_PTA_PRIO_MASK, COEX_PTA_PRIO_REG, COEX_PTA_SLOT_MASK, COEX_PTA_SLOT_REG,
-    COEX_PTA_SLOT_WIFI_FORCE,
+    COEX_BT_PTA_BALANCED_BIAS, COEX_BT_PTA_LOW_MASK, COEX_BT_PTA_WIFI_BIAS, COEX_PTA_PRIO_MASK,
+    COEX_PTA_PRIO_REG, COEX_PTA_SLOT_MASK, COEX_PTA_SLOT_REG, COEX_PTA_SLOT_WIFI_FORCE,
 };
 
 /// Superframe period in microseconds for PTA time-slicing (20 ms).
@@ -82,6 +81,7 @@ pub struct CoexArbiter {
     owner: CoexOwner,
     wifi_grants: u32,
     bt_grants: u32,
+    external_coex: bool,
 }
 
 impl CoexArbiter {
@@ -94,12 +94,29 @@ impl CoexArbiter {
             owner: CoexOwner::None,
             wifi_grants: 0,
             bt_grants: 0,
+            external_coex: false,
         }
     }
 
-    /// Programs the ESP32 hardware PTA priority and slot MMIO registers for `state`
-    /// under `COEX_LOCK`.
-    pub fn apply_hardware_pta<B: WifiMmioBus>(bus: &mut B, state: CoexState) {
+    /// Enables or disables external coexistence arbitration (such as
+    /// `libcoexist.a` when BTDM/BLE is active).
+    ///
+    /// When `enabled` is `true`, hardware PTA register writes are skipped so
+    /// the external arbiter retains exclusive ownership of `COEX_PTA_*` MMIO.
+    pub fn set_external_coex(&mut self, enabled: bool) {
+        self.external_coex = enabled;
+    }
+
+    /// Returns `true` when an external coexistence arbiter owns hardware PTA MMIO.
+    #[must_use]
+    pub const fn is_external_coex(&self) -> bool {
+        self.external_coex
+    }
+
+    fn write_hardware_pta_mmio<C: crate::hal::ChipLmacHal, B: WifiMmioBus>(
+        bus: &mut B,
+        state: CoexState,
+    ) {
         let (prio_bits, slot_bits, bt_bias) = match state {
             CoexState::Scan | CoexState::Connect | CoexState::Dhcp => (
                 COEX_PTA_PRIO_MASK,
@@ -113,21 +130,68 @@ impl CoexArbiter {
             CoexState::Idle => (0x0000_0000, 0x0000_0000, 0x0000_0000),
         };
 
+        let prio_reg = C::REG_MAP.coex_pta_prio;
+        let slot_reg = if prio_reg == COEX_PTA_PRIO_REG {
+            COEX_PTA_SLOT_REG
+        } else {
+            0
+        };
+        let bt_pta_reg = C::REG_MAP.coex_bt_pta;
+
         with_coex_lock(|| {
-            let prio = bus.read_reg(COEX_PTA_PRIO_REG);
-            bus.write_reg(COEX_PTA_PRIO_REG, (prio & !COEX_PTA_PRIO_MASK) | prio_bits);
+            if prio_reg != 0 {
+                let prio = bus.read_reg(prio_reg);
+                bus.write_reg(prio_reg, (prio & !COEX_PTA_PRIO_MASK) | prio_bits);
+            }
 
-            let slot = bus.read_reg(COEX_PTA_SLOT_REG);
-            bus.write_reg(COEX_PTA_SLOT_REG, (slot & !COEX_PTA_SLOT_MASK) | slot_bits);
+            if slot_reg != 0 {
+                let slot = bus.read_reg(slot_reg);
+                bus.write_reg(slot_reg, (slot & !COEX_PTA_SLOT_MASK) | slot_bits);
+            }
 
-            let bt_pta = bus.read_reg(COEX_BT_PTA_REG);
-            bus.write_reg(COEX_BT_PTA_REG, (bt_pta & COEX_BT_PTA_LOW_MASK) | bt_bias);
+            if bt_pta_reg != 0 {
+                let bt_pta = bus.read_reg(bt_pta_reg);
+                bus.write_reg(bt_pta_reg, (bt_pta & COEX_BT_PTA_LOW_MASK) | bt_bias);
+            }
         });
     }
 
+    /// Programs the ESP32 hardware PTA priority and slot MMIO registers for `state`
+    /// under `COEX_LOCK`.
+    pub fn apply_hardware_pta<B: WifiMmioBus>(bus: &mut B, state: CoexState) {
+        Self::write_hardware_pta_mmio::<crate::hal::Esp32Chip, B>(bus, state);
+    }
+
+    /// Programs the chip-specific hardware PTA MMIO registers for the arbiter's
+    /// current [`CoexState`] under `COEX_LOCK`.
+    ///
+    /// Returns immediately without modifying hardware registers when
+    /// [`Self::is_external_coex`] is `true`.
+    pub fn apply_hardware_pta_for_chip<C: crate::hal::ChipLmacHal, B: WifiMmioBus>(
+        &self,
+        bus: &mut B,
+    ) {
+        if self.external_coex {
+            return;
+        }
+        Self::write_hardware_pta_mmio::<C, B>(bus, self.state);
+    }
+
     /// Transitions the arbiter to `state`, updates [`CoexPreference`], and applies
-    /// the corresponding hardware PTA MMIO configuration.
+    /// the corresponding ESP32 hardware PTA MMIO configuration unless external
+    /// coexistence arbitration is active.
     pub fn set_state<B: WifiMmioBus>(&mut self, bus: &mut B, state: CoexState) {
+        self.set_state_for_chip::<crate::hal::Esp32Chip, B>(bus, state);
+    }
+
+    /// Transitions the arbiter to `state`, updates [`CoexPreference`], and applies
+    /// the chip-specific hardware PTA MMIO configuration unless external
+    /// coexistence arbitration is active.
+    pub fn set_state_for_chip<C: crate::hal::ChipLmacHal, B: WifiMmioBus>(
+        &mut self,
+        bus: &mut B,
+        state: CoexState,
+    ) {
         self.state = state;
         self.pref = match state {
             CoexState::Scan | CoexState::Connect | CoexState::Dhcp | CoexState::Data => {
@@ -137,7 +201,7 @@ impl CoexArbiter {
                 CoexPreference::Balance
             }
         };
-        Self::apply_hardware_pta(bus, state);
+        self.apply_hardware_pta_for_chip::<C, B>(bus);
     }
 
     /// Returns the active [`CoexState`].
@@ -337,6 +401,72 @@ mod tests {
         assert_eq!(
             bus.read_reg(COEX_BT_PTA_REG),
             COEX_BT_PTA_BALANCED_BIAS | 0x1234
+        );
+    }
+
+    #[test]
+    fn external_coex_skips_hardware_pta_mmio_writes() {
+        use crate::hal::{ChipLmacHal, Esp32S3Chip};
+        use crate::lmac_mmio::{MockWifiMmioBus, WifiMmioBus};
+        use crate::regs::COEX_BT_PTA_REG;
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.write_reg(COEX_PTA_PRIO_REG, 0x1111_0003);
+        bus.write_reg(COEX_PTA_SLOT_REG, 0x2222_0005);
+        bus.write_reg(COEX_BT_PTA_REG, 0x3333_1234);
+        bus.write_reg(Esp32S3Chip::REG_MAP.coex_pta_prio, 0x4444_0007);
+        bus.write_reg(Esp32S3Chip::REG_MAP.coex_bt_pta, 0x5555_2345);
+
+        let mut arbiter = CoexArbiter::new(CoexPreference::Balance);
+        assert!(!arbiter.is_external_coex());
+        arbiter.set_external_coex(true);
+        assert!(arbiter.is_external_coex());
+
+        arbiter.set_state(&mut bus, CoexState::Scan);
+        assert_eq!(arbiter.state(), CoexState::Scan);
+        assert_eq!(arbiter.preference(), CoexPreference::Wifi);
+        assert_eq!(bus.read_reg(COEX_PTA_PRIO_REG), 0x1111_0003);
+        assert_eq!(bus.read_reg(COEX_PTA_SLOT_REG), 0x2222_0005);
+        assert_eq!(bus.read_reg(COEX_BT_PTA_REG), 0x3333_1234);
+
+        arbiter.set_state_for_chip::<Esp32S3Chip, _>(&mut bus, CoexState::Connect);
+        assert_eq!(arbiter.state(), CoexState::Connect);
+        assert_eq!(
+            bus.read_reg(Esp32S3Chip::REG_MAP.coex_pta_prio),
+            0x4444_0007
+        );
+        assert_eq!(bus.read_reg(Esp32S3Chip::REG_MAP.coex_bt_pta), 0x5555_2345);
+    }
+
+    #[test]
+    fn apply_hardware_pta_for_chip_uses_esp32s3_reg_map() {
+        use crate::hal::{ChipLmacHal, Esp32S3Chip};
+        use crate::lmac_mmio::{MockWifiMmioBus, WifiMmioBus};
+        use crate::regs::COEX_BT_PTA_REG;
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.write_reg(COEX_PTA_PRIO_REG, 0xDEAD_0001);
+        bus.write_reg(COEX_PTA_SLOT_REG, 0xBEEF_0002);
+        bus.write_reg(COEX_BT_PTA_REG, 0xCAFE_0003);
+        bus.write_reg(Esp32S3Chip::REG_MAP.coex_pta_prio, 0x0000_0003);
+        bus.write_reg(Esp32S3Chip::REG_MAP.coex_bt_pta, 0x0000_1234);
+
+        let mut arbiter = CoexArbiter::new(CoexPreference::Balance);
+        arbiter.set_state_for_chip::<Esp32S3Chip, _>(&mut bus, CoexState::Scan);
+
+        // Classic ESP32 registers must remain untouched on ESP32-S3.
+        assert_eq!(bus.read_reg(COEX_PTA_PRIO_REG), 0xDEAD_0001);
+        assert_eq!(bus.read_reg(COEX_PTA_SLOT_REG), 0xBEEF_0002);
+        assert_eq!(bus.read_reg(COEX_BT_PTA_REG), 0xCAFE_0003);
+
+        // ESP32-S3 registers receive the programmed PTA bits.
+        assert_eq!(
+            bus.read_reg(Esp32S3Chip::REG_MAP.coex_pta_prio) & COEX_PTA_PRIO_MASK,
+            COEX_PTA_PRIO_MASK
+        );
+        assert_eq!(
+            bus.read_reg(Esp32S3Chip::REG_MAP.coex_bt_pta),
+            COEX_BT_PTA_WIFI_BIAS | 0x1234
         );
     }
 }

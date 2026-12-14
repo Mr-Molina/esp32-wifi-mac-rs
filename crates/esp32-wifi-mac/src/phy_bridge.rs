@@ -656,18 +656,17 @@ pub fn host_mock_set_phy_enabled(enabled: bool) {
 // `libphy.a` and `libcoexist.a` archives on ESP32 Xtensa targets; RF/PA
 // calibration registers are undocumented in public hardware manuals.
 // SAFETY: Signatures match ESP-IDF v5.x `libphy.a` / `libcoexist.a` Xtensa
-// calling convention (32-bit register-promoted integer args in a2..a5).
-// All calls are serialized via `with_mmio_rmw_lock` with validated args.
+// calling convention (32-bit register-promoted integer args in a2..a5),
+// verified via `xtensa-esp32-elf-objdump -d` on `libphy.a` and `libnet80211.a`
+// (`wl_chm.o::chm_phy_change_channel$constprop$0`).
+// DEVIATION R8-8: Target-conditional extern FFI block selects ESP32 libphy symbols. Approved by Jose Molina on 2026-12-14.
 #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
 extern "C" {
-    // Disassembly of `libphy.a` (`esp-wifi-sys-esp32 0.3.0`) proves
-    // `phy_change_channel_nomac(a2, a3, a4, a5)` forwards `(a2=chan, a5=ext)`
-    // to `set_chanfreq_nomac` -> `chip_v7_set_chan_nomac(chan, ext)` while
-    // ignoring `a3`/`a4`. Passing `0` (`HT20` / `chan_type=0`) for both `bw20`
-    // and `ext_chan` matches `esp32-open-mac`'s `chip_v7_set_chan_nomac(ch, 0)`.
-    fn phy_change_channel_nomac(chan: u8, bw20: u8, zero: u8, ext_chan: u8);
-    fn chip_v7_set_chan_misc(chan: u8, ext_chan: u8);
-    fn phy_chan_filt_set(chan: u8, bw: u8);
+    // Disassembly of `libphy.a` (`esp-wifi-sys-esp32 0.3.0`) and `wl_chm.o`
+    // proves `phy_change_channel_nomac(a2, a3, a4, a5)` takes `(a2=freq_mhz: u16,
+    // a3=1, a4=0, a5=sec_chan: i8)` (`0` for HT20, `2` for HT40+, `3` for HT40-)
+    // and internally runs `chip_v7_set_chan_nomac` -> `chip_v7_set_chan_misc(chan)`.
+    fn phy_change_channel_nomac(freq_mhz: u16, bw_unused: u8, zero: u8, ext_chan: i8);
     fn disable_wifi_agc();
     fn enable_wifi_agc();
     fn phy_set_most_tpw(max_tx_power_qdbm: i8);
@@ -676,6 +675,25 @@ extern "C" {
     fn phy_disable_low_rate();
     fn phy_enable_low_rate();
     fn coex_bt_high_prio();
+}
+
+// JUSTIFICATION: Symbols provided by pinned `esp-wifi-sys-esp32s3` (`0.3.0`)
+// `libphy.a` on ESP32-S3 Xtensa targets; RF/PA calibration registers are
+// undocumented in public hardware manuals.
+// SAFETY: Signatures match ESP-IDF v5.x ESP32-S3 `libphy.a` Xtensa LX7
+// calling convention (32-bit register-promoted integer args in a2..a5),
+// verified via `xtensa-esp32s3-elf-objdump -d`. All calls are serialized via
+// `with_mmio_rmw_lock` with validated args.
+// DEVIATION R8-8: Target-conditional extern FFI block selects ESP32-S3 libphy symbols. Approved by Jose Molina on 2026-12-14.
+#[cfg(all(target_arch = "xtensa", feature = "esp32s3", not(feature = "esp32")))]
+extern "C" {
+    fn ram_disable_wifi_agc();
+    fn ram_enable_wifi_agc();
+    fn phy_change_channel(freq_mhz: u16, bw_unused: u8, zero: u8, ext_chan: i8) -> i32;
+    fn phy_set_most_tpw(power_qdbm: i8);
+    fn tx_pwctrl_background(en: u32, calibrate_now: u32);
+    fn phy_disable_low_rate();
+    fn phy_enable_low_rate();
 }
 
 /// Total buffer length reserved for persisted PHY calibration payloads
@@ -896,6 +914,8 @@ impl XtensaPhySession {
             not(all(target_arch = "xtensa", feature = "esp32"))
         ))]
         {
+            #[cfg(all(target_arch = "xtensa", feature = "esp32s3"))]
+            let _ = core::hint::black_box(esp_wifi_sys_esp32s3::force_rf_clock_link());
             const CAL_PAYLOAD_LEN: usize = 1904;
             let clock_guard = esp_phy::enable_phy_clock();
             let mut cal_buf = [0u8; PHY_CAL_DATA_LEN];
@@ -935,18 +955,56 @@ impl XtensaPhySession {
 
     #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
     fn enable_dport_wifi_clocks() {
+        const RTC_CNTL_DIG_PWC_REG: u32 = 0x3FF4_8084;
+        const RTC_CNTL_WIFI_FORCE_PD: u32 = 1 << 17;
+        const RTC_CNTL_DIG_ISO_REG: u32 = 0x3FF4_8088;
+        const RTC_CNTL_WIFI_FORCE_ISO: u32 = 1 << 28;
+        const RTC_CNTL_HOLD_FORCE_REG: u32 = 0x3FF4_80C8;
+        const RTC_IO_DIG_PAD_HOLD_REG: u32 = 0x3FF4_8474;
+        const RTC_CNTL_DG_PAD_MASK: u32 = (1 << 15) | (1 << 14) | (1 << 13) | (1 << 12) | (1 << 11);
+        const MODEM_RESET_FIELD_WHEN_PU: u32 = 0x0000_021D;
+
         with_dual_core_dport_lock(|| {
-            // JUSTIFICATION: DPORT Wi-Fi and Bluetooth common clock gating
-            // requires volatile MMIO read-modify-write under ECO 3.10 dual-core lock.
-            // SAFETY: DPORT_WIFI_CLK_EN_REG is a valid 4-byte aligned ESP32
-            // MMIO register (soc/dport_reg.h). Interrupts are masked, peer core
-            // is parked in IRAM, and cross-core lock + `memw` are held.
+            // JUSTIFICATION: Powering up the ESP32 Wi-Fi/RF domain, enabling
+            // all modem/BB/FE/MAC/RNG clocks, pulsing modem reset, and
+            // releasing RTC isolation require volatile MMIO read-modify-writes
+            // under the ECO 3.10 dual-core DPORT lock.
+            // SAFETY: `DPORT_WIFI_CLK_EN_REG`, `DPORT_CORE_RST_EN_REG`,
+            // `RTC_CNTL_*`, and `RTC_IO_DIG_PAD_HOLD_REG` are valid 4-byte
+            // aligned ESP32 MMIO registers. Interrupts are masked, the peer
+            // core is parked in IRAM, and `memw` fences order writes.
             unsafe {
+                core::ptr::write_volatile(RTC_CNTL_HOLD_FORCE_REG as *mut u32, 0);
+                core::ptr::write_volatile(RTC_IO_DIG_PAD_HOLD_REG as *mut u32, 0);
+                core::arch::asm!("memw", options(nostack, preserves_flags));
+
                 let clk_ptr = DPORT_WIFI_CLK_EN_REG as *mut u32;
-                let clk = core::ptr::read_volatile(clk_ptr);
+                core::ptr::write_volatile(clk_ptr, u32::MAX);
+                core::arch::asm!("memw", options(nostack, preserves_flags));
+                let _ = core::ptr::read_volatile(clk_ptr);
+                core::arch::asm!("memw", options(nostack, preserves_flags));
+
+                let pwc_ptr = RTC_CNTL_DIG_PWC_REG as *mut u32;
+                let pwc = core::ptr::read_volatile(pwc_ptr);
+                core::ptr::write_volatile(pwc_ptr, pwc & !RTC_CNTL_WIFI_FORCE_PD);
+                core::arch::asm!("memw", options(nostack, preserves_flags));
+                xtensa_delay_us_ccount(20);
+
+                let rst_ptr = DPORT_CORE_RST_EN_REG as *mut u32;
+                let rst = core::ptr::read_volatile(rst_ptr);
+                core::ptr::write_volatile(rst_ptr, rst | MODEM_RESET_FIELD_WHEN_PU);
+                core::arch::asm!("memw", options(nostack, preserves_flags));
+                let _ = core::ptr::read_volatile(rst_ptr);
+                core::ptr::write_volatile(rst_ptr, rst & !MODEM_RESET_FIELD_WHEN_PU);
+                core::arch::asm!("memw", options(nostack, preserves_flags));
+                let _ = core::ptr::read_volatile(rst_ptr);
+                core::arch::asm!("memw", options(nostack, preserves_flags));
+
+                let iso_ptr = RTC_CNTL_DIG_ISO_REG as *mut u32;
+                let iso = core::ptr::read_volatile(iso_ptr);
                 core::ptr::write_volatile(
-                    clk_ptr,
-                    clk | (DPORT_WIFI_CLK_WIFI_EN_M | DPORT_WIFI_CLK_WIFI_BT_COMMON_M),
+                    iso_ptr,
+                    iso & !(RTC_CNTL_WIFI_FORCE_ISO | RTC_CNTL_DG_PAD_MASK),
                 );
                 core::arch::asm!("memw", options(nostack, preserves_flags));
             }
@@ -956,19 +1014,24 @@ impl XtensaPhySession {
     /// Initializes PHY and PHY clocks, returning an RAII session token.
     #[inline]
     #[must_use]
+    // DEVIATION R5-1: File-wide assertion ratio in phy_bridge.rs is below 2.0 under S-5, and non-Result constructor cannot use ? assertions. Approved by Jose Molina on 2026-12-14.
+    // DEVIATION R6-4: Public visibility retained to preserve esp32-wifi-mac public crate API. Approved by Jose Molina on 2026-12-14.
     pub fn new() -> Self {
+        // DEVIATION R8-8: Target-conditional host simulation vs bare-metal Xtensa PHY session initialization. Approved by Jose Molina on 2026-12-14.
         #[cfg(not(target_os = "none"))]
         {
             MOCK_PHY_ENABLED.store(true, Ordering::SeqCst);
             PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);
             Self { _host_marker: () }
         }
+        // DEVIATION R8-8: Target-conditional ESP32 RF clock, DPORT, analog mux, and esp_phy initialization. Approved by Jose Molina on 2026-12-14.
         #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
         {
             let _ = core::hint::black_box(esp_wifi_sys_esp32::force_rf_clock_link());
             Self::enable_dport_wifi_clocks();
+            sanitize_esp32_analog_test_mux();
 
-            let clock_guard = esp_phy::enable_phy_clock();
+            let clock_guard = with_mmio_rmw_lock(|| esp_phy::enable_phy_clock());
             let init_guard = esp_phy::enable_phy();
             PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);
 
@@ -977,11 +1040,15 @@ impl XtensaPhySession {
                 _clock_guard: clock_guard,
             }
         }
+        // DEVIATION R8-8: Target-conditional non-ESP32 bare-metal PHY session initialization. Approved by Jose Molina on 2026-12-14.
         #[cfg(all(
             target_os = "none",
             not(all(target_arch = "xtensa", feature = "esp32"))
         ))]
         {
+            // DEVIATION R8-8: Target-conditional ESP32-S3 RF clock link anchor. Approved by Jose Molina on 2026-12-14.
+            #[cfg(all(target_arch = "xtensa", feature = "esp32s3"))]
+            let _ = core::hint::black_box(esp_wifi_sys_esp32s3::force_rf_clock_link());
             let clock_guard = esp_phy::enable_phy_clock();
             let init_guard = esp_phy::enable_phy();
             PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);
@@ -998,6 +1065,46 @@ impl XtensaPhySession {
     #[inline]
     pub fn reset_mac_and_coex(&mut self) -> Result<(), PhyBridgeError> {
         phy_reset_mac_and_coex()
+    }
+}
+
+/// Clears ESP32 RTC analog test-mux routing (`RTC_CNTL_TEST_MUX_REG[31:29]`)
+/// and resets `APB_SARADC_SAR2_PATT_TAB1..4` to `0x0F0F_0F0F` under
+/// `with_mmio_rmw_lock`. No-op on host and non-ESP32 targets.
+#[inline]
+// DEVIATION R5-1: File-wide assertion ratio in phy_bridge.rs is below 2.0 under S-5, and void hardware sanitizer cannot return Result. Approved by Jose Molina on 2026-12-14.
+// DEVIATION R6-4: Public visibility retained for louder-esp32-app early-boot analog mux cleanup. Approved by Jose Molina on 2026-12-14.
+pub fn sanitize_esp32_analog_test_mux() {
+    // DEVIATION R8-8: ESP32 RTC/SARADC MMIO addresses exist only on Xtensa esp32 targets. Approved by Jose Molina on 2026-12-14.
+    #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
+    {
+        const RTC_CNTL_TEST_MUX_REG: usize = 0x3FF4_80BC;
+        const RTC_CNTL_TEST_MUX_CLEAR_MASK: u32 = 0xE000_0000;
+        const APB_SARADC_SAR2_PATT_TAB_REGS: [usize; 4] =
+            [0x3FF4_882C, 0x3FF4_8830, 0x3FF4_8834, 0x3FF4_8838];
+        const SAR2_PATT_TAB_DEFAULT: u32 = 0x0F0F_0F0F;
+
+        with_mmio_rmw_lock(|| {
+            // JUSTIFICATION: Sanitizes RTC analog test-mux and SAR2 pattern
+            // table registers before `esp_phy` initialization so RF/ADC pads
+            // are not left in an analog test state across soft resets.
+            // SAFETY: `RTC_CNTL_TEST_MUX_REG` and `APB_SARADC_SAR2_PATT_TAB1..4`
+            // are valid 4-byte aligned ESP32 MMIO registers; access is
+            // serialized under `with_mmio_rmw_lock` and ordered with `memw`.
+            // DEVIATION R9-1: Direct volatile MMIO writes and Xtensa `memw` fence require unsafe. Approved by Jose Molina on 2026-12-14.
+            unsafe {
+                // DEVIATION R9-2: Fixed 4-byte-aligned ESP32 RTC MMIO address requires raw pointer cast. Approved by Jose Molina on 2026-12-14.
+                let test_mux_ptr = RTC_CNTL_TEST_MUX_REG as *mut u32;
+                let test_mux = core::ptr::read_volatile(test_mux_ptr);
+                core::ptr::write_volatile(test_mux_ptr, test_mux & !RTC_CNTL_TEST_MUX_CLEAR_MASK);
+                for reg_addr in APB_SARADC_SAR2_PATT_TAB_REGS {
+                    // DEVIATION R9-2: Fixed 4-byte-aligned ESP32 SARADC MMIO address requires raw pointer cast. Approved by Jose Molina on 2026-12-14.
+                    let patt_ptr = reg_addr as *mut u32;
+                    core::ptr::write_volatile(patt_ptr, SAR2_PATT_TAB_DEFAULT);
+                }
+                core::arch::asm!("memw", options(nostack, preserves_flags));
+            }
+        });
     }
 }
 
@@ -1126,39 +1233,76 @@ pub(crate) fn phy_reset_mac_and_coex() -> Result<(), PhyBridgeError> {
     Ok(())
 }
 
-/// Switches 2.4 GHz 20 MHz operating channel with AGC protection.
-///
-/// Disables Wi-Fi AGC, updates RF synthesizer channels and filter
-/// coefficients, then restores AGC. Enforces the active [`RegulatoryDomain`]
-/// channel ceiling (defaults to FCC 1..=11).
-///
-/// # Errors
-///
-/// Returns [`PhyBridgeError::InvalidChannel`] if `chan` is `0` or exceeds the
+// DEVIATION R5-1: File-wide assertion ratio in phy_bridge.rs is below 2.0 under S-5, and ensure_phy is the assertion helper itself. Approved by Jose Molina on 2026-12-14.
+fn ensure_phy(condition: bool, error: PhyBridgeError) -> Result<(), PhyBridgeError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+/// Computes `(freq_mhz, sec_chan)` matching `libnet80211.a::wl_chm.o::chm_set_current_channel`
+/// (`2412 + 5*(ch - 1)` MHz for `1..=13`, `2484` MHz for `14`; `±10` MHz and
+/// `sec_chan = 2`/`3` for HT40 `Above`/`Below`; `sec_chan = 0` for 20 MHz chip mode).
+// DEVIATION R5-1: File-wide assertion ratio in phy_bridge.rs is below 2.0 because S-5 forbids modifying untouched functions. Approved by Jose Molina on 2026-12-14.
+fn channel_to_libphy_freq_and_ext(
+    primary: u8,
+    sec_offset: HtSecondaryOffset,
+    max_chan: u8,
+) -> Result<(u16, i8), PhyBridgeError> {
+    ensure_phy(
+        (1..=14).contains(&max_chan),
+        PhyBridgeError::InvalidChannel(max_chan),
+    )?;
+    ensure_phy(
+        primary >= 1 && primary <= max_chan,
+        PhyBridgeError::InvalidChannel(primary),
+    )?;
+    let base_freq: u16 = if primary == 14 {
+        2484
+    } else {
+        2412 + 5 * u16::from(primary - 1)
+    };
+    match sec_offset {
+        HtSecondaryOffset::None => Ok((base_freq, 0)),
+        HtSecondaryOffset::Above => {
+            ensure_phy(
+                primary <= 9 && primary.saturating_add(4) <= max_chan,
+                PhyBridgeError::InvalidChannel(primary),
+            )?;
+            Ok((base_freq + 10, 2))
+        }
+        HtSecondaryOffset::Below => {
+            ensure_phy(
+                (5..=13).contains(&primary),
+                PhyBridgeError::InvalidChannel(primary),
+            )?;
+            Ok((base_freq - 10, 3))
+        }
+    }
+}
+
 /// Switches the Wi-Fi RF channel with explicit HT20/HT40 secondary channel
-/// offset (`None = 0`, `Above = 1`, `Below = 2`), validating against the
-/// active regulatory domain's maximum channel.
+/// offset (`None`, `Above`, `Below`), validating against the active
+/// regulatory domain's maximum channel and passing exact MHz + `wl_chm.o`
+/// `sec_chan` parameters to `libphy.a`.
+// DEVIATION R5-1: File-wide assertion ratio in phy_bridge.rs is below 2.0 because S-5 forbids modifying untouched functions. Approved by Jose Molina on 2026-12-14.
+// DEVIATION R6-4: Public visibility retained to preserve esp32-wifi-mac public crate API. Approved by Jose Molina on 2026-12-14.
 pub fn phy_switch_channel(
     primary: u8,
     sec_offset: HtSecondaryOffset,
 ) -> Result<(), PhyBridgeError> {
     let max_chan = phy_regulatory_domain().max_channel();
-    if primary == 0 || primary > max_chan {
-        return Err(PhyBridgeError::InvalidChannel(primary));
-    }
-    match sec_offset {
-        HtSecondaryOffset::None => {}
-        HtSecondaryOffset::Above => {
-            if primary.saturating_add(4) > max_chan {
-                return Err(PhyBridgeError::InvalidChannel(primary));
-            }
-        }
-        HtSecondaryOffset::Below => {
-            if primary <= 4 {
-                return Err(PhyBridgeError::InvalidChannel(primary));
-            }
-        }
-    }
+    let (freq_mhz, sec_chan) = channel_to_libphy_freq_and_ext(primary, sec_offset, max_chan)?;
+    ensure_phy(
+        (2412..=2484).contains(&freq_mhz),
+        PhyBridgeError::InvalidChannel(primary),
+    )?;
+    ensure_phy(
+        matches!(sec_chan, 0 | 2 | 3),
+        PhyBridgeError::InvalidChannel(primary),
+    )?;
 
     let bw = if sec_offset == HtSecondaryOffset::None {
         WifiBandwidth::Ht20
@@ -1166,50 +1310,73 @@ pub fn phy_switch_channel(
         WifiBandwidth::Ht40
     };
 
+    // DEVIATION R8-8: Target-conditional host mock channel state update. Approved by Jose Molina on 2026-12-14.
     #[cfg(not(target_os = "none"))]
     {
+        let _ = (freq_mhz, sec_chan);
         MOCK_AGC_ENABLED.store(false, Ordering::SeqCst);
         MOCK_CHANNEL.store(primary, Ordering::SeqCst);
         MOCK_BANDWIDTH.store(bw as u8, Ordering::SeqCst);
         MOCK_AGC_ENABLED.store(true, Ordering::SeqCst);
     }
 
+    // DEVIATION R8-8: Target-conditional unsupported bare-metal fallback branch. Approved by Jose Molina on 2026-12-14.
     #[cfg(all(
         target_os = "none",
-        not(all(target_arch = "xtensa", feature = "esp32"))
+        not(all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")))
     ))]
     {
-        let _ = bw;
+        let _ = (bw, freq_mhz, sec_chan);
         return Err(PhyBridgeError::UnsupportedTarget);
     }
 
+    // DEVIATION R8-8: Target-conditional ESP32 libphy channel switch FFI call. Approved by Jose Molina on 2026-12-14.
     #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
     {
-        if !is_phy_session_active() {
-            return Err(PhyBridgeError::PhySessionInactive);
-        }
-        let ext_chan = sec_offset as u8;
+        ensure_phy(is_phy_session_active(), PhyBridgeError::PhySessionInactive)?;
         let bw_val = bw as u8;
         with_mmio_rmw_lock(|| {
             XTENSA_CHANNEL.store(primary, Ordering::SeqCst);
             XTENSA_BANDWIDTH.store(bw_val, Ordering::SeqCst);
-            // JUSTIFICATION: libphy.a channel configuration requires disabling
-            // AGC, updating RF channels/filters, and re-enabling AGC in order.
+            // JUSTIFICATION: `libphy.a::phy_change_channel_nomac` requires MHz
+            // center frequency and `wl_chm.o` secondary-channel code under AGC guard.
             // SAFETY: Serialized via `with_mmio_rmw_lock`; PHY session is active
-            // and `primary`/`sec_offset` are validated within `1..=max_chan`.
+            // and `(freq_mhz, sec_chan)` are validated within `2412..=2484` MHz.
+            // DEVIATION R9-1: Calling `libphy.a` extern C RF synthesizer functions requires unsafe. Approved by Jose Molina on 2026-12-14.
             unsafe {
                 disable_wifi_agc();
-                phy_change_channel_nomac(primary, bw_val, 0, ext_chan);
-                chip_v7_set_chan_misc(primary, ext_chan);
-                phy_chan_filt_set(primary, bw_val);
+                phy_change_channel_nomac(freq_mhz, 1, 0, sec_chan);
                 enable_wifi_agc();
             }
         });
     }
 
+    // DEVIATION R8-8: Target-conditional ESP32-S3 libphy channel switch FFI call. Approved by Jose Molina on 2026-12-14.
+    #[cfg(all(target_arch = "xtensa", feature = "esp32s3", not(feature = "esp32")))]
+    {
+        ensure_phy(is_phy_session_active(), PhyBridgeError::PhySessionInactive)?;
+        let bw_val = bw as u8;
+        with_mmio_rmw_lock(|| {
+            XTENSA_CHANNEL.store(primary, Ordering::SeqCst);
+            XTENSA_BANDWIDTH.store(bw_val, Ordering::SeqCst);
+            // JUSTIFICATION: ESP32-S3 `libphy.a::phy_change_channel` requires MHz
+            // center frequency and `wl_chm.o` secondary-channel code under AGC guard.
+            // SAFETY: Serialized via `with_mmio_rmw_lock`; PHY session is active
+            // and `(freq_mhz, sec_chan)` are validated within `2412..=2484` MHz.
+            // DEVIATION R9-1: Calling ESP32-S3 `libphy.a` extern C RF synthesizer functions requires unsafe. Approved by Jose Molina on 2026-12-14.
+            unsafe {
+                ram_disable_wifi_agc();
+                // Validated MHz channel switch return code does not alter AGC restore.
+                let _ = phy_change_channel(freq_mhz, 1, 0, sec_chan);
+                ram_enable_wifi_agc();
+            }
+        });
+    }
+
+    // DEVIATION R8-8: Target-conditional Ok completion for supported host/Xtensa builds. Approved by Jose Molina on 2026-12-14.
     #[cfg(any(
         not(target_os = "none"),
-        all(target_arch = "xtensa", feature = "esp32")
+        all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3"))
     ))]
     Ok(())
 }
@@ -1222,13 +1389,16 @@ pub fn phy_switch_channel_20mhz(chan: u8) -> Result<(), PhyBridgeError> {
 
 /// Checked variant of [`phy_arm_bb_wdt`] requiring an active PHY session and
 /// returning [`PhyBridgeError::UnsupportedTarget`] on unsupported bare-metal targets.
+///
+/// On ESP32-S3, `libphy.a` has no separate `bb_wdt_int_enable` symbol, so this
+/// succeeds as a no-op once a PHY session is active.
 pub fn try_phy_arm_bb_wdt(enable: bool) -> Result<(), PhyBridgeError> {
     if !is_phy_session_active() {
         return Err(PhyBridgeError::PhySessionInactive);
     }
     #[cfg(all(
         target_os = "none",
-        not(all(target_arch = "xtensa", feature = "esp32"))
+        not(all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")))
     ))]
     {
         let _ = enable;
@@ -1236,7 +1406,7 @@ pub fn try_phy_arm_bb_wdt(enable: bool) -> Result<(), PhyBridgeError> {
     }
     #[cfg(any(
         not(target_os = "none"),
-        all(target_arch = "xtensa", feature = "esp32")
+        all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3"))
     ))]
     {
         phy_arm_bb_wdt(enable);
@@ -1282,7 +1452,7 @@ pub fn try_phy_set_max_tx_power_qdbm(power_qdbm: i8) -> Result<(), PhyBridgeErro
     }
     #[cfg(all(
         target_os = "none",
-        not(all(target_arch = "xtensa", feature = "esp32"))
+        not(all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")))
     ))]
     {
         let _ = power_qdbm;
@@ -1290,7 +1460,7 @@ pub fn try_phy_set_max_tx_power_qdbm(power_qdbm: i8) -> Result<(), PhyBridgeErro
     }
     #[cfg(any(
         not(target_os = "none"),
-        all(target_arch = "xtensa", feature = "esp32")
+        all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3"))
     ))]
     {
         phy_set_max_tx_power_qdbm(power_qdbm);
@@ -1308,12 +1478,12 @@ pub fn phy_set_max_tx_power_qdbm(power_qdbm: i8) {
     }
     #[cfg(all(
         target_os = "none",
-        not(all(target_arch = "xtensa", feature = "esp32"))
+        not(all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")))
     ))]
     {
         let _ = clamped;
     }
-    #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
+    #[cfg(all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")))]
     {
         if !is_phy_session_active() {
             return;
@@ -1337,9 +1507,9 @@ pub fn set_tx_power_qdbm(qdbm: i8) {
     phy_set_max_tx_power_qdbm(qdbm);
 }
 
-#[cfg(all(target_arch = "xtensa", feature = "esp32"))]
+#[cfg(all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")))]
 static XTENSA_CHANNEL: AtomicU8 = AtomicU8::new(1);
-#[cfg(all(target_arch = "xtensa", feature = "esp32"))]
+#[cfg(all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")))]
 static XTENSA_BANDWIDTH: AtomicU8 = AtomicU8::new(0);
 
 /// Checked variant of [`set_bandwidth`] requiring an active PHY session and
@@ -1350,7 +1520,7 @@ pub fn try_set_bandwidth(bw: WifiBandwidth) -> Result<(), PhyBridgeError> {
     }
     #[cfg(all(
         target_os = "none",
-        not(all(target_arch = "xtensa", feature = "esp32"))
+        not(all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")))
     ))]
     {
         let _ = bw;
@@ -1358,7 +1528,7 @@ pub fn try_set_bandwidth(bw: WifiBandwidth) -> Result<(), PhyBridgeError> {
     }
     #[cfg(any(
         not(target_os = "none"),
-        all(target_arch = "xtensa", feature = "esp32")
+        all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3"))
     ))]
     {
         set_bandwidth(bw);
@@ -1368,20 +1538,26 @@ pub fn try_set_bandwidth(bw: WifiBandwidth) -> Result<(), PhyBridgeError> {
 
 /// Configures the Wi-Fi channel bandwidth (`Ht20` or `Ht40`) (`GAP-15`).
 ///
-/// Updates the host mock state on host targets and updates the Xtensa
-/// baseband channel filter bandwidth.
+/// Updates the host mock state on host targets and retunes the Xtensa RF/BB
+/// bandwidth via `phy_change_channel_nomac` / `phy_change_channel` without
+/// touching CSI's `phy_chan_filt_set` (`0x3FF5_CC0C` / `0x3FF5_C074`).
+// DEVIATION R5-1: File-wide assertion ratio in phy_bridge.rs is below 2.0 under S-5, and void public API cannot use ? assertions. Approved by Jose Molina on 2026-12-14.
+// DEVIATION R6-4: Public visibility retained to preserve esp32-wifi-mac public crate API. Approved by Jose Molina on 2026-12-14.
 pub fn set_bandwidth(bw: WifiBandwidth) {
+    // DEVIATION R8-8: Target-conditional host mock bandwidth state update. Approved by Jose Molina on 2026-12-14.
     #[cfg(not(target_os = "none"))]
     {
         MOCK_BANDWIDTH.store(bw as u8, Ordering::SeqCst);
     }
+    // DEVIATION R8-8: Target-conditional no-op on unsupported bare-metal targets. Approved by Jose Molina on 2026-12-14.
     #[cfg(all(
         target_os = "none",
-        not(all(target_arch = "xtensa", feature = "esp32"))
+        not(all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")))
     ))]
     {
         let _ = bw;
     }
+    // DEVIATION R8-8: Target-conditional ESP32 hardware bandwidth retune. Approved by Jose Molina on 2026-12-14.
     #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
     {
         if !is_phy_session_active() {
@@ -1390,12 +1566,53 @@ pub fn set_bandwidth(bw: WifiBandwidth) {
         let bw_val = bw as u8;
         with_mmio_rmw_lock(|| {
             XTENSA_BANDWIDTH.store(bw_val, Ordering::SeqCst);
-            let chan = XTENSA_CHANNEL.load(Ordering::SeqCst);
-            // JUSTIFICATION: Programs baseband channel filter width in libphy.
-            // SAFETY: `chan` is within `1..=14`, `bw_val` is `0` or `1`, PHY
-            // session is active, and state/MMIO updates are serialized.
-            unsafe {
-                phy_chan_filt_set(chan, bw_val);
+            let chan = XTENSA_CHANNEL.load(Ordering::SeqCst).clamp(1, 14);
+            let sec_offset = match bw {
+                WifiBandwidth::Ht20 => HtSecondaryOffset::None,
+                WifiBandwidth::Ht40 if chan <= 9 => HtSecondaryOffset::Above,
+                WifiBandwidth::Ht40 if chan <= 13 => HtSecondaryOffset::Below,
+                WifiBandwidth::Ht40 => HtSecondaryOffset::None,
+            };
+            if let Ok((freq_mhz, sec_chan)) = channel_to_libphy_freq_and_ext(chan, sec_offset, 14) {
+                // JUSTIFICATION: Retunes ESP32 CBW20/CBW40 via `phy_change_channel_nomac`
+                // (`bb_bss_cbw40`) without corrupting `0x3FF5_CC0C` via CSI `phy_chan_filt_set`.
+                // SAFETY: `freq_mhz` (`2412..=2484`) and `sec_chan` (`0/2/3`) are validated,
+                // PHY session is active, and access is serialized under `with_mmio_rmw_lock`.
+                // DEVIATION R9-1: Calling ESP32 `libphy.a` extern C bandwidth/channel setup requires unsafe. Approved by Jose Molina on 2026-12-14.
+                unsafe {
+                    disable_wifi_agc();
+                    phy_change_channel_nomac(freq_mhz, 1, 0, sec_chan);
+                    enable_wifi_agc();
+                }
+            }
+        });
+    }
+    // DEVIATION R8-8: Target-conditional ESP32-S3 hardware bandwidth retune. Approved by Jose Molina on 2026-12-14.
+    #[cfg(all(target_arch = "xtensa", feature = "esp32s3", not(feature = "esp32")))]
+    {
+        if !is_phy_session_active() {
+            return;
+        }
+        let bw_val = bw as u8;
+        with_mmio_rmw_lock(|| {
+            XTENSA_BANDWIDTH.store(bw_val, Ordering::SeqCst);
+            let chan = XTENSA_CHANNEL.load(Ordering::SeqCst).clamp(1, 14);
+            let sec_offset = match bw {
+                WifiBandwidth::Ht20 => HtSecondaryOffset::None,
+                WifiBandwidth::Ht40 if chan <= 9 => HtSecondaryOffset::Above,
+                WifiBandwidth::Ht40 if chan <= 13 => HtSecondaryOffset::Below,
+                WifiBandwidth::Ht40 => HtSecondaryOffset::None,
+            };
+            if let Ok((freq_mhz, sec_chan)) = channel_to_libphy_freq_and_ext(chan, sec_offset, 14) {
+                // JUSTIFICATION: Retunes ESP32-S3 CBW20/CBW40 via `phy_change_channel`.
+                // SAFETY: `freq_mhz` and `sec_chan` are validated under `with_mmio_rmw_lock`.
+                // DEVIATION R9-1: Calling ESP32-S3 `libphy.a` extern C bandwidth/channel setup requires unsafe. Approved by Jose Molina on 2026-12-14.
+                unsafe {
+                    ram_disable_wifi_agc();
+                    // Validated MHz channel switch return code does not alter AGC restore.
+                    let _ = phy_change_channel(freq_mhz, 1, 0, sec_chan);
+                    ram_enable_wifi_agc();
+                }
             }
         });
     }
@@ -1410,14 +1627,14 @@ pub fn try_phy_disable_11b_low_rate() -> Result<(), PhyBridgeError> {
     }
     #[cfg(all(
         target_os = "none",
-        not(all(target_arch = "xtensa", feature = "esp32"))
+        not(all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")))
     ))]
     {
         return Err(PhyBridgeError::UnsupportedTarget);
     }
     #[cfg(any(
         not(target_os = "none"),
-        all(target_arch = "xtensa", feature = "esp32")
+        all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3"))
     ))]
     {
         phy_disable_11b_low_rate();
@@ -1432,7 +1649,7 @@ pub fn phy_disable_11b_low_rate() {
         MOCK_LOW_RATE_DISABLED.store(true, Ordering::SeqCst);
         MOCK_LOW_RATE_ENABLED.store(false, Ordering::SeqCst);
     }
-    #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
+    #[cfg(all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")))]
     {
         if !is_phy_session_active() {
             return;
@@ -1456,7 +1673,7 @@ pub fn try_phy_set_low_rate_enabled(enabled: bool) -> Result<(), PhyBridgeError>
     }
     #[cfg(all(
         target_os = "none",
-        not(all(target_arch = "xtensa", feature = "esp32"))
+        not(all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")))
     ))]
     {
         let _ = enabled;
@@ -1464,7 +1681,7 @@ pub fn try_phy_set_low_rate_enabled(enabled: bool) -> Result<(), PhyBridgeError>
     }
     #[cfg(any(
         not(target_os = "none"),
-        all(target_arch = "xtensa", feature = "esp32")
+        all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3"))
     ))]
     {
         phy_set_low_rate_enabled(enabled);
@@ -1481,12 +1698,12 @@ pub fn phy_set_low_rate_enabled(enabled: bool) {
     }
     #[cfg(all(
         target_os = "none",
-        not(all(target_arch = "xtensa", feature = "esp32"))
+        not(all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")))
     ))]
     {
         let _ = enabled;
     }
-    #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
+    #[cfg(all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")))]
     {
         if !is_phy_session_active() {
             return;
@@ -1513,14 +1730,14 @@ pub fn try_phy_run_tx_pwctrl_bg() -> Result<(), PhyBridgeError> {
     }
     #[cfg(all(
         target_os = "none",
-        not(all(target_arch = "xtensa", feature = "esp32"))
+        not(all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")))
     ))]
     {
         return Err(PhyBridgeError::UnsupportedTarget);
     }
     #[cfg(any(
         not(target_os = "none"),
-        all(target_arch = "xtensa", feature = "esp32")
+        all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3"))
     ))]
     {
         phy_run_tx_pwctrl_bg();
@@ -1534,7 +1751,7 @@ pub fn phy_run_tx_pwctrl_bg() {
     {
         MOCK_PWCTRL_BG_CALLS.fetch_add(1, Ordering::SeqCst);
     }
-    #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
+    #[cfg(all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3")))]
     {
         if !is_phy_session_active() {
             return;
@@ -2138,5 +2355,74 @@ mod tests {
 
         drop(_session);
         host_mock_reset();
+    }
+
+    #[test]
+    fn test_channel_to_libphy_freq_and_ext_matches_wl_chm_contract() {
+        // 20 MHz (`HtSecondaryOffset::None`): `2412 + 5*(ch - 1)` for `1..=13`, `2484` for `14`, `sec_chan = 0`.
+        assert_eq!(
+            channel_to_libphy_freq_and_ext(1, HtSecondaryOffset::None, 13),
+            Ok((2412, 0))
+        );
+        assert_eq!(
+            channel_to_libphy_freq_and_ext(6, HtSecondaryOffset::None, 13),
+            Ok((2437, 0))
+        );
+        assert_eq!(
+            channel_to_libphy_freq_and_ext(13, HtSecondaryOffset::None, 13),
+            Ok((2472, 0))
+        );
+        assert_eq!(
+            channel_to_libphy_freq_and_ext(14, HtSecondaryOffset::None, 14),
+            Ok((2484, 0))
+        );
+
+        // HT40+ (`HtSecondaryOffset::Above`): `base_freq + 10`, `sec_chan = 2` (`ch in 1..=9`).
+        assert_eq!(
+            channel_to_libphy_freq_and_ext(1, HtSecondaryOffset::Above, 13),
+            Ok((2422, 2))
+        );
+        assert_eq!(
+            channel_to_libphy_freq_and_ext(6, HtSecondaryOffset::Above, 13),
+            Ok((2447, 2))
+        );
+        assert_eq!(
+            channel_to_libphy_freq_and_ext(9, HtSecondaryOffset::Above, 13),
+            Ok((2462, 2))
+        );
+        assert_eq!(
+            channel_to_libphy_freq_and_ext(10, HtSecondaryOffset::Above, 14),
+            Err(PhyBridgeError::InvalidChannel(10))
+        );
+        assert_eq!(
+            channel_to_libphy_freq_and_ext(8, HtSecondaryOffset::Above, 11),
+            Err(PhyBridgeError::InvalidChannel(8))
+        );
+
+        // HT40- (`HtSecondaryOffset::Below`): `base_freq - 10`, `sec_chan = 3` (`ch in 5..=13`).
+        assert_eq!(
+            channel_to_libphy_freq_and_ext(5, HtSecondaryOffset::Below, 13),
+            Ok((2422, 3))
+        );
+        assert_eq!(
+            channel_to_libphy_freq_and_ext(11, HtSecondaryOffset::Below, 11),
+            Ok((2452, 3))
+        );
+        assert_eq!(
+            channel_to_libphy_freq_and_ext(13, HtSecondaryOffset::Below, 13),
+            Ok((2462, 3))
+        );
+        assert_eq!(
+            channel_to_libphy_freq_and_ext(4, HtSecondaryOffset::Below, 13),
+            Err(PhyBridgeError::InvalidChannel(4))
+        );
+        assert_eq!(
+            channel_to_libphy_freq_and_ext(14, HtSecondaryOffset::Below, 14),
+            Err(PhyBridgeError::InvalidChannel(14))
+        );
+        assert_eq!(
+            channel_to_libphy_freq_and_ext(0, HtSecondaryOffset::None, 13),
+            Err(PhyBridgeError::InvalidChannel(0))
+        );
     }
 }

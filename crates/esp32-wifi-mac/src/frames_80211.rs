@@ -18,8 +18,8 @@ use esp32_wpa2::crypto::hash::ct_eq;
 use esp32_wpa2::ie::{
     parse_owe_dh_ie, parse_wpa_or_rsn_ie, RSNXE_CAPA_SAE_H2E, WPA_CIPHER_CCMP, WPA_KEY_MGMT_FT_PSK,
     WPA_KEY_MGMT_FT_SAE, WPA_KEY_MGMT_IEEE8021X, WPA_KEY_MGMT_IEEE8021X_SHA256,
-    WPA_KEY_MGMT_IEEE8021X_SUITE_B_192, WPA_KEY_MGMT_OWE, WPA_KEY_MGMT_PSK, WPA_KEY_MGMT_SAE,
-    WPA_KEY_MGMT_SAE_PK,
+    WPA_KEY_MGMT_IEEE8021X_SUITE_B_192, WPA_KEY_MGMT_OWE, WPA_KEY_MGMT_PSK,
+    WPA_KEY_MGMT_PSK_SHA256, WPA_KEY_MGMT_SAE, WPA_KEY_MGMT_SAE_PK,
 };
 use esp32_wpa2::sae::{
     SaeCommit, SaeConfirm, SAE_GROUP_P256, SAE_STATUS_ANTI_CLOGGING_TOKEN_REQUIRED,
@@ -628,7 +628,9 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
     if let Some(rie) = rsn_ie {
         if let Ok(data) = parse_wpa_or_rsn_ie(rie) {
             has_ccmp = (data.pairwise_cipher & WPA_CIPHER_CCMP) != 0;
-            has_psk = (data.key_mgmt & (WPA_KEY_MGMT_PSK | WPA_KEY_MGMT_FT_PSK)) != 0;
+            has_psk = (data.key_mgmt
+                & (WPA_KEY_MGMT_PSK | WPA_KEY_MGMT_FT_PSK | WPA_KEY_MGMT_PSK_SHA256))
+                != 0;
             has_sae = (data.key_mgmt
                 & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE | WPA_KEY_MGMT_SAE_PK))
                 != 0;
@@ -699,11 +701,11 @@ pub fn parse_auth_resp(mpdu: &[u8]) -> Result<(u16, u16), FrameError> {
 }
 
 /// Parses an Association or Reassociation Response body returning
-/// `(status_code, association_id)`.
-fn parse_assoc_or_reassoc_resp(
+/// `(status_code, association_id, trailing_ies)`.
+fn parse_assoc_or_reassoc_resp_with_ies(
     mpdu: &[u8],
     expected_subtype: u8,
-) -> Result<(u16, u16), FrameError> {
+) -> Result<(u16, u16, &[u8]), FrameError> {
     let (subtype, body_off) = validate_mgmt_header(mpdu, 6)?;
     if subtype != expected_subtype {
         return Err(FrameError::UnsupportedSubtype);
@@ -715,17 +717,25 @@ fn parse_assoc_or_reassoc_resp(
     if status_code == 0 && ((raw_aid & 0xC000) != 0xC000 || !(1..=2007).contains(&aid)) {
         return Err(FrameError::MalformedHeader);
     }
-    Ok((status_code, aid))
+    Ok((status_code, aid, &mpdu[body_off + 6..]))
 }
 
 /// Parses an Assoc Response body returning `(status_code, association_id)`.
 pub fn parse_assoc_resp(mpdu: &[u8]) -> Result<(u16, u16), FrameError> {
-    parse_assoc_or_reassoc_resp(mpdu, 0x01)
+    let (status, aid, _) = parse_assoc_or_reassoc_resp_with_ies(mpdu, 0x01)?;
+    Ok((status, aid))
 }
 
 /// Parses a Reassoc Response body returning `(status_code, association_id)`.
 pub fn parse_reassoc_resp(mpdu: &[u8]) -> Result<(u16, u16), FrameError> {
-    parse_assoc_or_reassoc_resp(mpdu, 0x03)
+    let (status, aid, _) = parse_assoc_or_reassoc_resp_with_ies(mpdu, 0x03)?;
+    Ok((status, aid))
+}
+
+/// Parses a Reassoc Response body returning
+/// `(status_code, association_id, trailing_ies)`.
+pub fn parse_reassoc_resp_with_ies(mpdu: &[u8]) -> Result<(u16, u16, &[u8]), FrameError> {
+    parse_assoc_or_reassoc_resp_with_ies(mpdu, 0x03)
 }
 
 /// Parses a Deauth or Disassoc frame returning `(subtype, reason_code)`.

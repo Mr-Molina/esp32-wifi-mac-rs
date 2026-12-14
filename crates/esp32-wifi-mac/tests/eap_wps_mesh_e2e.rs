@@ -841,6 +841,59 @@ fn e2e_enterprise_eap_tls_peap_ttls_set_pmk_and_4way_connect() {
         let mut pmk = [0u8; 32];
         pmk.copy_from_slice(&msk[..32]);
         complete_4way_with_pmk(&mut sta, &pmk, rsn, &mut sink);
+
+        // 4) LOGIC-001 regression: disconnect and reconnect WITHOUT calling set_eap_config.
+        // Premature EAPOL-Key M1 before EAP finishes MUST NOT emit M2 using placeholder PMK,
+        // and a fresh EAP-TTLS handshake MUST run and derive a distinct MSK/PMK.
+        sta.disconnect(3, 3_000, &mut sink).expect("disconnect");
+        sink.tx_frames.clear();
+        let mut reconnect_cfg =
+            StaConnectConfig::from_slices(TEST_SSID, b"", None, -100).expect("reconnect_cfg");
+        reconnect_cfg.auth_threshold = StaAuthThreshold::Enterprise;
+        associate_sta(&mut sta, reconnect_cfg, rsn, &mut sink);
+
+        let mut rogue_m1 = [0u8; 99];
+        rogue_m1[0] = 0x02;
+        rogue_m1[1] = 0x03;
+        rogue_m1[2..4].copy_from_slice(&95u16.to_be_bytes());
+        rogue_m1[4] = 0x02;
+        rogue_m1[5..7].copy_from_slice(&0x008Au16.to_be_bytes());
+        rogue_m1[7..9].copy_from_slice(&16u16.to_be_bytes());
+        rogue_m1[9..17].copy_from_slice(&1u64.to_be_bytes());
+        rogue_m1[17..49].copy_from_slice(&[0xB2u8; 32]);
+        let rogue_mpdu = wrap_fromds_llc(AP_BSSID, STA_MAC, 70, [0x88, 0x8E], &rogue_m1);
+        let _ = sta.handle_rx_mpdu(&rogue_mpdu, -42, 3_200, &mut sink, |_| {});
+        assert!(
+            sink.tx_frames.is_empty(),
+            "STA must ignore EAPOL-Key M1 before EAP completes on reconnect"
+        );
+
+        let srv_tls2 = server_tls_config(0x77, false);
+        let mut srv2 =
+            EapTtlsServer::with_phase2(&srv_tls2, TtlsPhase2::MschapV2, b"bob", b"ttlsSecret42");
+        let mut msg2 = build_eapol(
+            EAPOL_VERSION_1,
+            EapolPacketType::EapPacket,
+            &srv2.build_start_request(1),
+        );
+        for step in 0..24u16 {
+            let mpdu = wrap_fromds_llc(AP_BSSID, STA_MAC, 80 + step, [0x88, 0x8E], &msg2);
+            let _ = sta.handle_rx_mpdu(&mpdu, -42, 3_300 + u64::from(step), &mut sink, |_| {});
+            let Some(resp_mpdu) = sink.tx_frames.pop() else {
+                break;
+            };
+            let parsed = parse_80211_header(&resp_mpdu).expect("resp hdr 2");
+            let eapol = parse_eapol(&parsed.payload[8..]).expect("resp eapol 2");
+            let eap = parse_eap(eapol.body).expect("resp eap 2");
+            let srv_eap = srv2.step((2 + step) as u8, eap.data).expect("ttls step 2");
+            msg2 = build_eapol(EAPOL_VERSION_1, EapolPacketType::EapPacket, &srv_eap);
+        }
+        let msk2 = srv2.msk().expect("TTLS reconnect server MSK");
+        let mut pmk2 = [0u8; 32];
+        pmk2.copy_from_slice(&msk2[..32]);
+        assert_ne!(pmk2, pmk, "Reconnect EAP handshake must derive fresh PMK");
+        assert_ne!(pmk2[0..4], [1, 0, 0, 0]);
+        complete_4way_with_pmk(&mut sta, &pmk2, rsn, &mut sink);
     }
 }
 

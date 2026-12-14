@@ -71,6 +71,13 @@ pub use crate::coex::CoexPreference;
 pub use crate::coex::CoexState;
 
 pub use crate::dma_ring::DmaRingError;
+pub use crate::dma_ring::ExternalWifiDma;
+pub use crate::dma_ring::InlineWifiDma;
+pub use crate::dma_ring::RxRingStorage;
+pub use crate::dma_ring::StaticWifiDma;
+pub use crate::dma_ring::TxSlotStorage;
+pub use crate::dma_ring::WifiDmaBuffers;
+pub use crate::dma_ring::WifiDmaStorage;
 pub use crate::dma_ring::WifiRxCtrl;
 pub use crate::dma_ring::WifiRxRing;
 pub use crate::dma_ring::WifiTxSlot;

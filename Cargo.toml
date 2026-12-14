@@ -5,6 +5,7 @@ members = [
     "crates/esp32-eap",
     "crates/esp32-rf-clock",
     "crates/esp-wifi-sys-esp32-seam",
+    "crates/esp-wifi-sys-esp32s3-seam",
     "crates/esp32-wifi-mac",
     "crates/esp32-wifi-mesh",
 ]
@@ -21,6 +22,7 @@ undocumented_unsafe_blocks = "deny"
 
 [patch.crates-io]
 esp-wifi-sys-esp32 = { path = "crates/esp-wifi-sys-esp32-seam" }
+esp-wifi-sys-esp32s3 = { path = "crates/esp-wifi-sys-esp32s3-seam" }
 
 [profile.release]
 opt-level = 3

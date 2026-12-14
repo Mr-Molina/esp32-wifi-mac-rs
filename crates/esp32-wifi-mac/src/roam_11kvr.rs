@@ -1,10 +1,11 @@
 //! 802.11d Country IE, 802.11h CSA, 802.11k RRM, 802.11v BTM, 802.11r FT,
 //! `ScanConfig`, and background RSSI-threshold roaming.
 
-use esp32_wpa2::crypto::aes::omac1_aes_128_vector;
+use core::fmt;
+use esp32_wpa2::crypto::aes::{aes_unwrap, omac1_aes_128_vector};
 use esp32_wpa2::crypto::hash::ct_eq;
 
-use crate::frames_80211::{build_mgmt_frame, FrameError};
+use crate::frames_80211::{build_mgmt_frame, volatile_zeroize, FrameError};
 use crate::sta_fsm::CountryCode;
 
 /// IEEE 802.11 scan mode.
@@ -847,6 +848,336 @@ pub fn build_reassoc_req(
     )
 }
 
+/// Builds an IEEE 802.11r Fast BSS Transition Reassociation Request (`Subtype 2, 0x20`)
+/// carrying RSNE, MDIE (Tag 54), and FTIE (Tag 55) authenticated with a
+/// `transaction_seq = 5` AES-128-CMAC FTE MIC.
+#[allow(clippy::too_many_arguments)]
+pub fn build_ft_reassoc_req(
+    out: &mut [u8],
+    target_bssid: [u8; 6],
+    current_ap: [u8; 6],
+    sta_mac: [u8; 6],
+    ssid: &[u8],
+    rsn_ie: &[u8],
+    mdie: ([u8; 2], u8),
+    ftie: FtieBuildParams<'_>,
+    kck: &[u8; 16],
+    seq: u16,
+) -> Result<usize, FrameError> {
+    if ssid.len() > 32 {
+        return Err(FrameError::InvalidPayload);
+    }
+    let (anonce, snonce, r1kh, r0kh) = ftie;
+    if let Some(r0) = r0kh {
+        if r0.is_empty() || r0.len() > 48 {
+            return Err(FrameError::InvalidPayload);
+        }
+    }
+    let mut body = [0u8; 320];
+    let cap: u16 = if rsn_ie.is_empty() { 0x0401 } else { 0x0411 };
+    body[0..2].copy_from_slice(&cap.to_le_bytes());
+    body[2..4].copy_from_slice(&10u16.to_le_bytes());
+    body[4..10].copy_from_slice(&current_ap);
+    let mut pos = 10usize;
+    body[pos] = 0x00;
+    body[pos + 1] = ssid.len() as u8;
+    body[pos + 2..pos + 2 + ssid.len()].copy_from_slice(ssid);
+    pos += 2 + ssid.len();
+
+    const BASIC_RATES: [u8; 6] = [0x01, 0x04, 0x82, 0x84, 0x8B, 0x96];
+    body[pos..pos + BASIC_RATES.len()].copy_from_slice(&BASIC_RATES);
+    pos += BASIC_RATES.len();
+
+    let rsne_start = pos;
+    if !rsn_ie.is_empty() {
+        if pos + rsn_ie.len() > body.len() {
+            return Err(FrameError::BufferTooSmall);
+        }
+        body[pos..pos + rsn_ie.len()].copy_from_slice(rsn_ie);
+        pos += rsn_ie.len();
+    }
+    let rsne_end = pos;
+
+    let mdie_start = pos;
+    let mdie_len = build_mdie(&mut body[pos..], mdie.0, mdie.1);
+    if mdie_len == 0 {
+        return Err(FrameError::BufferTooSmall);
+    }
+    pos += mdie_len;
+    let mdie_end = pos;
+
+    let mic_control: u16 = ((2 + usize::from(!rsn_ie.is_empty())) as u16) << 8;
+    let ftie_start = pos;
+    let ftie_len = build_ftie_with_mic(
+        &mut body[pos..],
+        mic_control,
+        &[0u8; 16],
+        anonce,
+        snonce,
+        r1kh,
+        r0kh,
+    );
+    if ftie_len == 0 {
+        return Err(FrameError::BufferTooSmall);
+    }
+    pos += ftie_len;
+    let ftie_end = pos;
+
+    let mic = compute_ftie_mic(
+        kck,
+        &FtieMicInputs {
+            sta_addr: sta_mac,
+            ap_addr: target_bssid,
+            transaction_seq: 5,
+            rsne: &body[rsne_start..rsne_end],
+            mdie: &body[mdie_start..mdie_end],
+            ftie: &body[ftie_start..ftie_end],
+            ric: &[],
+        },
+    )
+    .ok_or(FrameError::CryptoError)?;
+    body[ftie_start + 4..ftie_start + 20].copy_from_slice(&mic);
+
+    build_mgmt_frame(
+        out,
+        0x02,
+        target_bssid,
+        sta_mac,
+        target_bssid,
+        &body[..pos],
+        seq,
+    )
+}
+
+/// Verified 802.11r Fast BSS Transition Reassociation Response IE material
+/// (`transaction_seq = 6` FTE MIC verified and optional GTK/IGTK subelements unwrapped).
+#[derive(PartialEq, Eq)]
+pub struct FtReassocRespVerified<'a> {
+    /// Verified RSNE TLV slice (Tag 48), if included in the Reassociation Response.
+    pub rsne: Option<&'a [u8]>,
+    /// Unwrapped FTIE GTK subelement `(key_id, rsc, gtk_16)`.
+    pub gtk: Option<(u8, u64, [u8; 16])>,
+    /// Unwrapped FTIE IGTK subelement `(key_id, ipn, igtk_16)`.
+    pub igtk: Option<(u16, u64, [u8; 16])>,
+}
+
+impl FtReassocRespVerified<'_> {
+    /// Volatile-zeroizes any unwrapped GTK and IGTK secret material.
+    pub fn zeroize(&mut self) {
+        if let Some((_, _, ref mut key)) = self.gtk {
+            volatile_zeroize(key);
+        }
+        self.gtk = None;
+        if let Some((_, _, ref mut key)) = self.igtk {
+            volatile_zeroize(key);
+        }
+        self.igtk = None;
+    }
+}
+
+impl Drop for FtReassocRespVerified<'_> {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl fmt::Debug for FtReassocRespVerified<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FtReassocRespVerified")
+            .field("rsne", &self.rsne)
+            .field(
+                "gtk",
+                &self
+                    .gtk
+                    .as_ref()
+                    .map(|(id, rsc, _)| (*id, *rsc, "[REDACTED]")),
+            )
+            .field(
+                "igtk",
+                &self
+                    .igtk
+                    .as_ref()
+                    .map(|(id, ipn, _)| (*id, *ipn, "[REDACTED]")),
+            )
+            .finish()
+    }
+}
+
+/// Verifies the 802.11r FTE MIC (`transaction_seq = 6`) over a Reassociation
+/// Response IE stream and unwraps optional FTIE GTK (subelement 2) and IGTK
+/// (subelement 4) payloads.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn verify_ft_reassoc_resp_ies<'a>(
+    ies: &'a [u8],
+    sta_addr: [u8; 6],
+    ap_addr: [u8; 6],
+    expected_mdid: [u8; 2],
+    expected_anonce: &[u8; 32],
+    expected_snonce: &[u8; 32],
+    kck: &[u8; 16],
+    kek: &[u8; 16],
+) -> Option<FtReassocRespVerified<'a>> {
+    let mut rsne: Option<&'a [u8]> = None;
+    let mut mdie: Option<&'a [u8]> = None;
+    let mut ftie: Option<&'a [u8]> = None;
+    let mut ric_range: Option<(usize, usize)> = None;
+    let mut ric_count = 0usize;
+    let mut ric_closed = false;
+
+    let mut pos = 0usize;
+    while pos < ies.len() {
+        if pos + 2 > ies.len() {
+            return None;
+        }
+        let tag = ies[pos];
+        let len = usize::from(ies[pos + 1]);
+        let end = pos + 2 + len;
+        if end > ies.len() {
+            return None;
+        }
+        let tlv = &ies[pos..end];
+        if tag == 57 || tag == 58 {
+            if ric_closed {
+                return None;
+            }
+            ric_range = match ric_range {
+                None => Some((pos, end)),
+                Some((start, _)) => Some((start, end)),
+            };
+            ric_count += 1;
+        } else {
+            if ric_range.is_some() {
+                ric_closed = true;
+            }
+            match tag {
+                48 => {
+                    if rsne.is_some() {
+                        return None;
+                    }
+                    rsne = Some(tlv);
+                }
+                54 => {
+                    if mdie.is_some() {
+                        return None;
+                    }
+                    mdie = Some(tlv);
+                }
+                55 => {
+                    if ftie.is_some() {
+                        return None;
+                    }
+                    ftie = Some(tlv);
+                }
+                _ => {}
+            }
+        }
+        pos = end;
+    }
+
+    let mdie_tlv = mdie?;
+    if mdie_tlv.len() != 5 {
+        return None;
+    }
+    let (mdid, _) = parse_mdie(&mdie_tlv[2..])?;
+    if mdid != expected_mdid {
+        return None;
+    }
+
+    let ftie_tlv = ftie?;
+    if ftie_tlv.len() < 84 {
+        return None;
+    }
+    let ftie_data = parse_ftie(&ftie_tlv[2..])?;
+    if !ct_eq(&ftie_data.anonce, expected_anonce) || !ct_eq(&ftie_data.snonce, expected_snonce) {
+        return None;
+    }
+    let expected_elem_count = usize::from(rsne.is_some()) + 2 + ric_count;
+    if ((ftie_data.mic_control >> 8) as usize) != expected_elem_count {
+        return None;
+    }
+
+    let ric_slice = match ric_range {
+        Some((start, end)) => &ies[start..end],
+        None => &[],
+    };
+    if !verify_ftie_mic(
+        kck,
+        &FtieMicInputs {
+            sta_addr,
+            ap_addr,
+            transaction_seq: 6,
+            rsne: rsne.unwrap_or(&[]),
+            mdie: mdie_tlv,
+            ftie: ftie_tlv,
+            ric: ric_slice,
+        },
+    ) {
+        return None;
+    }
+
+    let mut verified = FtReassocRespVerified {
+        rsne,
+        gtk: None,
+        igtk: None,
+    };
+
+    let mut sub = &ftie_tlv[84..];
+    while !sub.is_empty() {
+        if sub.len() < 2 {
+            return None;
+        }
+        let sub_id = sub[0];
+        let sub_len = usize::from(sub[1]);
+        if sub.len() < 2 + sub_len {
+            return None;
+        }
+        let val = &sub[2..2 + sub_len];
+        match sub_id {
+            2 => {
+                if verified.gtk.is_some() || val.len() != 35 || val[2] != 16 {
+                    return None;
+                }
+                let key_info = u16::from_le_bytes([val[0], val[1]]);
+                let key_id = (key_info & 0x03) as u8;
+                let rsc = u64::from_le_bytes([
+                    val[3], val[4], val[5], val[6], val[7], val[8], val[9], val[10],
+                ]);
+                let mut gtk_plain = [0u8; 16];
+                if aes_unwrap(kek, &val[11..35], &mut gtk_plain).is_err() {
+                    volatile_zeroize(&mut gtk_plain);
+                    return None;
+                }
+                verified.gtk = Some((key_id, rsc, gtk_plain));
+                volatile_zeroize(&mut gtk_plain);
+            }
+            4 => {
+                if verified.igtk.is_some() || val.len() != 33 || val[8] != 16 {
+                    return None;
+                }
+                let key_id = u16::from_le_bytes([val[0], val[1]]);
+                let ipn = u64::from(val[2])
+                    | (u64::from(val[3]) << 8)
+                    | (u64::from(val[4]) << 16)
+                    | (u64::from(val[5]) << 24)
+                    | (u64::from(val[6]) << 32)
+                    | (u64::from(val[7]) << 40);
+                let mut igtk_plain = [0u8; 16];
+                if aes_unwrap(kek, &val[9..33], &mut igtk_plain).is_err() {
+                    volatile_zeroize(&mut igtk_plain);
+                    return None;
+                }
+                verified.igtk = Some((key_id, ipn, igtk_plain));
+                volatile_zeroize(&mut igtk_plain);
+            }
+            _ => {}
+        }
+        sub = &sub[2 + sub_len..];
+    }
+
+    Some(verified)
+}
+
 /// Parsed Reassociation Request (`Subtype 2, 0x20`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReassocReqInfo<'a> {
@@ -1120,5 +1451,153 @@ mod tests {
             ),
             Err(FrameError::BufferTooSmall)
         );
+    }
+
+    #[test]
+    fn test_ft_reassoc_req_and_resp_fte_mic_and_key_unwrap() {
+        use esp32_wpa2::crypto::aes::aes_wrap;
+
+        let kck = [0x41u8; 16];
+        let kek = [0x42u8; 16];
+        let sta = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let ap1 = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+        let ap2 = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02];
+        let mdid = [0xAB, 0xCD];
+        let anonce = [0x11u8; 32];
+        let snonce = [0x22u8; 32];
+        let rsne = [48u8, 2, 0x01, 0x00];
+
+        let mut req_buf = [0u8; 320];
+        let req_len = build_ft_reassoc_req(
+            &mut req_buf,
+            ap2,
+            ap1,
+            sta,
+            b"FtNet",
+            &rsne,
+            (mdid, 0x01),
+            (&anonce, &snonce, Some(&ap2), Some(b"R0KH")),
+            &kck,
+            7,
+        )
+        .expect("build_ft_reassoc_req");
+        let parsed_req = parse_reassoc_req(&req_buf[..req_len]).expect("parse reassoc req");
+        assert_eq!(parsed_req.current_ap, ap1);
+
+        // Locate RSNE, MDIE, FTIE inside ReassocReq and verify seq=5 MIC.
+        let mut pos = 0;
+        let mut req_mdie = &[][..];
+        let mut req_ftie = &[][..];
+        while pos + 2 <= parsed_req.ies.len() {
+            let id = parsed_req.ies[pos];
+            let l = usize::from(parsed_req.ies[pos + 1]);
+            let tlv = &parsed_req.ies[pos..pos + 2 + l];
+            if id == 54 {
+                req_mdie = tlv;
+            } else if id == 55 {
+                req_ftie = tlv;
+            }
+            pos += 2 + l;
+        }
+        assert!(verify_ftie_mic(
+            &kck,
+            &FtieMicInputs {
+                sta_addr: sta,
+                ap_addr: ap2,
+                transaction_seq: 5,
+                rsne: &rsne,
+                mdie: req_mdie,
+                ftie: req_ftie,
+                ric: &[],
+            },
+        ));
+
+        // Build ReassocResp IE stream with RSNE + MDIE + FTIE carrying GTK (sub 2) + IGTK (sub 4).
+        let gtk_raw = [0x77u8; 16];
+        let igtk_raw = [0x88u8; 16];
+        let mut gtk_wrapped = [0u8; 24];
+        let mut igtk_wrapped = [0u8; 24];
+        aes_wrap(&kek, &gtk_raw, &mut gtk_wrapped).expect("wrap gtk");
+        aes_wrap(&kek, &igtk_raw, &mut igtk_wrapped).expect("wrap igtk");
+
+        let mut resp_ies = [0u8; 256];
+        let mut rpos = 0;
+        resp_ies[rpos..rpos + rsne.len()].copy_from_slice(&rsne);
+        rpos += rsne.len();
+        let mdie_off = rpos;
+        rpos += build_mdie(&mut resp_ies[rpos..], mdid, 0x01);
+        let ftie_off = rpos;
+        let base_ftie_len = build_ftie_with_mic(
+            &mut resp_ies[rpos..],
+            3u16 << 8,
+            &[0u8; 16],
+            &anonce,
+            &snonce,
+            Some(&ap2),
+            Some(b"R0KH"),
+        );
+        let mut sub_off = ftie_off + base_ftie_len;
+        // Subelement 2: GTK (key_info=2, key_len=16, rsc=0x1122334455, 24B wrapped)
+        resp_ies[sub_off] = 2;
+        resp_ies[sub_off + 1] = 35;
+        resp_ies[sub_off + 2..sub_off + 4].copy_from_slice(&2u16.to_le_bytes());
+        resp_ies[sub_off + 4] = 16;
+        resp_ies[sub_off + 5..sub_off + 13].copy_from_slice(&0x0011_2233_4455_u64.to_le_bytes());
+        resp_ies[sub_off + 13..sub_off + 37].copy_from_slice(&gtk_wrapped);
+        sub_off += 37;
+        // Subelement 4: IGTK (key_id=4, ipn=[9,0,0,0,0,0], key_len=16, 24B wrapped)
+        resp_ies[sub_off] = 4;
+        resp_ies[sub_off + 1] = 33;
+        resp_ies[sub_off + 2..sub_off + 4].copy_from_slice(&4u16.to_le_bytes());
+        resp_ies[sub_off + 4..sub_off + 10].copy_from_slice(&[9, 0, 0, 0, 0, 0]);
+        resp_ies[sub_off + 10] = 16;
+        resp_ies[sub_off + 11..sub_off + 35].copy_from_slice(&igtk_wrapped);
+        sub_off += 35;
+        resp_ies[ftie_off + 1] = (sub_off - ftie_off - 2) as u8;
+
+        let resp_mic = compute_ftie_mic(
+            &kck,
+            &FtieMicInputs {
+                sta_addr: sta,
+                ap_addr: ap2,
+                transaction_seq: 6,
+                rsne: &rsne,
+                mdie: &resp_ies[mdie_off..ftie_off],
+                ftie: &resp_ies[ftie_off..sub_off],
+                ric: &[],
+            },
+        )
+        .expect("resp mic");
+        resp_ies[ftie_off + 4..ftie_off + 20].copy_from_slice(&resp_mic);
+
+        let verified = verify_ft_reassoc_resp_ies(
+            &resp_ies[..sub_off],
+            sta,
+            ap2,
+            mdid,
+            &anonce,
+            &snonce,
+            &kck,
+            &kek,
+        )
+        .expect("valid FT ReassocResp IEs");
+        assert_eq!(verified.rsne, Some(&rsne[..]));
+        assert_eq!(verified.gtk, Some((2, 0x0011_2233_4455, gtk_raw)));
+        assert_eq!(verified.igtk, Some((4, 9, igtk_raw)));
+        drop(verified);
+
+        // Corrupting 1 bit of MIC must reject!
+        resp_ies[ftie_off + 5] ^= 0x80;
+        assert!(verify_ft_reassoc_resp_ies(
+            &resp_ies[..sub_off],
+            sta,
+            ap2,
+            mdid,
+            &anonce,
+            &snonce,
+            &kck,
+            &kek,
+        )
+        .is_none());
     }
 }
