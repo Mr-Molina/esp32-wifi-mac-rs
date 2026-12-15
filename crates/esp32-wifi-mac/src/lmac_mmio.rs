@@ -11,7 +11,6 @@ use crate::dma_ring::DmaRingError;
 use crate::dma_ring::WifiTxSlot;
 use crate::regs;
 use crate::regs::WifiPhyRate;
-#[cfg(any(test, not(target_os = "none")))]
 use core::fmt;
 #[cfg(target_has_atomic = "32")]
 use core::sync::atomic::AtomicBool;
@@ -844,7 +843,7 @@ impl WifiMmioBus for MockWifiMmioBus {
             }
             let seeded = self.reg(regs::WDEV_RND_REG);
             let mut next = 0u32;
-            let _ = self.rng_state.fetch_update(
+            let _ = self.rng_state.try_update(
                 core::sync::atomic::Ordering::AcqRel,
                 core::sync::atomic::Ordering::Acquire,
                 |cur| {

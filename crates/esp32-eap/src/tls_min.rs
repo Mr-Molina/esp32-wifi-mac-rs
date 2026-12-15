@@ -1420,8 +1420,10 @@ fn validate_client_hello_body(body: &[u8]) -> Result<(), EapError> {
     }
     let suites = &body[cs_off + 2..comp_off];
     if !suites
-        .chunks_exact(2)
-        .any(|c| u16::from_be_bytes([c[0], c[1]]) == TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .any(|c| u16::from_be_bytes(*c) == TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
     {
         return Err(EapError::TlsHandshakeFailed);
     }
