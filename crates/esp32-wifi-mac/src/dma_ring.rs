@@ -908,6 +908,37 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
         Ok(())
     }
 
+    /// Disarms the RX DMA ring after hardware RX DMA has been halted/clock-gated.
+    ///
+    /// Clears `OWNER_HW`, `EOF_BIT`, and `next_desc` on all descriptors and marks
+    /// the ring as unarmed so a subsequent [`Self::arm_ring`] call can re-arm it.
+    ///
+    /// # Safety
+    ///
+    /// Caller MUST guarantee that hardware RX DMA is halted or clock-gated
+    /// before calling this method so no DMA engine concurrently reads or writes
+    /// the descriptors.
+    pub(crate) unsafe fn disarm(&mut self) {
+        let clear_mask = !(WifiRxDmaDesc::OWNER_HW | WifiRxDmaDesc::EOF_BIT);
+        for i in 0..N {
+            let dptr = self.desc_ptr(i);
+            let word0 = self.read_desc_word0(i) & clear_mask;
+            // JUSTIFICATION: Hardware RX DMA is halted; volatile writes clear
+            // descriptor ownership, EOF flag, and next-descriptor link before
+            // re-arming or shutdown completes.
+            // SAFETY: `i < N`; `dptr` points to valid, 4-byte aligned descriptor `i`,
+            // and caller guarantees hardware RX DMA is halted.
+            unsafe {
+                ptr::write_volatile(ptr::addr_of_mut!((*dptr).word0), word0);
+                ptr::write_volatile(ptr::addr_of_mut!((*dptr).next_desc), 0);
+            }
+        }
+        dma_release_barrier();
+        self.head = 0;
+        self.tail = 0;
+        self.armed = false;
+    }
+
     /// Returns `true` if the ring has been armed.
     #[inline]
     #[must_use]

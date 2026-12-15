@@ -664,6 +664,11 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         }
         if let Err(err) = crate::phy_bridge::phy_reset_mac_and_coex() {
             crate::phy_bridge::phy_disable_rx();
+            // JUSTIFICATION: `phy_reset_mac_and_coex` failed and `phy_disable_rx()` halted RX DMA.
+            // SAFETY: Hardware RX DMA is halted/clock-gated before disarming `self.rx_ring`.
+            unsafe {
+                self.rx_ring.as_rx_ring_mut().disarm();
+            }
             return Err(DriverError::Phy(err));
         }
         let rx_ring_base = self.rx_ring.as_rx_ring().base_desc_addr();
@@ -676,6 +681,11 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         let protocol_mode = tx.lmac.protocol_mode();
         if let Err(err) = tx.lmac.init_mac(mac, rx_ring_base) {
             crate::phy_bridge::phy_disable_rx();
+            // JUSTIFICATION: `init_mac` failed and `phy_disable_rx()` halted RX DMA.
+            // SAFETY: Hardware RX DMA is halted/clock-gated before disarming `self.rx_ring`.
+            unsafe {
+                self.rx_ring.as_rx_ring_mut().disarm();
+            }
             return Err(DriverError::Lmac(err));
         }
         tx.lmac.configure_default_edca_slots();
@@ -683,6 +693,11 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         if let Err(err) = crate::phy_bridge::phy_switch_channel_20mhz(1) {
             crate::phy_bridge::phy_disable_rx();
             tx.lmac.deinit_mac();
+            // JUSTIFICATION: `phy_switch_channel_20mhz` failed; `phy_disable_rx()` and `deinit_mac()` halted RX DMA.
+            // SAFETY: Hardware RX DMA is halted/clock-gated before disarming `self.rx_ring`.
+            unsafe {
+                self.rx_ring.as_rx_ring_mut().disarm();
+            }
             return Err(DriverError::Phy(err));
         }
         crate::phy_bridge::phy_set_low_rate_enabled(protocol_mode.has_lr());
@@ -2822,6 +2837,11 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         crate::phy_bridge::phy_disable_rx();
         crate::phy_bridge::phy_arm_bb_wdt(false);
         tx.lmac.deinit_mac();
+        // JUSTIFICATION: `phy_disable_rx()` and `deinit_mac()` have halted hardware RX DMA.
+        // SAFETY: Hardware RX DMA is halted/clock-gated before disarming `self.rx_ring`.
+        unsafe {
+            self.rx_ring.as_rx_ring_mut().disarm();
+        }
         if let Some(pending) = tx.tx_pending.take() {
             tx.sta
                 .record_eth_tx_outcome(false, pending.used_fallback, tx.now_ms);

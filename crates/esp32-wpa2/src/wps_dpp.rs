@@ -1844,12 +1844,15 @@ impl DppConfigurator {
     /// Config Response (`[iv(16) || aes_128_cbc_ct || hmac_sha256(32)]`) with `cfg`.
     pub fn handle_config_req(
         &self,
-        _req: &[u8],
+        req: &[u8],
         cfg: &DppConfigObject,
         out: &mut [u8],
     ) -> Result<usize, DppError> {
         if !self.authenticated {
             return Err(DppError::InvalidState);
+        }
+        if req.len() < 16 || !ct_eq(&req[..16], &self.r_nonce) {
+            return Err(DppError::InvalidFrame);
         }
         if cfg.ssid_len == 0 || cfg.ssid_len > 32 || cfg.passphrase_len > 64 {
             return Err(DppError::InvalidFrame);
@@ -2008,6 +2011,19 @@ mod tests {
         assert_eq!(
             enr.handle_config_resp(&f2[..cresp_len]),
             Err(DppError::AuthTagMismatch)
+        );
+
+        // Config Request with truncated or mismatched r_nonce must be rejected.
+        assert_eq!(
+            conf.handle_config_req(&f1[..15], &cfg_src, &mut f2),
+            Err(DppError::InvalidFrame)
+        );
+        let mut bad_creq = [0u8; 16];
+        bad_creq.copy_from_slice(&f1[..16]);
+        bad_creq[0] ^= 0xFF;
+        assert_eq!(
+            conf.handle_config_req(&bad_creq, &cfg_src, &mut f2),
+            Err(DppError::InvalidFrame)
         );
     }
 

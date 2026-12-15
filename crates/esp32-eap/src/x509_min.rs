@@ -843,6 +843,50 @@ fn parse_rsa_private_key(der: &[u8]) -> Result<RsaPrivateKey<'_>, EapError> {
     Ok(RsaPrivateKey { n, d, crt })
 }
 
+/// RAII guard that zeroizes a secret `Vec<u32>` on drop.
+struct ZeroizeU32(Vec<u32>);
+
+impl Drop for ZeroizeU32 {
+    fn drop(&mut self) {
+        zeroize_u32(&mut self.0);
+    }
+}
+
+impl core::ops::Deref for ZeroizeU32 {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for ZeroizeU32 {
+    fn deref_mut(&mut self) -> &mut [u32] {
+        &mut self.0
+    }
+}
+
+/// RAII guard that zeroizes a secret `Vec<u8>` on drop.
+struct ZeroizeBytes(Vec<u8>);
+
+impl Drop for ZeroizeBytes {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+impl core::ops::Deref for ZeroizeBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for ZeroizeBytes {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
 /// Sign `message` using RFC 8017 RSA PKCS#1 v1.5 SHA-256 with a DER PKCS#1 or PKCS#8 private key.
 pub fn rsa_pkcs1_v15_sha256_sign(
     private_key_der: &[u8],
@@ -857,67 +901,55 @@ pub fn rsa_pkcs1_v15_sha256_sign(
 
     let digest = sha256(message);
     let ps_len = k - t_len - 3;
-    let mut em = Vec::with_capacity(k);
-    em.push(0x00);
-    em.push(0x01);
-    em.resize(2 + ps_len, 0xFF);
-    em.push(0x00);
-    em.extend_from_slice(&SHA256_DIGEST_INFO);
-    em.extend_from_slice(&digest);
+    let mut em_buf = Vec::with_capacity(k);
+    em_buf.push(0x00);
+    em_buf.push(0x01);
+    em_buf.resize(2 + ps_len, 0xFF);
+    em_buf.push(0x00);
+    em_buf.extend_from_slice(&SHA256_DIGEST_INFO);
+    em_buf.extend_from_slice(&digest);
+    let em = ZeroizeBytes(em_buf);
 
     let sig = if let Some(crt) = key.crt {
         rsa_sign_crt(&em, &crt, k)?
     } else {
         modexp_be(&em, key.d, key.n).ok_or(EapError::TlsHandshakeFailed)?
     };
-    zeroize_bytes(&mut em);
     Ok(sig)
 }
 
 fn rsa_sign_crt(em: &[u8], crt: &RsaCrtParams<'_>, k: usize) -> Result<Vec<u8>, EapError> {
-    let mut p_limbs = bytes_to_limbs(crt.p);
-    let mut q_limbs = bytes_to_limbs(crt.q);
-    let mut qinv_limbs = bytes_to_limbs(crt.qinv);
+    let p_limbs = ZeroizeU32(bytes_to_limbs(crt.p));
+    let q_limbs = ZeroizeU32(bytes_to_limbs(crt.q));
+    let qinv_limbs = ZeroizeU32(bytes_to_limbs(crt.qinv));
 
-    let mut m1_bytes = modexp_be(em, crt.dp, crt.p).ok_or(EapError::TlsHandshakeFailed)?;
-    let mut m2_bytes = modexp_be(em, crt.dq, crt.q).ok_or(EapError::TlsHandshakeFailed)?;
+    let m1_bytes = ZeroizeBytes(modexp_be(em, crt.dp, crt.p).ok_or(EapError::TlsHandshakeFailed)?);
+    let m2_bytes = ZeroizeBytes(modexp_be(em, crt.dq, crt.q).ok_or(EapError::TlsHandshakeFailed)?);
 
-    let mut m1 = bytes_to_limbs(&m1_bytes);
-    let mut m2 = bytes_to_limbs(&m2_bytes);
-    let mut m2_mod_p = mod_reduce(&m2, &p_limbs);
+    let m1 = ZeroizeU32(bytes_to_limbs(&m1_bytes));
+    let m2 = ZeroizeU32(bytes_to_limbs(&m2_bytes));
+    let m2_mod_p = ZeroizeU32(mod_reduce(&m2, &p_limbs));
 
     // diff = (m1 - m2) mod p (constant-time)
-    let (mut direct_diff, borrow) = sub_limbs_with_borrow(&m1, &m2_mod_p);
-    let mut sum = add_limbs(&m1, &p_limbs);
-    let mut wrapped_diff = sub_limbs(&sum, &m2_mod_p);
-    zeroize_u32(&mut sum);
-    let mut diff = vec![0u32; p_limbs.len()];
+    let (direct_diff_vec, borrow) = sub_limbs_with_borrow(&m1, &m2_mod_p);
+    let direct_diff = ZeroizeU32(direct_diff_vec);
+    let sum = ZeroizeU32(add_limbs(&m1, &p_limbs));
+    let wrapped_diff = ZeroizeU32(sub_limbs(&sum, &m2_mod_p));
+    drop(sum);
+    let mut diff = ZeroizeU32(vec![0u32; p_limbs.len()]);
     let use_wrapped = 0u32.wrapping_sub(borrow & 1);
     for (i, dst) in diff.iter_mut().enumerate() {
         let d0 = direct_diff.get(i).copied().unwrap_or(0);
         let d1 = wrapped_diff.get(i).copied().unwrap_or(0);
         *dst = (d0 & !use_wrapped) | (d1 & use_wrapped);
     }
-    zeroize_u32(&mut direct_diff);
-    zeroize_u32(&mut wrapped_diff);
+    drop(direct_diff);
+    drop(wrapped_diff);
 
-    let mut h = mod_mul(&qinv_limbs, &diff, &p_limbs);
-    let mut hq = mul_limbs(&h, &q_limbs);
-    let mut s = add_limbs(&hq, &m2);
+    let h = ZeroizeU32(mod_mul(&qinv_limbs, &diff, &p_limbs));
+    let hq = ZeroizeU32(mul_limbs(&h, &q_limbs));
+    let s = ZeroizeU32(add_limbs(&hq, &m2));
     let out = limbs_to_bytes_padded(&s, k);
-
-    zeroize_u32(&mut p_limbs);
-    zeroize_u32(&mut q_limbs);
-    zeroize_u32(&mut qinv_limbs);
-    zeroize_bytes(&mut m1_bytes);
-    zeroize_bytes(&mut m2_bytes);
-    zeroize_u32(&mut m1);
-    zeroize_u32(&mut m2);
-    zeroize_u32(&mut m2_mod_p);
-    zeroize_u32(&mut diff);
-    zeroize_u32(&mut h);
-    zeroize_u32(&mut hq);
-    zeroize_u32(&mut s);
 
     Ok(out)
 }
@@ -1054,6 +1086,7 @@ fn mod_reduce(a: &[u32], m: &[u32]) -> Vec<u32> {
         }
         zeroize_u32(&mut diff);
     }
+    zeroize_u32(&mut rem[m.len()..]);
     rem.truncate(m.len());
     rem
 }

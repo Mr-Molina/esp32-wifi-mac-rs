@@ -437,6 +437,8 @@ pub struct ScanCandidate {
     pub ht_sgi_40: bool,
     /// Secondary channel offset from HT Operation IE (Tag 61).
     pub ht_sec_offset: HtSecondaryOffset,
+    /// Optional 802.11r Mobility Domain Identifier `(mdid, ft_capab)` from MDIE.
+    pub mdid: Option<([u8; 2], u8)>,
 }
 
 const EMPTY_CANDIDATE: ScanCandidate = ScanCandidate {
@@ -458,6 +460,7 @@ const EMPTY_CANDIDATE: ScanCandidate = ScanCandidate {
     ht_40mhz: false,
     ht_sgi_40: false,
     ht_sec_offset: HtSecondaryOffset::None,
+    mdid: None,
 };
 
 // DEVIATION R5-1: File-wide assertion ratio in sta_fsm.rs is below 2.0 under S-5, and ensure_sta is the assertion helper itself. Approved by Jose Molina on 2026-12-14.
@@ -1129,6 +1132,7 @@ impl StaMacCore {
         self.country_policy = CountryPolicy::Manual(CountryCode::World);
         self.csa_state = CsaState::empty();
         self.pending_ap_csa = None;
+        self.ft_ctx.zeroize();
         self.ft_ctx = FtKeyContext::empty();
         volatile_zeroize(&mut self.ft_snonce);
         volatile_zeroize(&mut self.ft_anonce);
@@ -1308,17 +1312,31 @@ impl StaMacCore {
 
     /// Configures the 802.11r `R0KH-ID` and derives `PMK-R0` if connected with an FT AKM.
     pub fn set_ft_r0kh_id(&mut self, r0kh_id: &[u8]) {
-        if let Some((mdid, _)) = self.ft_mdid {
-            if self.ensure_cached_pmk().is_ok() {
-                let _ = self.ft_ctx.init_r0(
-                    &self.cached_pmk,
-                    self.config.ssid_bytes(),
-                    mdid,
-                    r0kh_id,
-                    self.sta_mac,
-                );
+        let Some((mdid, _)) = self.ft_mdid else {
+            return;
+        };
+        let mut pmk = match self.active_key_mgmt {
+            WPA_KEY_MGMT_FT_SAE => {
+                let Some(sae_pmk) = self.wpa.pmk().copied() else {
+                    return;
+                };
+                sae_pmk
             }
-        }
+            WPA_KEY_MGMT_FT_PSK => {
+                if let Some(psk_pmk) = self.wpa.pmk().copied() {
+                    psk_pmk
+                } else if self.ensure_cached_pmk().is_ok() {
+                    self.cached_pmk
+                } else {
+                    return;
+                }
+            }
+            _ => return,
+        };
+        let _ = self
+            .ft_ctx
+            .init_r0(&pmk, self.config.ssid_bytes(), mdid, r0kh_id, self.sta_mac);
+        volatile_zeroize(&mut pmk);
     }
 
     /// Takes any pending `(new_channel, count)` SoftAP CSA sync request.
@@ -1494,6 +1512,9 @@ impl StaMacCore {
             self.pmk_cache_ssid.fill(0);
             self.pmk_cache_ssid_len = 0;
             self.pmk_cached = false;
+            self.ft_ctx.zeroize();
+            self.ft_ctx = FtKeyContext::empty();
+            self.ft_mdid = None;
             self.failed_bssids.fill([0u8; 6]);
             self.failed_bssid_counts.fill(0);
             self.failed_bssid_len = 0;
@@ -1515,6 +1536,9 @@ impl StaMacCore {
     pub fn set_eap_config(&mut self, cfg: &EapClientConfig<'_>) {
         self.eap_client = Some(EapClient::new(cfg));
         self.eap_authenticated = false;
+        self.ft_ctx.zeroize();
+        self.ft_ctx = FtKeyContext::empty();
+        self.ft_mdid = None;
     }
 
     /// Arms a WPS Enrollee session (PBC or 8-digit PIN) for credential provisioning.
@@ -2396,6 +2420,14 @@ impl StaMacCore {
             return Err(StaError::InvalidConfig);
         };
         self.active_key_mgmt = selected_akm;
+        self.ft_ctx.zeroize();
+        self.ft_ctx = FtKeyContext::empty();
+        self.ft_mdid = if selected_akm == WPA_KEY_MGMT_FT_PSK || selected_akm == WPA_KEY_MGMT_FT_SAE
+        {
+            candidate.mdid
+        } else {
+            None
+        };
 
         if selected_akm == WPA_KEY_MGMT_SAE || selected_akm == WPA_KEY_MGMT_FT_SAE {
             let use_h2e = self.sae_h2e_bssid == Some(candidate.bssid);
@@ -3012,6 +3044,38 @@ impl StaMacCore {
                                     return Ok(());
                                 };
 
+                                let (expected_mgmt_group, rsn_caps) =
+                                    self.pmf_params_for_akm(self.active_key_mgmt);
+                                let rsne_ok = verified
+                                    .rsne
+                                    .and_then(|rie| parse_rsn_ie(rie).ok())
+                                    .is_some_and(|parsed| {
+                                        let sta_mfpr = (rsn_caps & 0x0040) != 0;
+                                        let sta_mfpc = (rsn_caps & 0x0080) != 0;
+                                        let ap_mfpr = (parsed.capabilities & 0x0040) != 0;
+                                        let ap_mfpc = (parsed.capabilities & 0x0080) != 0;
+                                        let pmf_policy_ok =
+                                            (!sta_mfpr || ap_mfpc) && (!ap_mfpr || sta_mfpc);
+                                        let pmf_will_be_active = sta_mfpr || (sta_mfpc && ap_mfpc);
+                                        let mgmt_cipher_ok = !pmf_will_be_active
+                                            || parsed.mgmt_group_cipher == expected_mgmt_group;
+                                        let igtk_ok =
+                                            !pmf_will_be_active || verified.igtk.is_some();
+                                        parsed.proto == WPA_PROTO_RSN
+                                            && (parsed.pairwise_cipher & WPA_CIPHER_CCMP) != 0
+                                            && parsed.group_cipher == WPA_CIPHER_CCMP
+                                            && (parsed.key_mgmt & self.active_key_mgmt) != 0
+                                            && pmf_policy_ok
+                                            && mgmt_cipher_ok
+                                            && igtk_ok
+                                    });
+                                if !rsne_ok {
+                                    verified.zeroize();
+                                    ptk_ft.zeroize();
+                                    self.handle_disconnection(now_ms, sink)?;
+                                    return Ok(());
+                                }
+
                                 if let Err(e) = sink.on_install_ccmp_key(
                                     STA_PTK_KEY_SLOT,
                                     0,
@@ -3082,8 +3146,11 @@ impl StaMacCore {
                                     }
                                 }
 
-                                let (_, rsn_caps) = self.pmf_params_for_akm(self.active_key_mgmt);
                                 let target_rsne = verified.rsne;
+                                let ft_gtk =
+                                    verified.gtk.as_ref().map(|(id, _, k)| (*id & 0x03, &k[..]));
+                                let ft_igtk =
+                                    verified.igtk.as_ref().map(|(id, _, k)| (*id, &k[..]));
                                 self.wpa.on_ft_roam_completed(
                                     target,
                                     self.active_key_mgmt,
@@ -3092,6 +3159,8 @@ impl StaMacCore {
                                     &ptk_ft.kck,
                                     &ptk_ft.kek,
                                     &ptk_ft.tk,
+                                    ft_gtk,
+                                    ft_igtk,
                                 );
                                 verified.zeroize();
                                 ptk_ft.zeroize();
@@ -3628,6 +3697,7 @@ impl StaMacCore {
                 ht_sec_offset: info.ht_sec_offset,
                 ht_sgi_20: info.ht_sgi_20,
                 ht_sgi_40: info.ht_sgi_40,
+                mdid: None,
             };
             self.insert_scan_candidate(candidate);
             return;
@@ -3689,9 +3759,6 @@ impl StaMacCore {
             score = score.saturating_sub(penalty);
         }
 
-        if info.mdid.is_some() {
-            self.ft_mdid = info.mdid;
-        }
         let candidate = ScanCandidate {
             bssid: info.bssid,
             channel,
@@ -3711,6 +3778,7 @@ impl StaMacCore {
             ht_40mhz: info.ht_40mhz,
             ht_sgi_40: info.ht_sgi_40,
             ht_sec_offset: info.ht_sec_offset,
+            mdid: info.mdid,
         };
 
         self.insert_scan_candidate(candidate);
@@ -4550,11 +4618,12 @@ impl StaMacCore {
     }
 
     fn pmf_params_for_akm(&self, akm: u32) -> (u32, u16) {
-        let eff = if akm == WPA_KEY_MGMT_SAE || akm == WPA_KEY_MGMT_OWE {
-            PmfConfig::Required
-        } else {
-            self.config.pmf
-        };
+        let eff =
+            if akm == WPA_KEY_MGMT_SAE || akm == WPA_KEY_MGMT_FT_SAE || akm == WPA_KEY_MGMT_OWE {
+                PmfConfig::Required
+            } else {
+                self.config.pmf
+            };
         match eff {
             PmfConfig::Disabled => (0, 0),
             PmfConfig::Capable | PmfConfig::Required => (WPA_CIPHER_AES_128_CMAC, eff.rsn_caps()),
@@ -4639,6 +4708,7 @@ impl StaMacCore {
             ht_40mhz: false,
             ht_sgi_40: false,
             ht_sec_offset: HtSecondaryOffset::None,
+            mdid: None,
         });
     }
 
@@ -7114,5 +7184,152 @@ mod tests {
             crate::frames_80211::parse_addba_resp(&sink.last_mpdu[..sink.last_len])
                 .expect("parse ADDBA resp");
         assert_eq!(status, 0);
+    }
+
+    #[test]
+    fn test_ft_r0_uses_active_akm_pmk_and_clears_on_cred_change() {
+        use esp32_wpa2::ft::derive_pmk_r0;
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let mut fsm = StaMacCore::new(sta_mac);
+        let cfg = StaConnectConfig::from_slices(b"FtSae", b"pskpass123", None, -128).expect("cfg");
+        fsm.apply_connect_config(cfg).expect("apply cfg");
+
+        let mdid = [0x12, 0x34];
+        fsm.ft_mdid = Some((mdid, 0x01));
+
+        // Non-FT AKM must be rejected.
+        fsm.active_key_mgmt = WPA_KEY_MGMT_PSK;
+        fsm.set_ft_r0kh_id(b"r0kh1");
+        assert!(!fsm.ft_ctx.has_r0);
+
+        // FT-SAE must derive PMK-R0 from the active SAE PMK, not cached PSK PMK.
+        let sae_pmk = [0xA5u8; 32];
+        fsm.active_key_mgmt = WPA_KEY_MGMT_FT_SAE;
+        fsm.wpa.set_pmk(&sae_pmk);
+        fsm.set_ft_r0kh_id(b"r0kh1");
+        assert!(fsm.ft_ctx.has_r0);
+        let (expected_r0, expected_name) =
+            derive_pmk_r0(&sae_pmk, b"FtSae", mdid, b"r0kh1", sta_mac).expect("r0");
+        assert_eq!(fsm.ft_ctx.pmk_r0, expected_r0);
+        assert_eq!(fsm.ft_ctx.pmk_r0_name, expected_name);
+
+        // Credential change must clear and zeroize ft_ctx and ft_mdid.
+        let new_cfg =
+            StaConnectConfig::from_slices(b"FtSae", b"newpass456", None, -128).expect("new cfg");
+        fsm.apply_connect_config(new_cfg).expect("apply new cfg");
+        assert!(!fsm.ft_ctx.has_r0);
+        assert_eq!(fsm.ft_ctx.pmk_r0, [0u8; 32]);
+        assert!(fsm.ft_mdid.is_none());
+    }
+
+    #[test]
+    fn test_ft_reassoc_resp_validates_rsne_and_requires_igtk_with_pmf() {
+        use crate::roam_11kvr::{build_ftie_with_mic, build_mdie, compute_ftie_mic, FtieMicInputs};
+        use esp32_wpa2::ft::{derive_pmk_r0, derive_pmk_r1, derive_ptk_ft};
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let ap1 = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+        let ap2 = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02];
+        let mdid = [0xAA, 0xBB];
+        let r0kh_id = b"r0kh";
+        let pmk = [0x33u8; 32];
+        let (r0, r0_name) = derive_pmk_r0(&pmk, b"FtPmf", mdid, r0kh_id, sta_mac).expect("r0");
+        let (r1, _) = derive_pmk_r1(&r0, &r0_name, ap2, sta_mac).expect("r1");
+        let snonce = [0x21u8; 32];
+        let anonce = [0x43u8; 32];
+        let ptk_ft = derive_ptk_ft(&r1, &snonce, &anonce, ap2, sta_mac).expect("ptk_ft");
+
+        let build_resp_with_akm =
+            |akm: u32, rsn_caps: u16, mgmt_cipher: u32| -> ([u8; 192], usize) {
+                let mut rsn_ie = [0u8; 32];
+                let rsn_len = esp32_wpa2::ie::gen_wpa_ie(
+                    WPA_PROTO_RSN,
+                    WPA_CIPHER_CCMP,
+                    WPA_CIPHER_CCMP,
+                    akm,
+                    rsn_caps,
+                    mgmt_cipher,
+                    &mut rsn_ie,
+                )
+                .expect("rsn ie");
+                let mut resp = [0u8; 192];
+                resp[0] = 0x30;
+                resp[4..10].copy_from_slice(&sta_mac);
+                resp[10..16].copy_from_slice(&ap2);
+                resp[16..22].copy_from_slice(&ap2);
+                resp[24..26].copy_from_slice(&0x0411u16.to_le_bytes());
+                resp[28..30].copy_from_slice(&(3u16 | 0xC000).to_le_bytes());
+                let mut off = 30;
+                let rsne_off = off;
+                resp[off..off + rsn_len].copy_from_slice(&rsn_ie[..rsn_len]);
+                off += rsn_len;
+                let mdie_off = off;
+                off += build_mdie(&mut resp[off..], mdid, 0x01);
+                let ftie_off = off;
+                off += build_ftie_with_mic(
+                    &mut resp[off..],
+                    3u16 << 8,
+                    &[0u8; 16],
+                    &anonce,
+                    &snonce,
+                    Some(&ap2),
+                    Some(r0kh_id),
+                );
+                let mic = compute_ftie_mic(
+                    &ptk_ft.kck,
+                    &FtieMicInputs {
+                        sta_addr: sta_mac,
+                        ap_addr: ap2,
+                        transaction_seq: 6,
+                        rsne: &resp[rsne_off..mdie_off],
+                        mdie: &resp[mdie_off..ftie_off],
+                        ftie: &resp[ftie_off..off],
+                        ric: &[],
+                    },
+                )
+                .expect("mic");
+                resp[ftie_off + 4..ftie_off + 20].copy_from_slice(&mic);
+                (resp, off)
+            };
+
+        let mut fsm = StaMacCore::new(sta_mac);
+        let mut sink = MockSink::new();
+        fsm.config.pmf = PmfConfig::Required;
+
+        // Wrong AKM in RSNE must be rejected even with a valid FTE MIC.
+        fsm.force_open_connected_for_test(ap1);
+        fsm.active_key_mgmt = WPA_KEY_MGMT_FT_PSK;
+        fsm.ft_mdid = Some((mdid, 0x01));
+        fsm.ft_target_bssid = Some(ap2);
+        fsm.ft_snonce = snonce;
+        fsm.ft_anonce = anonce;
+        fsm.ft_pending_ptk = Some(ptk_ft.clone());
+        fsm.state = StaState::ReassocWait;
+        let (bad_akm, bad_akm_len) = build_resp_with_akm(
+            WPA_KEY_MGMT_PSK,
+            PmfConfig::Required.rsn_caps(),
+            WPA_CIPHER_AES_128_CMAC,
+        );
+        fsm.handle_rx_mpdu(&bad_akm[..bad_akm_len], -45, 9_000, &mut sink, |_| {})
+            .expect("handle bad akm");
+        assert_eq!(fsm.state(), StaState::Disconnected);
+
+        // Missing IGTK when PMF is active must be rejected.
+        fsm.force_open_connected_for_test(ap1);
+        fsm.active_key_mgmt = WPA_KEY_MGMT_FT_PSK;
+        fsm.ft_mdid = Some((mdid, 0x01));
+        fsm.ft_target_bssid = Some(ap2);
+        fsm.ft_snonce = snonce;
+        fsm.ft_anonce = anonce;
+        let (no_igtk, no_igtk_len) = build_resp_with_akm(
+            WPA_KEY_MGMT_FT_PSK,
+            PmfConfig::Required.rsn_caps(),
+            WPA_CIPHER_AES_128_CMAC,
+        );
+        fsm.ft_pending_ptk = Some(ptk_ft);
+        fsm.state = StaState::ReassocWait;
+        fsm.handle_rx_mpdu(&no_igtk[..no_igtk_len], -45, 9_100, &mut sink, |_| {})
+            .expect("handle missing igtk");
+        assert_eq!(fsm.state(), StaState::Disconnected);
     }
 }

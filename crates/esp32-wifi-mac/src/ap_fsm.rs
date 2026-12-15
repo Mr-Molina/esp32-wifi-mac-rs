@@ -2210,7 +2210,8 @@ impl ApMacCore {
                     .is_some_and(|c| {
                         matches!(
                             c.state,
-                            ApClientState::Authorized
+                            ApClientState::SaeCommitSent
+                                | ApClientState::Authorized
                                 | ApClientState::GroupRekeySent
                                 | ApClientState::FourWayM1Sent
                                 | ApClientState::FourWayM3Sent
@@ -2289,23 +2290,29 @@ impl ApMacCore {
                         own_confirm: SaeConfirm,
                     },
                 }
+                let try_sae_confirm = |sae: &mut SaeState| -> Option<([u8; 32], SaeConfirm)> {
+                    let mut pmk = sae.process_confirm(&peer_confirm).ok()?;
+                    if ct_eq(&pmk, &[0u8; 32]) {
+                        zeroize_bytes(&mut pmk);
+                        return None;
+                    }
+                    match sae.build_confirm() {
+                        Ok(own_confirm) => Some((pmk, own_confirm)),
+                        Err(_) => {
+                            zeroize_bytes(&mut pmk);
+                            None
+                        }
+                    }
+                };
                 let outcome = self.clients[slot_idx].as_mut().and_then(|client| {
                     if client.state == ApClientState::SaeCommitSent {
-                        let sae = client.sae.as_mut()?;
-                        let mut pmk = sae.process_confirm(&peer_confirm).ok()?;
-                        if ct_eq(&pmk, &[0u8; 32]) {
-                            zeroize_bytes(&mut pmk);
-                            return None;
-                        }
-                        let own_confirm = match sae.build_confirm() {
-                            Ok(c) => c,
-                            Err(_) => {
-                                zeroize_bytes(&mut pmk);
-                                return None;
-                            }
-                        };
+                        let (mut pmk, own_confirm) =
+                            client.sae.as_mut().and_then(&try_sae_confirm).or_else(|| {
+                                client.pending_sae.as_mut().and_then(&try_sae_confirm)
+                            })?;
                         client.pmk = pmk;
                         zeroize_bytes(&mut pmk);
+                        client.sae = None;
                         client.pending_sae = None;
                         client.state = ApClientState::Authenticated;
                         client.key_mgmt = WPA_KEY_MGMT_SAE;
@@ -2315,18 +2322,7 @@ impl ApMacCore {
                         && !(client.state.is_authorized() && client.pmf_active)
                     {
                         let sae = client.pending_sae.as_mut()?;
-                        let mut pmk = sae.process_confirm(&peer_confirm).ok()?;
-                        if ct_eq(&pmk, &[0u8; 32]) {
-                            zeroize_bytes(&mut pmk);
-                            return None;
-                        }
-                        let own_confirm = match sae.build_confirm() {
-                            Ok(c) => c,
-                            Err(_) => {
-                                zeroize_bytes(&mut pmk);
-                                return None;
-                            }
-                        };
+                        let (pmk, own_confirm) = try_sae_confirm(sae)?;
                         Some(ConfirmOutcome::ReplaceFromPending { pmk, own_confirm })
                     } else {
                         None
@@ -5368,5 +5364,92 @@ mod tests {
         ap.handle_rx_mpdu(&sae_buf[..len], 100, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 0);
         assert!(ap.find_client_slot(&sta_mac).is_none());
+    }
+
+    #[test]
+    fn sae_commit_sent_preserves_active_handshake_on_impersonated_commit() {
+        let mut cfg =
+            ApConfig::new_wpa2(AP_MAC, b"SAE-Commit-Guard", b"correcthorsebatterystaple", 6);
+        cfg.security = ApSecurity::Wpa3Sae;
+        let mut ap = ApMacCore::new(cfg).expect("sae ap");
+        let mut sink = RecordingSink::new();
+        let mut eth_out = [0u8; 256];
+        let sta_mac = [0x02, 0x88, 0x00, 0x00, 0x00, 0x01];
+
+        let pwe = derive_pwe_hp(&AP_MAC, &sta_mac, b"correcthorsebatterystaple").expect("hp pwe");
+        let mut legit_sae = SaeState::new(pwe.clone());
+        let legit_commit = legit_sae
+            .build_commit(&[0x11u8; 32], &[0x22u8; 32])
+            .expect("legit commit");
+        let mut sae_buf = [0u8; 200];
+        let legit_len = build_sae_commit_frame(
+            &mut sae_buf,
+            AP_MAC,
+            sta_mac,
+            AP_MAC,
+            1,
+            0,
+            None,
+            &legit_commit,
+        )
+        .expect("build legit commit");
+        ap.handle_rx_mpdu(&sae_buf[..legit_len], 100, &mut sink, &mut eth_out);
+        assert_eq!(sink.count, 1);
+        let ap_resp = &sink.frames[0][..sink.lens[0]];
+        let ap_commit = SaeCommit {
+            scalar: ap_resp[32..64].try_into().expect("scalar"),
+            element_x: ap_resp[64..96].try_into().expect("element_x"),
+            element_y: ap_resp[96..128].try_into().expect("element_y"),
+        };
+        legit_sae
+            .process_commit(&ap_commit)
+            .expect("legit process ap commit");
+
+        let slot = ap.find_client_slot(&sta_mac).expect("sta slot");
+        assert_eq!(
+            ap.clients[slot].as_ref().map(|c| c.state),
+            Some(ApClientState::SaeCommitSent)
+        );
+
+        let mut spoof_sae = SaeState::new(pwe);
+        let spoof_commit = spoof_sae
+            .build_commit(&[0x33u8; 32], &[0x44u8; 32])
+            .expect("spoof commit");
+        let spoof_len = build_sae_commit_frame(
+            &mut sae_buf,
+            AP_MAC,
+            sta_mac,
+            AP_MAC,
+            2,
+            0,
+            None,
+            &spoof_commit,
+        )
+        .expect("build spoof commit");
+        sink.clear();
+        ap.handle_rx_mpdu(&sae_buf[..spoof_len], 110, &mut sink, &mut eth_out);
+        assert_eq!(
+            ap.clients[slot].as_ref().map(|c| c.state),
+            Some(ApClientState::SaeCommitSent)
+        );
+        assert!(ap.clients[slot]
+            .as_ref()
+            .is_some_and(|c| c.pending_sae.is_some()));
+
+        let legit_confirm = legit_sae.build_confirm().expect("legit confirm");
+        let mut conf_buf = [0u8; 96];
+        let conf_len =
+            build_sae_confirm_frame(&mut conf_buf, AP_MAC, sta_mac, AP_MAC, 3, &legit_confirm)
+                .expect("build legit confirm");
+        sink.clear();
+        ap.handle_rx_mpdu(&conf_buf[..conf_len], 120, &mut sink, &mut eth_out);
+        assert_eq!(sink.count, 1);
+        assert_eq!(
+            ap.clients[slot].as_ref().map(|c| c.state),
+            Some(ApClientState::Authenticated)
+        );
+        assert!(ap.clients[slot]
+            .as_ref()
+            .is_some_and(|c| c.pending_sae.is_none() && c.sae.is_none()));
     }
 }

@@ -2574,11 +2574,18 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
     /// cleanly (`M-074`).
     // DEVIATION R5-1: File-wide assertion ratio in lmac_mmio.rs is below 2.0 under S-5, and bool drain helper cannot use ? assertions. Approved by Jose Molina on 2026-12-14.
     fn abort_and_drain_tx_slot(&mut self, slot: regs::HwTxSlot) -> bool {
-        let trig_reg = C::REG_MAP.tx_plcp0_trig_slots[slot.index()];
+        self.abort_and_drain_tx_slots(&[slot])
+    }
+
+    // DEVIATION R5-1: File-wide assertion ratio in lmac_mmio.rs is below 2.0 under S-5, and bool drain helper cannot use ? assertions. Approved by Jose Molina on 2026-12-14.
+    fn abort_and_drain_tx_slots(&mut self, slots: &[regs::HwTxSlot]) -> bool {
         crate::phy_bridge::with_mmio_rmw_lock(|| {
-            let r_trig = self.bus.read_reg(trig_reg);
-            self.bus
-                .write_reg(trig_reg, r_trig & !regs::TX_PLCP0_TRIGGER_BITS);
+            for &slot in slots {
+                let trig_reg = C::REG_MAP.tx_plcp0_trig_slots[slot.index()];
+                let r_trig = self.bus.read_reg(trig_reg);
+                self.bus
+                    .write_reg(trig_reg, r_trig & !regs::TX_PLCP0_TRIGGER_BITS);
+            }
             self.bus.mem_barrier();
         });
 
@@ -2617,21 +2624,27 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         }
 
         crate::phy_bridge::with_mmio_rmw_lock(|| {
-            let err_mask = regs::tx_err_slot_mask(slot);
+            let mut err_mask = 0u32;
+            let mut done_mask = 0u32;
+            for &slot in slots {
+                err_mask |= regs::tx_err_slot_mask(slot);
+                done_mask |= regs::tx_done_slot_mask(slot);
+            }
             let r_err_clr = self.bus.read_reg(regs::TX_ERR_CLEAR_REG);
             self.bus
                 .write_reg(regs::TX_ERR_CLEAR_REG, (r_err_clr & 0xF800_F800) | err_mask);
-            self.bus
-                .write_reg(regs::TX_DONE_CLEAR_REG, regs::tx_done_slot_mask(slot));
+            self.bus.write_reg(regs::TX_DONE_CLEAR_REG, done_mask);
             self.bus.mem_barrier();
-            let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(slot);
+            for &slot in slots {
+                let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(slot);
+            }
             let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_timeout();
         });
         drained
     }
 
     fn abort_and_drain_tx(&mut self) -> bool {
-        self.abort_and_drain_tx_slot(regs::HwTxSlot::AcVo)
+        self.abort_and_drain_tx_slots(&regs::HwTxSlot::ALL)
     }
 
     /// Programs WMM EDCA parameters (`AIFSN`, `CWmin`, `timeout`) for `slot`.
@@ -4043,6 +4056,40 @@ mod tests {
         mock_stuck.set_reg(regs::MAC_CLK_RST_REG, regs::MAC_CLK_RST_BIT_TX_ACTIVE);
         let mut hal_stuck = LmacHal::new(mock_stuck);
         assert!(!hal_stuck.try_reclaim_tx_drain());
+
+        // 5. All TX slots have trigger bits and error/done latches cleared.
+        let mut mock_all_slots = MockWifiMmioBus::new();
+        mock_all_slots.set_reg(regs::MAC_CLK_RST_REG, regs::MAC_CLK_RST_BIT_TX_ACTIVE);
+        mock_all_slots.auto_clear_tx_active_on_abort_reset = true;
+        let mut expected_err_mask = 0u32;
+        let mut expected_done_mask = 0u32;
+        for slot in regs::HwTxSlot::ALL {
+            let trig_reg =
+                <crate::Esp32Chip as crate::hal::ChipLmacHal>::REG_MAP.tx_plcp0_trig_slots
+                    [slot.index()];
+            mock_all_slots.set_reg(trig_reg, regs::TX_PLCP0_TRIGGER_BITS);
+            expected_err_mask |= regs::tx_err_slot_mask(slot);
+            expected_done_mask |= regs::tx_done_slot_mask(slot);
+        }
+        let mut hal_all_slots = LmacHal::new(mock_all_slots);
+        assert!(hal_all_slots.try_reclaim_tx_drain());
+        for slot in regs::HwTxSlot::ALL {
+            let trig_reg =
+                <crate::Esp32Chip as crate::hal::ChipLmacHal>::REG_MAP.tx_plcp0_trig_slots
+                    [slot.index()];
+            assert_eq!(
+                hal_all_slots.bus().reg(trig_reg) & regs::TX_PLCP0_TRIGGER_BITS,
+                0
+            );
+        }
+        assert_eq!(
+            hal_all_slots.bus().reg(regs::TX_ERR_CLEAR_REG) & expected_err_mask,
+            expected_err_mask
+        );
+        assert_eq!(
+            hal_all_slots.bus().reg(regs::TX_DONE_CLEAR_REG) & expected_done_mask,
+            expected_done_mask
+        );
     }
 
     #[test]

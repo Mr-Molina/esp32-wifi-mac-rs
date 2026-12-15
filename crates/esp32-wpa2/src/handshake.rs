@@ -361,6 +361,16 @@ impl WpaStaStateMachine {
         self.clear_ephemeral_secrets();
     }
 
+    /// Returns the active 32-byte PMK if one is installed.
+    #[must_use]
+    pub fn pmk(&self) -> Option<&[u8; 32]> {
+        if self.has_pmk {
+            Some(&self.pmk)
+        } else {
+            None
+        }
+    }
+
     /// Installs a freshly derived 32-byte PMK (e.g. from OWE ECDH or SAE).
     pub fn set_pmk(&mut self, pmk: &[u8; 32]) {
         self.pmk = *pmk;
@@ -487,6 +497,8 @@ impl WpaStaStateMachine {
         kck: &[u8; 16],
         kek: &[u8; 16],
         tk: &[u8; 16],
+        gtk: Option<(u8, &[u8])>,
+        igtk: Option<(u16, &[u8])>,
     ) {
         self.clear_ephemeral_secrets();
         self.bssid = target_bssid;
@@ -521,6 +533,22 @@ impl WpaStaStateMachine {
         self.installed_ptk[..16].copy_from_slice(tk);
         self.installed_ptk_len = 16;
         self.ptk_installed = true;
+        if let Some((gtk_idx, gtk_key)) = gtk {
+            if !gtk_key.is_empty() && gtk_key.len() <= self.installed_gtk.len() {
+                self.installed_gtk[..gtk_key.len()].copy_from_slice(gtk_key);
+                self.installed_gtk_len = gtk_key.len();
+                self.installed_gtk_idx = gtk_idx & 0x03;
+                self.gtk_installed = true;
+            }
+        }
+        if let Some((igtk_idx, igtk_key)) = igtk {
+            if igtk_key.len() == 16 || igtk_key.len() == 32 {
+                self.installed_igtk[..igtk_key.len()].copy_from_slice(igtk_key);
+                self.installed_igtk_len = igtk_key.len();
+                self.installed_igtk_idx = igtk_idx;
+                self.igtk_installed = true;
+            }
+        }
         self.snonce_renew = true;
         self.state = HandshakeState::Completed;
     }
@@ -2400,5 +2428,41 @@ mod tests {
                 0xc5, 0x69
             ]
         );
+    }
+
+    #[test]
+    fn test_ft_roam_preserves_krack_gtk_and_igtk_install_state() {
+        let mut sm = WpaStaStateMachine::new();
+        let gtk = [0x66u8; 16];
+        let igtk = [0x77u8; 16];
+        sm.on_ft_roam_completed(
+            [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02],
+            WPA_KEY_MGMT_FT_PSK,
+            None,
+            0x00C0,
+            &[0x11; 16],
+            &[0x22; 16],
+            &[0x33; 16],
+            Some((1, &gtk)),
+            Some((4, &igtk)),
+        );
+        assert!(sm.gtk_installed);
+        assert_eq!(sm.installed_gtk_idx, 1);
+        assert_eq!(&sm.installed_gtk[..16], &gtk);
+        assert!(sm.igtk_installed);
+        assert_eq!(sm.igtk_key_id(), Some(4));
+        assert_eq!(sm.igtk(), Some(&igtk[..]));
+
+        let mut pi = PendingKeyInstall::empty();
+        pi.gtk[..16].copy_from_slice(&gtk);
+        pi.gtk_len = 16;
+        pi.gtk_idx = 1;
+        pi.has_igtk = true;
+        pi.igtk[..16].copy_from_slice(&igtk);
+        pi.igtk_len = 16;
+        pi.igtk_idx = 4;
+        sm.strip_already_installed_group_keys(&mut pi);
+        assert_eq!(pi.gtk_len, 0, "reinstalled FT GTK must be stripped");
+        assert!(!pi.has_igtk, "reinstalled FT IGTK must be stripped");
     }
 }

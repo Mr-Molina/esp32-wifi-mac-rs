@@ -278,7 +278,14 @@ impl EapTtlsClient {
         let mut out = encode_avp(AVP_USER_NAME, None, &self.username)?;
         match self.phase2 {
             TtlsPhase2::Pap => {
-                let mut pw_avp = encode_avp(AVP_USER_PASSWORD, None, &self.password)?;
+                // RFC 5281 Section 11.2.2: User-Password AVP is NUL-padded to a non-empty multiple of 16 octets.
+                let padded_len = self.password.len().max(1).div_ceil(16) * 16;
+                let mut padded_pw = Vec::with_capacity(padded_len);
+                padded_pw.extend_from_slice(&self.password);
+                padded_pw.resize(padded_len, 0);
+                let pw_avp_res = encode_avp(AVP_USER_PASSWORD, None, &padded_pw);
+                zeroize_vec(&mut padded_pw);
+                let mut pw_avp = pw_avp_res?;
                 out.extend_from_slice(&pw_avp);
                 zeroize_vec(&mut pw_avp);
             }
@@ -545,12 +552,7 @@ impl EapTtlsServer {
                     }
                     seen_auth = true;
                     seen_challenge = true;
-                    let trimmed = avp
-                        .data
-                        .iter()
-                        .position(|&b| b == 0)
-                        .map_or(avp.data, |pos| &avp.data[..pos]);
-                    auth_ok = ct_eq(trimmed, &self.expected_pass);
+                    auth_ok = verify_pap_user_password(avp.data, &self.expected_pass);
                     challenge_ok = true;
                 }
                 (None, AVP_CHAP_CHALLENGE) => {
@@ -651,6 +653,18 @@ impl EapTtlsServer {
     }
 }
 
+/// Validate and compare a PAP `AVP_USER_PASSWORD` payload per RFC 5281 Section 11.2.2.
+fn verify_pap_user_password(data: &[u8], expected_pass: &[u8]) -> bool {
+    if data.is_empty() || data.len() % 16 != 0 {
+        return false;
+    }
+    let (trimmed, padding_ok) = match data.iter().position(|&b| b == 0) {
+        Some(pos) => (&data[..pos], data[pos..].iter().all(|&b| b == 0)),
+        None => (data, true),
+    };
+    padding_ok && ct_eq(trimmed, expected_pass)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,5 +705,27 @@ mod tests {
         assert!(!cd.contains("TtlsPass99"));
         assert!(sd.contains("[REDACTED]"));
         assert!(!sd.contains("TtlsPass99"));
+    }
+
+    #[test]
+    fn pap_user_password_validates_rfc5281_padding() {
+        let mut valid_padded = [0u8; 16];
+        valid_padded[..12].copy_from_slice(b"ttlsSecret42");
+        assert!(verify_pap_user_password(&valid_padded, b"ttlsSecret42"));
+
+        let exact_16 = b"0123456789abcdef";
+        assert!(verify_pap_user_password(exact_16, exact_16));
+
+        let all_zeros = [0u8; 16];
+        assert!(verify_pap_user_password(&all_zeros, b""));
+
+        // Non-NUL byte after first NUL must be rejected.
+        let mut dirty_tail = valid_padded;
+        dirty_tail[15] = b'X';
+        assert!(!verify_pap_user_password(&dirty_tail, b"ttlsSecret42"));
+
+        // Empty or non-16-byte-multiple payloads must be rejected.
+        assert!(!verify_pap_user_password(&[], b""));
+        assert!(!verify_pap_user_password(b"ttlsSecret42", b"ttlsSecret42"));
     }
 }

@@ -34,7 +34,9 @@ pub fn force_rf_clock_link() -> usize {
 /// # Safety
 /// `ptr` must be non-null and point to readable memory up to the first `NUL`
 /// byte or `N` bytes, whichever comes first.
+#[cfg(any(test, all(target_arch = "xtensa", feature = "sys-logs")))]
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+// JUSTIFICATION: Reads bounded C-string bytes from raw FFI pointers without unbounded scanning.
 unsafe fn read_bounded_sanitized<const N: usize>(ptr: *const c_char, buf: &mut [u8; N]) -> &str {
     let mut raw = [0u8; N];
     let mut raw_len = 0usize;
@@ -76,6 +78,7 @@ unsafe fn read_bounded_sanitized<const N: usize>(ptr: *const c_char, buf: &mut [
     core::str::from_utf8(&buf[..out_len]).unwrap_or("")
 }
 
+#[cfg(any(test, all(target_arch = "xtensa", feature = "sys-logs")))]
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 fn push_sanitized_str<const N: usize>(s: &str, buf: &mut [u8; N], mut out_len: usize) -> usize {
     for ch in s.chars() {
@@ -96,20 +99,21 @@ fn push_sanitized_str<const N: usize>(s: &str, buf: &mut [u8; N], mut out_len: u
     out_len
 }
 
-/// C ABI radio logging callback invoked by `esp32_rf_clock::printf_compat::rust_syslog`.
+/// Sanitizes `(tag, msg)` C-string pointers into stack buffers and invokes
+/// `emit` unless either pointer is null.
 ///
 /// # Safety
 /// - When non-null, `tag` and `msg` must point to valid, NUL-terminated C
 ///   strings (or readable buffers of at least `MAX_TAG_LEN` / `MAX_MSG_LEN`
 ///   bytes) that remain immutable for the duration of the call.
-/// - Because binary radio blobs (`libphy.a`, `libcoexist.a`, `libbtbb.a`) may
-///   call this symbol from ISR context or radio critical sections, the active
-///   `log` or `defmt` backend must be ISR-safe and non-blocking.
-#[cfg(all(target_arch = "xtensa", feature = "sys-logs"))]
+#[cfg(any(test, all(target_arch = "xtensa", feature = "sys-logs")))]
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
-#[no_mangle]
-unsafe extern "C" fn __esp_wifi_sys_esp32s3_printf_shim(tag: *const c_char, msg: *const c_char) {
-    let _ = core::hint::black_box(force_rf_clock_link());
+// JUSTIFICATION: Host-compiled shim body shared by `__esp_wifi_sys_esp32s3_printf_shim` and unit tests.
+unsafe fn dispatch_printf_shim<F: FnOnce(&str, &str)>(
+    tag: *const c_char,
+    msg: *const c_char,
+    emit: F,
+) {
     if tag.is_null() || msg.is_null() {
         return;
     }
@@ -126,12 +130,38 @@ unsafe extern "C" fn __esp_wifi_sys_esp32s3_printf_shim(tag: *const c_char, msg:
             read_bounded_sanitized(msg, &mut msg_buf),
         )
     };
-    #[cfg(feature = "log")]
-    ::log::info!("{} {}", tag_str, msg_str);
-    #[cfg(all(feature = "defmt", not(feature = "log")))]
-    ::defmt::info!("{} {}", tag_str, msg_str);
-    #[cfg(not(any(feature = "log", feature = "defmt")))]
-    let _ = (tag_str, msg_str);
+    emit(tag_str, msg_str);
+}
+
+/// C ABI radio logging callback invoked by `esp32_rf_clock::printf_compat::rust_syslog`.
+///
+/// # Safety
+/// - When non-null, `tag` and `msg` must point to valid, NUL-terminated C
+///   strings (or readable buffers of at least `MAX_TAG_LEN` / `MAX_MSG_LEN`
+///   bytes) that remain immutable for the duration of the call.
+/// - Because binary radio blobs (`libphy.a`, `libcoexist.a`, `libbtbb.a`) may
+///   call this symbol from ISR context or radio critical sections, the active
+///   `log` or `defmt` backend must be ISR-safe and non-blocking.
+#[cfg(all(target_arch = "xtensa", feature = "sys-logs"))]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+#[no_mangle]
+// JUSTIFICATION: C ABI entrypoint targeted by the weak `__esp_radio_printf`
+// assembly trampoline when `sys-logs` is enabled.
+unsafe extern "C" fn __esp_wifi_sys_esp32s3_printf_shim(tag: *const c_char, msg: *const c_char) {
+    let _ = core::hint::black_box(force_rf_clock_link());
+    // JUSTIFICATION: Delegates C ABI pointer sanitization and log emission to
+    // the host-compiled `dispatch_printf_shim` helper.
+    // SAFETY: Caller upholds the C ABI pointer contract documented above.
+    unsafe {
+        dispatch_printf_shim(tag, msg, |tag_str, msg_str| {
+            #[cfg(feature = "log")]
+            ::log::info!("{} {}", tag_str, msg_str);
+            #[cfg(all(feature = "defmt", not(feature = "log")))]
+            ::defmt::info!("{} {}", tag_str, msg_str);
+            #[cfg(not(any(feature = "log", feature = "defmt")))]
+            let _ = (tag_str, msg_str);
+        });
+    }
 }
 
 /// No-op C ABI radio logging callback used when `sys-logs` is disabled.
@@ -142,6 +172,8 @@ unsafe extern "C" fn __esp_wifi_sys_esp32s3_printf_shim(tag: *const c_char, msg:
 #[cfg(all(target_arch = "xtensa", not(feature = "sys-logs")))]
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 #[no_mangle]
+// JUSTIFICATION: C ABI no-op entrypoint targeted by the weak `__esp_radio_printf`
+// assembly trampoline when `sys-logs` is disabled.
 unsafe extern "C" fn __esp_wifi_sys_esp32s3_printf_shim(_tag: *const c_char, _msg: *const c_char) {
     let _ = core::hint::black_box(force_rf_clock_link());
 }
@@ -211,5 +243,55 @@ mod tests {
         let msg = unsafe { read_bounded_sanitized(raw.as_ptr().cast::<c_char>(), &mut msg_out) };
         assert_eq!(msg.len(), MAX_MSG_LEN);
         assert!(msg.bytes().all(|b| b == b'A'));
+    }
+
+    #[test]
+    fn dispatch_printf_shim_ignores_null_pointers() {
+        let valid = b"ok\0";
+        let mut called = false;
+        // JUSTIFICATION: Exercises null-pointer rejection in `dispatch_printf_shim`.
+        // SAFETY: Non-null pointer is NUL-terminated; null pointers are rejected before dereference.
+        unsafe {
+            dispatch_printf_shim(
+                core::ptr::null(),
+                valid.as_ptr().cast::<c_char>(),
+                |_, _| {
+                    called = true;
+                },
+            );
+            dispatch_printf_shim(
+                valid.as_ptr().cast::<c_char>(),
+                core::ptr::null(),
+                |_, _| {
+                    called = true;
+                },
+            );
+            dispatch_printf_shim(core::ptr::null(), core::ptr::null(), |_, _| {
+                called = true;
+            });
+        }
+        assert!(!called);
+    }
+
+    #[test]
+    fn dispatch_printf_shim_sanitizes_non_utf8_and_oversized_inputs() {
+        let tag: [u8; 8] = [b'w', b'i', 0xff, 0x01, b'f', b'i', 0x7f, 0];
+        let msg = [b'X'; MAX_MSG_LEN + 24];
+        let mut called = false;
+        // JUSTIFICATION: Exercises bounded sanitization of non-UTF-8 and oversized inputs in `dispatch_printf_shim`.
+        // SAFETY: `tag` is NUL-terminated within `MAX_TAG_LEN` and `msg` has more than `MAX_MSG_LEN` readable bytes.
+        unsafe {
+            dispatch_printf_shim(
+                tag.as_ptr().cast::<c_char>(),
+                msg.as_ptr().cast::<c_char>(),
+                |tag_str, msg_str| {
+                    called = true;
+                    assert_eq!(tag_str, "wi??fi?");
+                    assert_eq!(msg_str.len(), MAX_MSG_LEN);
+                    assert!(msg_str.bytes().all(|b| b == b'X'));
+                },
+            );
+        }
+        assert!(called);
     }
 }

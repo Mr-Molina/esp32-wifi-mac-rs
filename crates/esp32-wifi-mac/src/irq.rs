@@ -148,8 +148,25 @@ impl AtomicWakerSlot {
         }
 
         // Either a concurrent `wake()`, `reset()`, or prior deferred wake
-        // arrived while we held `STATE_REGISTERING`. Extract the waker under
-        // our exclusive lock before clearing `state` back to `STATE_WAITING`.
+        // arrived while we held `STATE_REGISTERING`. If flash cache is disabled
+        // and no reset is pending, keep the registered waker in `self.slot` and
+        // mark `deferred_wake` so `drain_deferred_wake()` can wake it later.
+        if FLASH_CACHE_DISABLED.load(Ordering::Acquire)
+            && (self.state.load(Ordering::Acquire) & STATE_RESET_PENDING) == 0
+        {
+            if deferred || (self.state.load(Ordering::Acquire) & STATE_WAKING) != 0 {
+                self.deferred_wake.store(true, Ordering::Release);
+            }
+            let final_state = self.state.swap(STATE_WAITING, Ordering::AcqRel);
+            drop(replaced);
+            if (final_state & STATE_RESET_PENDING) != 0 {
+                self.reset();
+            }
+            return;
+        }
+
+        // Extract the waker under our exclusive lock before clearing `state`
+        // back to `STATE_WAITING`.
         // JUSTIFICATION: `STATE_REGISTERING` is still set, so `slot` remains exclusive.
         // SAFETY: No other thread accesses `slot` until `STATE_REGISTERING` clears.
         let pending_waker = unsafe { (*self.slot.get()).take() };
@@ -1344,6 +1361,56 @@ mod tests {
         set_flash_cache_disabled(true);
         slot.wake();
         assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+        set_flash_cache_disabled(false);
+        slot.drain_deferred_wake();
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_atomic_waker_slot_register_keeps_waker_when_flash_cache_disabled() {
+        use core::task::{RawWaker, RawWakerVTable};
+
+        struct HookCtx<'a> {
+            slot: &'a AtomicWakerSlot,
+            wakes: &'a AtomicUsize,
+        }
+
+        unsafe fn hook_clone(data: *const ()) -> RawWaker {
+            // SAFETY: `data` points to a live `HookCtx` for the test duration.
+            let ctx = unsafe { &*(data as *const HookCtx<'_>) };
+            ctx.slot.state.fetch_or(STATE_WAKING, Ordering::AcqRel);
+            set_flash_cache_disabled(true);
+            RawWaker::new(data, &HOOK_VTABLE)
+        }
+        unsafe fn hook_wake(data: *const ()) {
+            // SAFETY: `data` points to a live `HookCtx` for the test duration.
+            let ctx = unsafe { &*(data as *const HookCtx<'_>) };
+            ctx.wakes.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe fn hook_wake_by_ref(data: *const ()) {
+            // SAFETY: `data` points to a live `HookCtx` for the test duration.
+            unsafe { hook_wake(data) };
+        }
+        unsafe fn hook_drop(_: *const ()) {}
+
+        static HOOK_VTABLE: RawWakerVTable =
+            RawWakerVTable::new(hook_clone, hook_wake, hook_wake_by_ref, hook_drop);
+
+        let slot = AtomicWakerSlot::new();
+        let wakes = AtomicUsize::new(0);
+        let ctx = HookCtx {
+            slot: &slot,
+            wakes: &wakes,
+        };
+        // SAFETY: `ctx` outlives `waker` and `slot`, and `HOOK_VTABLE` functions match `HookCtx`.
+        let waker =
+            unsafe { Waker::from_raw(RawWaker::new((&raw const ctx).cast::<()>(), &HOOK_VTABLE)) };
+
+        slot.register(&waker);
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        assert!(slot.deferred_wake.load(Ordering::Acquire));
+        assert_eq!(slot.state.load(Ordering::Acquire), STATE_WAITING);
 
         set_flash_cache_disabled(false);
         slot.drain_deferred_wake();

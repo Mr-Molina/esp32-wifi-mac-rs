@@ -525,13 +525,18 @@ pub fn wapi_derive_bk_psk(psk: &[u8]) -> [u8; 16] {
     bk
 }
 
-#[derive(Clone, Copy)]
 struct PendingWapiUnicast {
     sta_challenge: [u8; 32],
     ap_challenge: [u8; 32],
     usk: WapiKeyPair,
     mak: [u8; 16],
     mck: [u8; 16],
+}
+
+impl Drop for PendingWapiUnicast {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 impl PendingWapiUnicast {
@@ -802,7 +807,10 @@ impl WapiStaStateMachine {
                 ) {
                     return Err(WapiError::InvalidState);
                 }
-                let pending = self.pending_unicast.ok_or(WapiError::InvalidState)?;
+                let pending = self
+                    .pending_unicast
+                    .as_ref()
+                    .ok_or(WapiError::InvalidState)?;
                 // Body: flags(1)+bkid(16)+usk_id(1)+addid(12)+sta_nonce(32)+[wie]+mic(20)
                 if body.len() < 82 {
                     return Err(WapiError::InvalidLength);
@@ -902,6 +910,9 @@ impl WapiStaStateMachine {
                 };
                 self.next_seq();
                 self.last_key_ann_id = iv;
+                if let Some(ref mut old_msk) = self.msk {
+                    old_msk.zeroize();
+                }
                 self.msk = Some(WapiKeyPair {
                     enc_key: mek,
                     mic_key: mck_key,
