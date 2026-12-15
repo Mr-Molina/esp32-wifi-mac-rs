@@ -16,8 +16,8 @@ use esp32_wpa2::crypto::ccm::{
 };
 use esp32_wpa2::crypto::hash::ct_eq;
 use esp32_wpa2::ie::{
-    parse_owe_dh_ie, parse_wpa_or_rsn_ie, RSNXE_CAPA_SAE_H2E, WPA_CIPHER_CCMP,
-    WPA_CIPHER_GCMP_256, WPA_KEY_MGMT_FT_PSK, WPA_KEY_MGMT_FT_SAE, WPA_KEY_MGMT_IEEE8021X,
+    parse_owe_dh_ie, parse_wpa_or_rsn_ie, RSNXE_CAPA_SAE_H2E, WPA_CIPHER_CCMP, WPA_CIPHER_GCMP_256,
+    WPA_KEY_MGMT_FT_PSK, WPA_KEY_MGMT_FT_SAE, WPA_KEY_MGMT_IEEE8021X,
     WPA_KEY_MGMT_IEEE8021X_SHA256, WPA_KEY_MGMT_IEEE8021X_SUITE_B_192, WPA_KEY_MGMT_OWE,
     WPA_KEY_MGMT_PSK, WPA_KEY_MGMT_PSK_SHA256, WPA_KEY_MGMT_SAE, WPA_KEY_MGMT_SAE_PK,
 };
@@ -651,8 +651,8 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
         if let Some(wie) = wpa_ie {
             if let Ok(data) = parse_wpa_or_rsn_ie(wie) {
                 has_ccmp = (data.pairwise_cipher & WPA_CIPHER_CCMP) != 0
-                || ((data.pairwise_cipher & WPA_CIPHER_GCMP_256) != 0
-                    && (data.key_mgmt & WPA_KEY_MGMT_IEEE8021X_SUITE_B_192) != 0);
+                    || ((data.pairwise_cipher & WPA_CIPHER_GCMP_256) != 0
+                        && (data.key_mgmt & WPA_KEY_MGMT_IEEE8021X_SUITE_B_192) != 0);
                 has_psk = (data.key_mgmt & WPA_KEY_MGMT_PSK) != 0;
             } else {
                 wpa_ie = None;
@@ -5007,10 +5007,7 @@ mod tests {
         );
 
         let addba_resp = [3, 1, 0x09, 0x00, 0x00, 0x0C, 0x02, 0x08, 0x00];
-        assert_eq!(
-            parse_addba_resp_body(&addba_resp),
-            Ok((0x09, 0, 0x020C, 8))
-        );
+        assert_eq!(parse_addba_resp_body(&addba_resp), Ok((0x09, 0, 0x020C, 8)));
         assert_eq!(
             parse_addba_resp_body(&addba_resp[..8]),
             Err(FrameError::MalformedHeader)

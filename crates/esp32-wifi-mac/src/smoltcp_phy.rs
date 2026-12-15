@@ -2687,7 +2687,10 @@ mod tests {
         let driver = unsafe { driver_pin.as_mut().get_unchecked_mut() };
 
         // Must fail before init.
-        assert_eq!(driver.enter_ap_mode(cfg.clone()), Err(DriverError::NotInitialized));
+        assert_eq!(
+            driver.enter_ap_mode(cfg.clone()),
+            Err(DriverError::NotInitialized)
+        );
 
         let _ = driver_pin
             .as_mut()
@@ -2729,15 +2732,9 @@ mod tests {
             .tx_slot()
             .try_buffer_slice()
             .expect("tx slot reclaimed");
-        assert_eq!(
-            &buf[..beacon_len],
-            &expected_beacon[..beacon_len]
-        );
-        let beacon = crate::frames_80211::parse_beacon_or_probe_resp(
-            &buf[..beacon_len],
-            -35,
-        )
-        .expect("valid beacon in shared tx_slot");
+        assert_eq!(&buf[..beacon_len], &expected_beacon[..beacon_len]);
+        let beacon = crate::frames_80211::parse_beacon_or_probe_resp(&buf[..beacon_len], -35)
+            .expect("valid beacon in shared tx_slot");
         assert_eq!(beacon.bssid, ap_mac);
         assert_eq!(beacon.ssid, b"KlipperCam-Setup-D4EC");
         assert_eq!(beacon.channel, Some(6));
@@ -3473,9 +3470,7 @@ mod tests {
 
         let mut snonce = [0u8; 32];
         snonce.copy_from_slice(
-            &drv.tx_slot()
-                .try_buffer_slice()
-                .expect("tx slot reclaimed")[32 + 17..32 + 49],
+            &drv.tx_slot().try_buffer_slice().expect("tx slot reclaimed")[32 + 17..32 + 49],
         );
         let ptk = esp32_wpa2::kdf::wpa_pmk_to_ptk(
             &pmk,
@@ -3998,9 +3993,7 @@ mod tests {
 
         let mut snonce = [0u8; 32];
         snonce.copy_from_slice(
-            &drv.tx_slot()
-                .try_buffer_slice()
-                .expect("tx slot reclaimed")[32 + 17..32 + 49],
+            &drv.tx_slot().try_buffer_slice().expect("tx slot reclaimed")[32 + 17..32 + 49],
         );
         let ptk = esp32_wpa2::kdf::wpa_pmk_to_ptk(
             &pmk,
@@ -4160,10 +4153,8 @@ mod tests {
         // Verify TX slot holds the encrypted Group Key M2 EAPOL response (Key Info = 0x0302).
         let tx_frame_len = drv.tx_slot().desc().payload_len() as usize;
         assert!(tx_frame_len > 4);
-        let tx_mpdu = &drv
-            .tx_slot()
-            .try_buffer_slice()
-            .expect("tx slot reclaimed")[..tx_frame_len - 4];
+        let tx_mpdu =
+            &drv.tx_slot().try_buffer_slice().expect("tx slot reclaimed")[..tx_frame_len - 4];
         let mut gm2_plain = [0u8; 256];
         let (gm2_pt_len, _, _) =
             esp32_wpa2::crypto::ccm::ccmp_decrypt_mpdu(&ptk.tk, tx_mpdu, &mut gm2_plain)
@@ -4344,9 +4335,7 @@ mod tests {
 
         let mut snonce = [0u8; 32];
         snonce.copy_from_slice(
-            &drv.tx_slot()
-                .try_buffer_slice()
-                .expect("tx slot reclaimed")[32 + 17..32 + 49],
+            &drv.tx_slot().try_buffer_slice().expect("tx slot reclaimed")[32 + 17..32 + 49],
         );
         let ptk = esp32_wpa2::kdf::wpa_pmk_to_ptk(
             &pmk,
@@ -4425,10 +4414,8 @@ mod tests {
         assert!(!drv.tx_slot().is_in_flight());
         let tx_frame_len = usize::from(drv.tx_slot().desc().payload_len());
         assert_eq!(tx_frame_len, 26 + 8 + 8 + 1500 + 8 + 4);
-        let tx_mpdu = &drv
-            .tx_slot()
-            .try_buffer_slice()
-            .expect("tx slot reclaimed")[..tx_frame_len - 4];
+        let tx_mpdu =
+            &drv.tx_slot().try_buffer_slice().expect("tx slot reclaimed")[..tx_frame_len - 4];
         let mut plain = [0u8; 1600];
         let (pt_len, _, _) =
             esp32_wpa2::crypto::ccm::ccmp_decrypt_mpdu(&ptk.tk, tx_mpdu, &mut plain)
@@ -4590,9 +4577,7 @@ mod tests {
 
         let mut snonce = [0u8; 32];
         snonce.copy_from_slice(
-            &drv.tx_slot()
-                .try_buffer_slice()
-                .expect("tx slot reclaimed")[32 + 17..32 + 49],
+            &drv.tx_slot().try_buffer_slice().expect("tx slot reclaimed")[32 + 17..32 + 49],
         );
         let ptk = esp32_wpa2::kdf::wpa_pmk_to_ptk(
             &pmk,
@@ -4949,10 +4934,8 @@ mod tests {
 
         // Verify retried MPDU in tx_slot retains valid CCMP MIC.
         let tx_frame_len = usize::from(drv.tx_slot().desc().payload_len());
-        let tx_mpdu = &drv
-            .tx_slot()
-            .try_buffer_slice()
-            .expect("tx slot reclaimed")[..tx_frame_len - 4];
+        let tx_mpdu =
+            &drv.tx_slot().try_buffer_slice().expect("tx slot reclaimed")[..tx_frame_len - 4];
         let mut plain = [0u8; 128];
         let (pt_len, _, _) = esp32_wpa2::crypto::ccm::ccmp_decrypt_mpdu(&tk, tx_mpdu, &mut plain)
             .expect("Rate6m retry MPDU keeps valid CCMP MIC");
@@ -5062,10 +5045,7 @@ mod tests {
             u32::from(WifiPhyRate::Rate11mS.hw_code())
         );
         assert_eq!(
-            drv.tx_slot()
-                .try_buffer_slice()
-                .expect("tx slot reclaimed")[1]
-                & 0x08,
+            drv.tx_slot().try_buffer_slice().expect("tx slot reclaimed")[1] & 0x08,
             0x08
         );
     }

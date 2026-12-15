@@ -1909,8 +1909,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             Some(mac) => {
                 let low = u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]);
                 let high_cur = self.bus.read_reg(C::REG_MAP.sta_mac_high_reg(slot));
-                let high =
-                    (high_cur & 0xFFFF_0000) | u32::from(mac[4]) | (u32::from(mac[5]) << 8);
+                let high = (high_cur & 0xFFFF_0000) | u32::from(mac[4]) | (u32::from(mac[5]) << 8);
                 self.bus.write_reg(C::REG_MAP.sta_mac_low_reg(slot), low);
                 self.bus.write_reg(C::REG_MAP.sta_mac_high_reg(slot), high);
                 self.bus
@@ -4148,9 +4147,8 @@ mod tests {
         let mut expected_err_mask = 0u32;
         let mut expected_done_mask = 0u32;
         for slot in regs::HwTxSlot::ALL {
-            let trig_reg =
-                <crate::Esp32Chip as crate::hal::ChipLmacHal>::REG_MAP.tx_plcp0_trig_slots
-                    [slot.index()];
+            let trig_reg = <crate::Esp32Chip as crate::hal::ChipLmacHal>::REG_MAP
+                .tx_plcp0_trig_slots[slot.index()];
             mock_all_slots.set_reg(trig_reg, regs::TX_PLCP0_TRIGGER_BITS);
             expected_err_mask |= regs::tx_err_slot_mask(slot);
             expected_done_mask |= regs::tx_done_slot_mask(slot);
@@ -4158,9 +4156,8 @@ mod tests {
         let mut hal_all_slots = LmacHal::new(mock_all_slots);
         assert!(hal_all_slots.try_reclaim_tx_drain());
         for slot in regs::HwTxSlot::ALL {
-            let trig_reg =
-                <crate::Esp32Chip as crate::hal::ChipLmacHal>::REG_MAP.tx_plcp0_trig_slots
-                    [slot.index()];
+            let trig_reg = <crate::Esp32Chip as crate::hal::ChipLmacHal>::REG_MAP
+                .tx_plcp0_trig_slots[slot.index()];
             assert_eq!(
                 hal_all_slots.bus().reg(trig_reg) & regs::TX_PLCP0_TRIGGER_BITS,
                 0
@@ -5059,7 +5056,8 @@ mod tests {
         )
         .expect("espnow frame");
 
-        let res = hal.send_raw_80211_frame(&mut slot, &frame[..len], WifiPhyRate::Rate6m, false, 1000);
+        let res =
+            hal.send_raw_80211_frame(&mut slot, &frame[..len], WifiPhyRate::Rate6m, false, 1000);
         assert_eq!(res, Err(LmacError::TxDrainFailed));
         assert!(!slot.is_in_flight());
         assert_eq!(

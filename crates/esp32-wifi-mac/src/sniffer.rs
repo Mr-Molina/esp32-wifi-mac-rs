@@ -273,7 +273,8 @@ mod tests {
         bus.auto_tx_done = true;
         bus.set_reg(regs::MAC_CTRL_REG_3C04, 0xFF);
         let mut ctrl = core::pin::pin!(WifiController::new(bus));
-        let _ = ctrl.as_mut()
+        let _ = ctrl
+            .as_mut()
             .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
             .expect("init_pinned");
         // SAFETY: `ctrl` is pinned for the remainder of this test and never moved.
@@ -328,7 +329,8 @@ mod tests {
         bus.auto_tx_done = true;
         bus.set_reg(regs::MAC_CTRL_REG_3C04, 0xFF);
         let mut ctrl = core::pin::pin!(WifiController::new(bus));
-        let _ = ctrl.as_mut()
+        let _ = ctrl
+            .as_mut()
             .init_pinned(Some([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE]))
             .expect("init_pinned");
         // SAFETY: `ctrl` is pinned for the remainder of this test and never moved.
@@ -383,7 +385,8 @@ mod tests {
         bus.auto_tx_done = true;
         bus.set_reg(regs::MAC_CTRL_REG_3C04, 0xFF);
         let mut ctrl = core::pin::pin!(WifiController::new(bus));
-        let _ = ctrl.as_mut()
+        let _ = ctrl
+            .as_mut()
             .init_pinned(Some([0x02, 0x10, 0x20, 0x30, 0x40, 0x50]))
             .expect("init_pinned");
         // SAFETY: `ctrl` is pinned for the remainder of this test and never moved.

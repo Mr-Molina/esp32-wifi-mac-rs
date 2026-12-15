@@ -929,13 +929,7 @@ impl WpaStaStateMachine {
                 return Err(HandshakeError::BadParam);
             }
             let tptk_verified = self.tptk_set
-                && verify_mic(
-                    frame,
-                    kver,
-                    self.key_mgmt,
-                    self.tptk.kck_slice(),
-                    rx_mic,
-                )?;
+                && verify_mic(frame, kver, self.key_mgmt, self.tptk.kck_slice(), rx_mic)?;
             let ptk_verified = !tptk_verified
                 && self.ptk_set
                 && verify_mic(frame, kver, self.key_mgmt, self.ptk.kck_slice(), rx_mic)?;
@@ -1220,12 +1214,7 @@ impl Default for WpaStaStateMachine {
     }
 }
 
-fn sha384_prf(
-    key: &[u8],
-    label: &[u8],
-    data: &[u8],
-    buf: &mut [u8],
-) -> Result<(), HandshakeError> {
+fn sha384_prf(key: &[u8], label: &[u8], data: &[u8], buf: &mut [u8]) -> Result<(), HandshakeError> {
     let buf_bits = buf
         .len()
         .checked_mul(8)
@@ -1377,7 +1366,13 @@ fn verify_mic(
     z.0[..f.len()].copy_from_slice(f);
     z.0[81..81 + mic_len].fill(0);
     let mut expected = ZeroizeBuf::<24>::new();
-    let _ = compute_mic(kv, key_mgmt, kck, &z.0[..f.len()], &mut expected.0[..mic_len])?;
+    let _ = compute_mic(
+        kv,
+        key_mgmt,
+        kck,
+        &z.0[..f.len()],
+        &mut expected.0[..mic_len],
+    )?;
     Ok(ct_eq(&expected.0[..mic_len], rx))
 }
 
@@ -1502,7 +1497,8 @@ impl Aes256DecKey {
     fn new(key: &[u8; 32]) -> Self {
         let mut rk = [0u32; 60];
         for i in 0..8 {
-            rk[i] = u32::from_be_bytes([key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]]);
+            rk[i] =
+                u32::from_be_bytes([key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]]);
         }
         for i in 8..60 {
             let mut t = rk[i - 1];
@@ -1554,7 +1550,8 @@ impl Aes256DecKey {
             for c in 0..4 {
                 let idx = c * 4;
                 let (s0, s1, s2, s3) = (s[idx], s[idx + 1], s[idx + 2], s[idx + 3]);
-                s[idx] = gf256_mul(s0, 14) ^ gf256_mul(s1, 11) ^ gf256_mul(s2, 13) ^ gf256_mul(s3, 9);
+                s[idx] =
+                    gf256_mul(s0, 14) ^ gf256_mul(s1, 11) ^ gf256_mul(s2, 13) ^ gf256_mul(s3, 9);
                 s[idx + 1] =
                     gf256_mul(s0, 9) ^ gf256_mul(s1, 14) ^ gf256_mul(s2, 11) ^ gf256_mul(s3, 13);
                 s[idx + 2] =
@@ -1879,20 +1876,21 @@ mod tests {
 
     fn setup_sm() -> WpaStaStateMachine {
         let mut sm = WpaStaStateMachine::new();
-        let _ = sm.start_connect(
-            STA,
-            BSSID,
-            b"test_ssid",
-            test_passphrase(),
-            &AP_RSN_CCMP_IE,
-            WPA_PROTO_RSN,
-            WPA_CIPHER_CCMP,
-            WPA_CIPHER_CCMP,
-            WPA_KEY_MGMT_PSK,
-            0,
-            0,
-        )
-        .expect("start_connect should succeed");
+        let _ = sm
+            .start_connect(
+                STA,
+                BSSID,
+                b"test_ssid",
+                test_passphrase(),
+                &AP_RSN_CCMP_IE,
+                WPA_PROTO_RSN,
+                WPA_CIPHER_CCMP,
+                WPA_CIPHER_CCMP,
+                WPA_KEY_MGMT_PSK,
+                0,
+                0,
+            )
+            .expect("start_connect should succeed");
         sm
     }
 
@@ -1970,15 +1968,7 @@ mod tests {
         let kek16: &[u8; 16] = ptk.kek[..16].try_into().expect("16B KEK");
         let kck16: &[u8; 16] = ptk.kck[..16].try_into().expect("16B KCK");
         aes_wrap(kek16, &plain, &mut wrapped).expect("aes_wrap GM1");
-        make_frame_with_kd(
-            2,
-            0x1382,
-            rep,
-            [0u8; 32],
-            [0u8; 16],
-            &wrapped,
-            Some(kck16),
-        )
+        make_frame_with_kd(2, 0x1382, rep, [0u8; 32], [0u8; 16], &wrapped, Some(kck16))
     }
 
     #[test]
@@ -2052,7 +2042,8 @@ mod tests {
             &[],
             None,
         );
-        let _ = sm.on_rx_eapol(&BSSID, &m1[..m1_len], &[0x22u8; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &m1[..m1_len], &[0x22u8; 32])
             .expect("M1");
         let gtk1 = [0xAAu8; 16];
         let ptk_copy = sm.tptk.clone();
@@ -2064,7 +2055,8 @@ mod tests {
             1,
             &ptk_copy,
         );
-        let _ = sm.on_rx_eapol(&BSSID, &m3[..m3_len], &[0x33u8; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &m3[..m3_len], &[0x33u8; 32])
             .expect("M3");
         let tx = sm.on_eapol_tx_complete(false);
         assert!(matches!(tx, TxDoneAction::InstallAndComplete(_)));
@@ -2133,7 +2125,8 @@ mod tests {
         // Spoofed M1 with max replay counter [0xFF; 8] must NOT poison replay_counter.
         let (spoof_m1, spoof_len) =
             make_frame_with_kd(2, 0x008a, [0xFF; 8], [0x55; 32], [0; 16], &[], None);
-        let _ = sm.on_rx_eapol(&BSSID, &spoof_m1[..spoof_len], &[0x22; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &spoof_m1[..spoof_len], &[0x22; 32])
             .expect("M1 processed");
         assert!(!sm.replay_set);
 
@@ -2148,7 +2141,8 @@ mod tests {
             &[],
             None,
         );
-        let _ = sm.on_rx_eapol(&BSSID, &m1[..m1_len], &[0x22; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &m1[..m1_len], &[0x22; 32])
             .expect("legit M1 after spoof");
         let ptk_copy = sm.tptk.clone();
         let (m3, m3_len) = make_rsn_m3(
@@ -2159,7 +2153,8 @@ mod tests {
             1,
             &ptk_copy,
         );
-        let _ = sm.on_rx_eapol(&BSSID, &m3[..m3_len], &[0x33; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &m3[..m3_len], &[0x33; 32])
             .expect("legit M3");
         let _ = sm.on_eapol_tx_complete(false);
         assert_eq!(sm.state, HandshakeState::Completed);
@@ -2167,7 +2162,8 @@ mod tests {
         // Spoofed M1 in Completed must NOT downgrade state or poison replay.
         let (spoof2, spoof2_len) =
             make_frame_with_kd(2, 0x008a, [0xFF; 8], [0x66; 32], [0; 16], &[], None);
-        let _ = sm.on_rx_eapol(&BSSID, &spoof2[..spoof2_len], &[0x88; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &spoof2[..spoof2_len], &[0x88; 32])
             .expect("M1 in completed");
         assert_eq!(sm.state, HandshakeState::Completed);
         assert!(!sm.in_4way_handshake());
@@ -2180,7 +2176,8 @@ mod tests {
         let an = [0x11u8; 32];
         let (m1, m1_len) =
             make_frame_with_kd(2, 0x008a, [0, 0, 0, 0, 0, 0, 0, 5], an, [0; 16], &[], None);
-        let _ = sm.on_rx_eapol(&BSSID, &m1[..m1_len], &[0x22u8; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &m1[..m1_len], &[0x22u8; 32])
             .expect("M1");
         let ptk_copy = sm.tptk.clone();
         let (m3, m3_len) = make_rsn_m3(
@@ -2191,7 +2188,8 @@ mod tests {
             1,
             &ptk_copy,
         );
-        let _ = sm.on_rx_eapol(&BSSID, &m3[..m3_len], &[0x33u8; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &m3[..m3_len], &[0x33u8; 32])
             .expect("M3");
         let (old, old_len) =
             make_frame_with_kd(2, 0x008a, [0, 0, 0, 0, 0, 0, 0, 5], an, [0; 16], &[], None);
@@ -2258,7 +2256,8 @@ mod tests {
         // Legit M1 then plaintext RSN M3 (missing enc/sec) must be rejected.
         let (m1, m1_len) =
             make_frame_with_kd(2, 0x008a, [0, 0, 0, 0, 0, 0, 0, 1], an, [0; 16], &[], None);
-        let _ = sm.on_rx_eapol(&BSSID, &m1[..m1_len], &[0x22; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &m1[..m1_len], &[0x22; 32])
             .expect("M1");
         let tptk_kck16: [u8; 16] = sm.tptk.kck[..16].try_into().expect("16B KCK");
         let (plain_m3, pm3_len) = make_frame_with_kd(
@@ -2282,7 +2281,8 @@ mod tests {
         let an1 = [0x11u8; 32];
         let (m1, m1_len) =
             make_frame_with_kd(2, 0x008a, [0, 0, 0, 0, 0, 0, 0, 1], an1, [0; 16], &[], None);
-        let _ = sm.on_rx_eapol(&BSSID, &m1[..m1_len], &[0x22; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &m1[..m1_len], &[0x22; 32])
             .expect("M1");
         let real_ptk = sm.tptk.clone();
         let (m3_1, m3_1_len) = make_rsn_m3(
@@ -2293,7 +2293,8 @@ mod tests {
             1,
             &real_ptk,
         );
-        let _ = sm.on_rx_eapol(&BSSID, &m3_1[..m3_1_len], &[0x33; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &m3_1[..m3_1_len], &[0x33; 32])
             .expect("M3 #1");
         // M4 TX fails -> state transitions back to FourWayM1Done, tptk is not yet committed to ptk.
         assert_eq!(sm.on_eapol_tx_complete(true), TxDoneAction::TxFailed);
@@ -2310,7 +2311,8 @@ mod tests {
             1,
             &real_ptk,
         );
-        let _ = sm.on_rx_eapol(&BSSID, &m3_2[..m3_2_len], &[0x55; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &m3_2[..m3_2_len], &[0x55; 32])
             .expect("retransmitted M3 verified via self.tptk");
         let tx = sm.on_eapol_tx_complete(false);
         assert_eq!(sm.ptk, real_ptk);
@@ -2326,7 +2328,8 @@ mod tests {
         let an1 = [0x11u8; 32];
         let (m1_1, m1_1_len) =
             make_frame_with_kd(2, 0x008a, [0, 0, 0, 0, 0, 0, 0, 1], an1, [0; 16], &[], None);
-        let _ = sm.on_rx_eapol(&BSSID, &m1_1[..m1_1_len], &[0x22; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &m1_1[..m1_1_len], &[0x22; 32])
             .expect("initial M1");
         let old_ptk = sm.tptk.clone();
         let (m3_1, m3_1_len) = make_rsn_m3(
@@ -2337,7 +2340,8 @@ mod tests {
             1,
             &old_ptk,
         );
-        let _ = sm.on_rx_eapol(&BSSID, &m3_1[..m3_1_len], &[0x33; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &m3_1[..m3_1_len], &[0x33; 32])
             .expect("initial M3");
         assert!(matches!(
             sm.on_eapol_tx_complete(false),
@@ -2350,7 +2354,8 @@ mod tests {
         let an2 = [0x44u8; 32];
         let (m1_2, m1_2_len) =
             make_frame_with_kd(2, 0x008a, [0, 0, 0, 0, 0, 0, 0, 3], an2, [0; 16], &[], None);
-        let _ = sm.on_rx_eapol(&BSSID, &m1_2[..m1_2_len], &[0x55; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &m1_2[..m1_2_len], &[0x55; 32])
             .expect("rekey M1");
         let new_ptk = sm.tptk.clone();
         assert_ne!(new_ptk, old_ptk);
@@ -2363,7 +2368,8 @@ mod tests {
             2,
             &new_ptk,
         );
-        let _ = sm.on_rx_eapol(&BSSID, &m3_2[..m3_2_len], &[0x55; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &m3_2[..m3_2_len], &[0x55; 32])
             .expect("rekey M3");
         // Old PTK must still be preserved until M4 TX succeeds.
         assert_eq!(sm.ptk, old_ptk);
@@ -2382,7 +2388,8 @@ mod tests {
             2,
             &new_ptk,
         );
-        let _ = sm.on_rx_eapol(&BSSID, &m3_3[..m3_3_len], &[0x55; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &m3_3[..m3_3_len], &[0x55; 32])
             .expect("rekey M3 retry");
         assert!(matches!(
             sm.on_eapol_tx_complete(false),
@@ -2405,20 +2412,21 @@ mod tests {
         )
         .expect("gen WPA IE");
         let mut sm = WpaStaStateMachine::new();
-        let _ = sm.start_connect(
-            STA,
-            BSSID,
-            b"test_ssid",
-            test_passphrase(),
-            &wpa_ie[..wpa_len],
-            WPA_PROTO_WPA,
-            WPA_CIPHER_TKIP,
-            WPA_CIPHER_TKIP,
-            WPA_KEY_MGMT_PSK,
-            0,
-            0,
-        )
-        .expect("WPA1 start_connect");
+        let _ = sm
+            .start_connect(
+                STA,
+                BSSID,
+                b"test_ssid",
+                test_passphrase(),
+                &wpa_ie[..wpa_len],
+                WPA_PROTO_WPA,
+                WPA_CIPHER_TKIP,
+                WPA_CIPHER_TKIP,
+                WPA_KEY_MGMT_PSK,
+                0,
+                0,
+            )
+            .expect("WPA1 start_connect");
 
         let anonce = [0x11u8; 32];
         // WPA1 M1 (d_type=254, kver=1, pair=1, ack=1)
@@ -2431,7 +2439,8 @@ mod tests {
             &[],
             None,
         );
-        let _ = sm.on_rx_eapol(&BSSID, &m1[..m1_len], &[0x22; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &m1[..m1_len], &[0x22; 32])
             .expect("WPA1 M1");
         let ptk_copy = sm.tptk.clone();
 
@@ -2446,7 +2455,8 @@ mod tests {
             &wpa_ie[..wpa_len],
             Some(&ptk_kck16),
         );
-        let _ = sm.on_rx_eapol(&BSSID, &m3[..m3_len], &[0x33; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &m3[..m3_len], &[0x33; 32])
             .expect("WPA1 M3");
         let _ = sm.on_eapol_tx_complete(false);
         assert_eq!(sm.state, HandshakeState::Completed);
@@ -2473,7 +2483,8 @@ mod tests {
             &enc_gtk,
             Some(&ptk_kck16),
         );
-        let _ = sm.on_rx_eapol(&BSSID, &gm1[..gm1_len], &[0; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &gm1[..gm1_len], &[0; 32])
             .expect("WPA1 GM1");
         let tx = sm.on_eapol_tx_complete(false);
         match tx {
@@ -2495,7 +2506,8 @@ mod tests {
         let an = [0x11u8; 32];
         let (m1, m1_len) =
             make_frame_with_kd(2, 0x008a, [0, 0, 0, 0, 0, 0, 0, 1], an, [0; 16], &[], None);
-        let _ = sm.on_rx_eapol(&BSSID, &m1[..m1_len], &[0x22u8; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &m1[..m1_len], &[0x22u8; 32])
             .expect("M1 rx should succeed");
         let (mut m3, m3_len) = make_rsn_m3(
             [0, 0, 0, 0, 0, 0, 0, 2],
@@ -2519,7 +2531,8 @@ mod tests {
         let an = [0x11u8; 32];
         let (m1, m1_len) =
             make_frame_with_kd(2, 0x008a, [0, 0, 0, 0, 0, 0, 0, 1], an, [0; 16], &[], None);
-        let _ = sm.on_rx_eapol(&BSSID, &m1[..m1_len], &[0x22u8; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &m1[..m1_len], &[0x22u8; 32])
             .expect("M1 rx should succeed");
         let (m3, m3_len) = make_rsn_m3(
             [0, 0, 0, 0, 0, 0, 0, 2],
@@ -2529,7 +2542,8 @@ mod tests {
             1,
             &sm.tptk,
         );
-        let _ = sm.on_rx_eapol(&BSSID, &m3[..m3_len], &[0x33u8; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &m3[..m3_len], &[0x33u8; 32])
             .expect("M3 rx should succeed");
         assert_eq!(sm.on_eapol_tx_complete(true), TxDoneAction::TxFailed);
         assert!(sm.pending_install.is_none());
@@ -2543,7 +2557,8 @@ mod tests {
         let an = [0x11u8; 32];
         let (m1, m1_len) =
             make_frame_with_kd(2, 0x008a, [0, 0, 0, 0, 0, 0, 0, 1], an, [0; 16], &[], None);
-        let _ = sm.on_rx_eapol(&BSSID, &m1[..m1_len], &[0x22u8; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &m1[..m1_len], &[0x22u8; 32])
             .expect("M1 rx should succeed");
         let ptk_copy = sm.tptk.clone();
         let (m3, m3_len) = make_rsn_m3(
@@ -2554,7 +2569,8 @@ mod tests {
             1,
             &ptk_copy,
         );
-        let _ = sm.on_rx_eapol(&BSSID, &m3[..m3_len], &[0x33u8; 32])
+        let _ = sm
+            .on_rx_eapol(&BSSID, &m3[..m3_len], &[0x33u8; 32])
             .expect("M3 rx should succeed");
         let _ = sm.on_eapol_tx_complete(false);
         let (gm1, gm1_len) = make_rsn_gm1([0, 0, 0, 0, 0, 0, 0, 3], &[0x22; 16], 2, &ptk_copy);
@@ -2917,19 +2933,20 @@ mod tests {
             0x1e, 0x0f, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
             0xcc, 0xdd, 0xee, 0xff,
         ];
-        let _ = sm.start_connect_with_pmk(
-            spa,
-            aa,
-            Some(&pmk2),
-            &ap_ie[..ap_ie_len],
-            WPA_PROTO_RSN,
-            WPA_CIPHER_CCMP,
-            WPA_CIPHER_CCMP,
-            WPA_KEY_MGMT_PSK,
-            WPA_CIPHER_AES_128_CMAC,
-            0x00C0, // MFPR | MFPC
-        )
-        .expect("start connect akm2 mfpr");
+        let _ = sm
+            .start_connect_with_pmk(
+                spa,
+                aa,
+                Some(&pmk2),
+                &ap_ie[..ap_ie_len],
+                WPA_PROTO_RSN,
+                WPA_CIPHER_CCMP,
+                WPA_CIPHER_CCMP,
+                WPA_KEY_MGMT_PSK,
+                WPA_CIPHER_AES_128_CMAC,
+                0x00C0, // MFPR | MFPC
+            )
+            .expect("start connect akm2 mfpr");
         assert!(sm.pmf_active());
         assert!(!sm.uses_sha256_kdf(), "AKM 2 must not force SHA-256 KDF");
         assert_eq!(sm.expected_kver(), Ok(2));

@@ -155,7 +155,10 @@ fn wrap_fromds_ccmp(
 
     let mut out = [0u8; 256];
     let len_res = ccmp_encrypt_mpdu(key, key_id, pn, &hdr, &llc[..pt_len], &mut out);
-    assert!(len_res.is_ok(), "AP CCMP encrypt should succeed: {len_res:?}");
+    assert!(
+        len_res.is_ok(),
+        "AP CCMP encrypt should succeed: {len_res:?}"
+    );
     let len = len_res.unwrap_or(0);
     (out, len)
 }
@@ -665,17 +668,18 @@ fn softap_setup_mode_grants_wifi_pta_coex_across_entry_scan_and_exit() {
     let mut discovered =
         [esp32_wifi_mac::DiscoveredNetwork::empty(); esp32_wifi_mac::MAX_DISCOVERED_NETWORKS];
     let mut clock_ms = 1_000u64;
-    let _ = ctrl.scan_nearby_networks(
-        5,
-        || {
-            clock_ms += 6;
-            clock_ms
-        },
-        || {},
-        b"KlipperCam-Setup-D4EC",
-        &mut discovered,
-    )
-    .expect("scan while SoftAP active");
+    let _ = ctrl
+        .scan_nearby_networks(
+            5,
+            || {
+                clock_ms += 6;
+                clock_ms
+            },
+            || {},
+            b"KlipperCam-Setup-D4EC",
+            &mut discovered,
+        )
+        .expect("scan while SoftAP active");
 
     assert_eq!(
         ctrl.coex().state(),

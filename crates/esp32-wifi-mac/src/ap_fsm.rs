@@ -683,7 +683,7 @@ impl Drop for ApMacCore {
         zeroize_bytes(&mut self.sae_anticlog_secret);
         zeroize_bytes(&mut self.config.passphrase);
         self.gtk_cipher = InstalledCipherKey::new(&[0u8; 16]);
-        zeroize_bytes(&mut self.igtk.key);
+        self.igtk.zeroize();
         for slot in &mut self.clients {
             *slot = None;
         }
@@ -3377,19 +3377,9 @@ impl ApMacCore {
                 zeroize_bytes(&mut kek);
                 return;
             }
-            kd_plain[kd_len] = 0xDD;
-            kd_plain[kd_len + 1] = 28;
-            kd_plain[kd_len + 2..kd_len + 6].copy_from_slice(&[0x00, 0x0F, 0xAC, 0x09]);
-            kd_plain[kd_len + 6..kd_len + 8].copy_from_slice(&self.igtk.key_id.to_le_bytes());
-            let ipn = self.igtk.last_ipn;
-            kd_plain[kd_len + 8] = (ipn & 0xFF) as u8;
-            kd_plain[kd_len + 9] = ((ipn >> 8) & 0xFF) as u8;
-            kd_plain[kd_len + 10] = ((ipn >> 16) & 0xFF) as u8;
-            kd_plain[kd_len + 11] = ((ipn >> 24) & 0xFF) as u8;
-            kd_plain[kd_len + 12] = ((ipn >> 32) & 0xFF) as u8;
-            kd_plain[kd_len + 13] = ((ipn >> 40) & 0xFF) as u8;
-            kd_plain[kd_len + 14..kd_len + 30].copy_from_slice(&self.igtk.key[..16]);
-            kd_len += 30;
+            if let Ok(kde_len) = self.igtk.write_kde(&mut kd_plain[kd_len..]) {
+                kd_len += kde_len;
+            }
         }
         if !kd_len.is_multiple_of(8) {
             kd_plain[kd_len] = 0xDD;
@@ -3605,16 +3595,13 @@ impl ApMacCore {
             seq,
         )?;
         let fc = [out[0], out[1]];
-        let mut temp_igtk = self.igtk.clone();
-        temp_igtk.last_ipn = ipn;
-        let new_body_len = temp_igtk
-            .append_mmie(
-                fc,
-                BROADCAST_MAC,
-                self.config.ap_mac,
-                self.config.ap_mac,
+        let new_body_len = self
+            .igtk
+            .append_mmie_with_ipn(
+                (fc, BROADCAST_MAC, self.config.ap_mac, self.config.ap_mac),
                 &mut out[24..],
                 len - 24,
+                ipn,
             )
             .map_err(|_| FrameError::BufferTooSmall)?;
         Ok(24 + new_body_len)
@@ -4100,13 +4087,19 @@ mod tests {
 
         let mut bad_ch = cfg.clone();
         bad_ch.channel = 0;
-        assert_eq!(ApMacCore::new(bad_ch.clone()).err(), Some(ApError::InvalidConfig));
+        assert_eq!(
+            ApMacCore::new(bad_ch.clone()).err(),
+            Some(ApError::InvalidConfig)
+        );
         bad_ch.channel = 12;
         assert_eq!(ApMacCore::new(bad_ch).err(), Some(ApError::InvalidConfig));
 
         let mut bad_ssid = cfg;
         bad_ssid.ssid_len = 0;
-        assert_eq!(ApMacCore::new(bad_ssid.clone()).err(), Some(ApError::InvalidConfig));
+        assert_eq!(
+            ApMacCore::new(bad_ssid.clone()).err(),
+            Some(ApError::InvalidConfig)
+        );
         bad_ssid.ssid_len = 33;
         assert_eq!(ApMacCore::new(bad_ssid).err(), Some(ApError::InvalidConfig));
     }
@@ -5575,9 +5568,8 @@ mod tests {
         let build_hdr = |pm_sleep: bool, protected: bool, seq_num: u16| -> [u8; 24] {
             let mut hdr = [0u8; 24];
             hdr[0] = 0x08;
-            hdr[1] = 0x01
-                | if pm_sleep { 0x10 } else { 0x00 }
-                | if protected { 0x40 } else { 0x00 };
+            hdr[1] =
+                0x01 | if pm_sleep { 0x10 } else { 0x00 } | if protected { 0x40 } else { 0x00 };
             hdr[4..10].copy_from_slice(&AP_MAC);
             hdr[10..16].copy_from_slice(&sta);
             hdr[16..22].copy_from_slice(&AP_MAC);
@@ -5669,8 +5661,13 @@ mod tests {
 
     #[test]
     fn idle_client_expiration_clears_hw_ccmp_slot() {
-        let mut ap = ApMacCore::new(ApConfig::new_wpa2(AP_MAC, b"test-ssid", b"test-passphrase", 1))
-            .expect("ap");
+        let mut ap = ApMacCore::new(ApConfig::new_wpa2(
+            AP_MAC,
+            b"test-ssid",
+            b"test-passphrase",
+            1,
+        ))
+        .expect("ap");
         let mut sink = RecordingSink::new();
         let sta = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01];
 
@@ -5747,8 +5744,13 @@ mod tests {
 
     #[test]
     fn rotate_gtk_commits_rekey_state_after_gm1_build() {
-        let mut ap = ApMacCore::new(ApConfig::new_wpa2(AP_MAC, b"test-ssid", b"test-passphrase", 1))
-            .expect("ap");
+        let mut ap = ApMacCore::new(ApConfig::new_wpa2(
+            AP_MAC,
+            b"test-ssid",
+            b"test-passphrase",
+            1,
+        ))
+        .expect("ap");
         let mut sink = RecordingSink::new();
         let sta_auth = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x61];
         let sta_unauth = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x62];
@@ -5781,8 +5783,13 @@ mod tests {
 
     #[test]
     fn initiate_tx_ba_masks_tid_and_commits_only_after_send() {
-        let mut ap = ApMacCore::new(ApConfig::new_wpa2(AP_MAC, b"test-ssid", b"test-passphrase", 1))
-            .expect("ap");
+        let mut ap = ApMacCore::new(ApConfig::new_wpa2(
+            AP_MAC,
+            b"test-ssid",
+            b"test-passphrase",
+            1,
+        ))
+        .expect("ap");
         let mut ok_sink = RecordingSink::new();
         let sta = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x71];
         let _ = ap.install_authorized_client_for_test(sta, [0x22u8; 16], &mut ok_sink);
@@ -5810,8 +5817,13 @@ mod tests {
 
     #[test]
     fn buffer_eth_if_ps_propagates_queue_full_and_oversized_errors() {
-        let mut ap = ApMacCore::new(ApConfig::new_wpa2(AP_MAC, b"test-ssid", b"test-passphrase", 1))
-            .expect("ap");
+        let mut ap = ApMacCore::new(ApConfig::new_wpa2(
+            AP_MAC,
+            b"test-ssid",
+            b"test-passphrase",
+            1,
+        ))
+        .expect("ap");
         let mut sink = RecordingSink::new();
         let sta = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x81];
         let _ = ap.install_authorized_client_for_test(sta, [0x33u8; 16], &mut sink);
@@ -5908,9 +5920,8 @@ mod tests {
 
         let peer_owe = OweState::generate(&[0x44u8; 32]).expect("peer owe");
         let mut owe_dh_ie = [0u8; 40];
-        let owe_dh_len =
-            build_owe_dh_ie(SAE_GROUP_P256, peer_owe.public_key_x(), &mut owe_dh_ie)
-                .expect("owe dh ie");
+        let owe_dh_len = build_owe_dh_ie(SAE_GROUP_P256, peer_owe.public_key_x(), &mut owe_dh_ie)
+            .expect("owe dh ie");
         let mut assoc = [0u8; 160];
         let assoc_len = build_assoc_req(
             &mut assoc,
@@ -5924,7 +5935,10 @@ mod tests {
         .expect("assoc without rsn");
         sink.clear();
         let _ = owe_ap.handle_rx_mpdu(&assoc[..assoc_len], 110, &mut sink, &mut eth_out);
-        assert_eq!(sink.count, 0, "OWE AssocReq without RSN IE must be rejected");
+        assert_eq!(
+            sink.count, 0,
+            "OWE AssocReq without RSN IE must be rejected"
+        );
         assert_eq!(owe_ap.associated_client_count(), 0);
 
         // 2. WPA2-PSK with PmfConfig::Required: AssocReq omitting RSN IE must be dropped.
@@ -6039,9 +6053,9 @@ mod tests {
 
         let invalid_macs = [
             [0x01, 0x11, 0x22, 0x33, 0x44, 0x55], // multicast
-            [0xFF; 6],                             // broadcast (multicast bit set)
-            [0x00; 6],                             // all-zero
-            AP_MAC,                                // AP's own MAC
+            [0xFF; 6],                            // broadcast (multicast bit set)
+            [0x00; 6],                            // all-zero
+            AP_MAC,                               // AP's own MAC
         ];
 
         let mut frame = [0u8; 200];
@@ -6066,17 +6080,9 @@ mod tests {
         }
 
         // Valid unicast STA MAC still triggers the SAE anti-clogging challenge when enabled.
-        let valid_len = build_sae_commit_frame(
-            &mut frame,
-            AP_MAC,
-            valid_sta,
-            AP_MAC,
-            20,
-            0,
-            None,
-            &commit,
-        )
-        .expect("build valid sae commit");
+        let valid_len =
+            build_sae_commit_frame(&mut frame, AP_MAC, valid_sta, AP_MAC, 20, 0, None, &commit)
+                .expect("build valid sae commit");
         sink.clear();
         let _ = ap.handle_rx_mpdu(&frame[..valid_len], 200, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);

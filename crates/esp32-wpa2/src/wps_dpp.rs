@@ -1854,7 +1854,10 @@ impl DppConfigurator {
         if !self.authenticated {
             return Err(DppError::InvalidState);
         }
-        let next_ctr = self.config_ctr.checked_add(1).ok_or(DppError::InvalidState)?;
+        let next_ctr = self
+            .config_ctr
+            .checked_add(1)
+            .ok_or(DppError::InvalidState)?;
         if req.len() < 16 || !ct_eq(&req[..16], &self.r_nonce) {
             return Err(DppError::InvalidFrame);
         }

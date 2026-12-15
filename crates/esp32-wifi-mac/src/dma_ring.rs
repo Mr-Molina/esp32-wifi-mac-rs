@@ -1525,7 +1525,10 @@ impl<const BUF_LEN: usize> WifiTxSlot<BUF_LEN> {
     /// keeping `self` `'static`).
     // JUSTIFICATION: Hardware TX DMA requires stable physical descriptor and
     // buffer addresses until hardware TX DMA completes or is halted.
-    pub unsafe fn tx_prepare_pinned(self: Pin<&mut Self>, mpdu: &[u8]) -> Result<u32, DmaRingError> {
+    pub unsafe fn tx_prepare_pinned(
+        self: Pin<&mut Self>,
+        mpdu: &[u8],
+    ) -> Result<u32, DmaRingError> {
         // JUSTIFICATION: `tx_prepare` writes payload and arms descriptor
         // in-place; `self: Pin<&mut Self>` enforces address stability.
         // SAFETY: `tx_prepare` never relocates `self`.
@@ -3182,9 +3185,8 @@ mod tests {
             assert!(ring.is_slot_ready(slot));
             // JUSTIFICATION: Stack-pinned local ring for unit test.
             // SAFETY: `ring` is not moved while prepared.
-            let head_addr =
-                unsafe { ring.prepare_chained(slot, &[0x08; 24], &[0x5A; 16]) }
-                    .expect("prepare_chained");
+            let head_addr = unsafe { ring.prepare_chained(slot, &[0x08; 24], &[0x5A; 16]) }
+                .expect("prepare_chained");
             let (addr0, addr1) = ring.slot_desc_addrs(slot);
             assert_ne!(addr0, 0);
             assert_ne!(addr1, 0);

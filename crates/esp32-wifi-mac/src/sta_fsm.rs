@@ -259,8 +259,7 @@ impl StaAuthThreshold {
         let has_sae = (akm_mask & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE)) != 0;
         let has_owe = (akm_mask & WPA_KEY_MGMT_OWE) != 0;
         let has_suite_b = (akm_mask & WPA_KEY_MGMT_IEEE8021X_SUITE_B_192) != 0;
-        let has_eap =
-            (akm_mask & (WPA_KEY_MGMT_IEEE8021X | WPA_KEY_MGMT_IEEE8021X_SHA256)) != 0;
+        let has_eap = (akm_mask & (WPA_KEY_MGMT_IEEE8021X | WPA_KEY_MGMT_IEEE8021X_SHA256)) != 0;
         match self {
             Self::Open => has_ccmp && (has_psk || has_sae || has_owe),
             Self::Wep | Self::WpaTkip => has_ccmp && (has_psk || has_sae),
@@ -2286,8 +2285,7 @@ impl StaMacCore {
         out_mpdu: &mut [u8],
     ) -> Result<usize, StaError> {
         let mut plain_mpdu = [0u8; 1600];
-        let plain_len =
-            eth_to_80211_data_tid(&mut plain_mpdu, eth_frame, bssid, seq, tid, None)?;
+        let plain_len = eth_to_80211_data_tid(&mut plain_mpdu, eth_frame, bssid, seq, tid, None)?;
         let is_qos = ((plain_mpdu[0] >> 4) & 0x0F) == 0x08;
         let hdr_len = if is_qos { 26 } else { 24 };
         if plain_len < hdr_len + 8 {
@@ -2324,7 +2322,13 @@ impl StaMacCore {
             let usk = self.wapi_usk.as_ref().ok_or(StaError::NotConnected)?;
             let eth_frame = self.tx_buf.get(..eth_len).ok_or(StaError::BufferTooSmall)?;
             let tid = classify_eth_wmm_tid(eth_frame);
-            return Self::encode_wapi_eth_mpdu_into(usk, (bssid, pn, seq), tid, eth_frame, out_mpdu);
+            return Self::encode_wapi_eth_mpdu_into(
+                usk,
+                (bssid, pn, seq),
+                tid,
+                eth_frame,
+                out_mpdu,
+            );
         }
         if self.active_key_mgmt != WPA_KEY_MGMT_NONE && !self.has_ptk() {
             return Err(StaError::NotConnected);
@@ -3812,39 +3816,38 @@ impl StaMacCore {
                         && self.has_ptk()
                     {
                         let mut plain = [0u8; 512];
-                            let dec_res = if let Some(ref tk) = self.ptk_gcmp256 {
-                                gcmp_decrypt_mpdu(tk, raw_mpdu, &mut plain)
-                                    .map(|(plen, pn, _kid)| (plen, pn))
-                                    .map_err(|_| FrameError::InvalidCrcOrMic)
-                            } else if let Some(ref ptk) = self.ptk {
-                                decrypt_protected_mgmt_ccmp(ptk.as_bytes(), raw_mpdu, &mut plain)
-                            } else {
-                                Err(FrameError::MissingKey)
-                            };
-                            let res = match dec_res {
-                                Ok((plen, pn)) if pn > self.mgmt_rx_pn => {
-                                    self.mgmt_rx_pn = pn;
-                                    let body = &plain[..plen];
-                                    if let Some((SA_QUERY_ACTION_REQ, tx_id)) = parse_sa_query(body)
-                                    {
-                                        if let Some(cand) = self.selected_candidate {
-                                            self.send_protected_sa_query_resp(
-                                                cand.bssid, tx_id, now_ms, sink,
-                                            )
-                                        } else {
-                                            Ok(())
-                                        }
-                                    } else {
-                                        self.handle_connected_action_body(
-                                            parsed.addr2,
-                                            body,
-                                            now_ms,
-                                            sink,
+                        let dec_res = if let Some(ref tk) = self.ptk_gcmp256 {
+                            gcmp_decrypt_mpdu(tk, raw_mpdu, &mut plain)
+                                .map(|(plen, pn, _kid)| (plen, pn))
+                                .map_err(|_| FrameError::InvalidCrcOrMic)
+                        } else if let Some(ref ptk) = self.ptk {
+                            decrypt_protected_mgmt_ccmp(ptk.as_bytes(), raw_mpdu, &mut plain)
+                        } else {
+                            Err(FrameError::MissingKey)
+                        };
+                        let res = match dec_res {
+                            Ok((plen, pn)) if pn > self.mgmt_rx_pn => {
+                                self.mgmt_rx_pn = pn;
+                                let body = &plain[..plen];
+                                if let Some((SA_QUERY_ACTION_REQ, tx_id)) = parse_sa_query(body) {
+                                    if let Some(cand) = self.selected_candidate {
+                                        self.send_protected_sa_query_resp(
+                                            cand.bssid, tx_id, now_ms, sink,
                                         )
+                                    } else {
+                                        Ok(())
                                     }
+                                } else {
+                                    self.handle_connected_action_body(
+                                        parsed.addr2,
+                                        body,
+                                        now_ms,
+                                        sink,
+                                    )
                                 }
-                                _ => Ok(()),
-                            };
+                            }
+                            _ => Ok(()),
+                        };
                         volatile_zeroize(&mut plain);
                         res?;
                     }
@@ -3854,12 +3857,7 @@ impl StaMacCore {
                     // Drop unprotected Robust Management Action frames and Public Action
                     // frames with a Protected Dual when PMF is active.
                 } else {
-                    self.handle_connected_action_body(
-                        parsed.addr2,
-                        parsed.payload,
-                        now_ms,
-                        sink,
-                    )?;
+                    self.handle_connected_action_body(parsed.addr2, parsed.payload, now_ms, sink)?;
                 }
             }
             _ => {}
@@ -3956,8 +3954,7 @@ impl StaMacCore {
                 && data.group_cipher == WPA_CIPHER_GCMP_256
                 && data.mgmt_group_cipher == WPA_CIPHER_AES_GMAC_256
         } else {
-            (data.pairwise_cipher & WPA_CIPHER_CCMP) != 0
-                && data.group_cipher == WPA_CIPHER_CCMP
+            (data.pairwise_cipher & WPA_CIPHER_CCMP) != 0 && data.group_cipher == WPA_CIPHER_CCMP
         };
         if !cipher_ok
             || (data.key_mgmt
@@ -4407,7 +4404,9 @@ impl StaMacCore {
         now_ms: u64,
         sink: &mut dyn StaTxSink,
     ) -> Result<(), StaError> {
-        if (addr1[0] & 0x01) != 0 || addr1 != self.sta_mac || self.active_key_mgmt != WPA_KEY_MGMT_WAPI
+        if (addr1[0] & 0x01) != 0
+            || addr1 != self.sta_mac
+            || self.active_key_mgmt != WPA_KEY_MGMT_WAPI
         {
             return Err(StaError::Frame(FrameError::UnencryptedPayloadRejected));
         }
@@ -4960,12 +4959,13 @@ impl StaMacCore {
                             None => false,
                         };
                         if !same_ptk {
-                            let install_res =
-                                if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
-                                    sink.on_install_ccmp_key(STA_PTK_KEY_SLOT, 0, bssid, &tk)
-                                } else {
-                                    Ok(())
-                                };
+                            let install_res = if let Some(bssid) =
+                                self.selected_candidate.as_ref().map(|c| c.bssid)
+                            {
+                                sink.on_install_ccmp_key(STA_PTK_KEY_SLOT, 0, bssid, &tk)
+                            } else {
+                                Ok(())
+                            };
                             if let Err(err) = install_res {
                                 volatile_zeroize(&mut tk);
                                 // Secondary disconnect cleanup failure must not mask the primary key install error.
@@ -5017,12 +5017,13 @@ impl StaMacCore {
                             None => false,
                         };
                         if !same_gtk {
-                            let install_res =
-                                if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
-                                    sink.on_install_ccmp_key(gtk_slot, gtk_kid, bssid, &gtk_key)
-                                } else {
-                                    Ok(())
-                                };
+                            let install_res = if let Some(bssid) =
+                                self.selected_candidate.as_ref().map(|c| c.bssid)
+                            {
+                                sink.on_install_ccmp_key(gtk_slot, gtk_kid, bssid, &gtk_key)
+                            } else {
+                                Ok(())
+                            };
                             if let Err(err) = install_res {
                                 volatile_zeroize(&mut gtk_key);
                                 // Secondary disconnect cleanup failure must not mask the primary key install error.
@@ -5056,9 +5057,7 @@ impl StaMacCore {
                         (BipCipher::Cmac128, 16usize)
                     };
                     let same_igtk = self.igtk.as_ref().is_some_and(|existing| {
-                        existing.key_id == install.igtk_idx
-                            && usize::from(existing.key_len) == igtk_len
-                            && ct_eq(&existing.key[..igtk_len], &install.igtk[..igtk_len])
+                        existing.matches_key(install.igtk_idx, &install.igtk[..igtk_len])
                     });
                     if !same_igtk {
                         let ipn = (install.igtk_pn[0] as u64)
@@ -5289,10 +5288,7 @@ impl StaMacCore {
             return (WPA_CIPHER_AES_GMAC_256, PmfConfig::Required.rsn_caps());
         }
         let eff = if (akm
-            & (WPA_KEY_MGMT_SAE
-                | WPA_KEY_MGMT_FT_SAE
-                | WPA_KEY_MGMT_OWE
-                | WPA_KEY_MGMT_SAE_PK))
+            & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE | WPA_KEY_MGMT_OWE | WPA_KEY_MGMT_SAE_PK))
             != 0
         {
             PmfConfig::Required
@@ -5433,11 +5429,10 @@ impl StaMacCore {
             if let Some(cand) = self.selected_candidate {
                 if addr2 == cand.bssid {
                     let tid = ((tid_param_set >> 2) & 0x0F) as u8;
-                    let req_win =
-                        ((tid_param_set >> 6) & 0x03FF).clamp(1, STA_BA_WIN as u16) as u8;
+                    let req_win = ((tid_param_set >> 6) & 0x03FF).clamp(1, STA_BA_WIN as u16) as u8;
                     let seq = self.next_seq();
-                    let can_accept_tid = cand.ht_capable
-                        && (!self.rx_ba.is_active() || self.rx_ba.tid() == tid);
+                    let can_accept_tid =
+                        cand.ht_capable && (!self.rx_ba.is_active() || self.rx_ba.tid() == tid);
                     let mut accepted_ba = false;
                     let len = if can_accept_tid
                         && sink
@@ -5830,21 +5825,8 @@ const fn is_robust_mgmt_action_category(category: Option<u8>) -> bool {
     matches!(
         category,
         Some(
-            0 | 1
-                | 2
-                | 3
-                | 5
-                | 6
-                | ACTION_CAT_SA_QUERY
-                | 9
-                | 10
-                | 13
-                | 14
-                | 18
-                | 19
-                | 23..=26
-                | 31
-                | 126
+            0 | 1 | 2 | 3 | 5 | 6 | ACTION_CAT_SA_QUERY | 9 | 10 | 13 | 14 | 18 | 19 | 23
+                ..=26 | 31 | 126
         )
     )
 }
@@ -6443,7 +6425,8 @@ mod tests {
         )
         .expect("rsn ie");
         let hex_psk = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let _ = fsm.wpa
+        let _ = fsm
+            .wpa
             .start_connect(
                 sta_mac,
                 bssid,
@@ -8391,7 +8374,10 @@ mod tests {
         fsm.active_key_mgmt = WPA_KEY_MGMT_FT_PSK;
         fsm.ft_mdid = Some(([0x12, 0x34], 0x01));
         assert_eq!(fsm.set_ft_r0kh_id(b""), Err(StaError::InvalidConfig));
-        assert_eq!(fsm.set_ft_r0kh_id(&[0x41u8; 49]), Err(StaError::InvalidConfig));
+        assert_eq!(
+            fsm.set_ft_r0kh_id(&[0x41u8; 49]),
+            Err(StaError::InvalidConfig)
+        );
         assert!(!fsm.ft_ctx.has_r0);
     }
 
@@ -8685,8 +8671,7 @@ mod tests {
 
         // 1. Protected ADDBA Request (pn = 1) is decrypted and accepted.
         let addba_req = [3, 0, 1, 0x02, 0x04, 0x00, 0x00, 0x10, 0x00];
-        let len =
-            build_protected_action_mpdu(sta_mac, bssid, bssid, &ptk, 1, &addba_req, &mut buf);
+        let len = build_protected_action_mpdu(sta_mac, bssid, bssid, &ptk, 1, &addba_req, &mut buf);
         fsm.handle_rx_mpdu(&buf[..len], -45, 2_000, &mut sink, |_| {})
             .expect("protected addba req");
         assert!(fsm.rx_ba.is_active());
@@ -8736,15 +8721,8 @@ mod tests {
 
         // 7. Protected Dual Extended CSA (Cat 9, Act 4, pn = 6) is decrypted and accepted.
         let prot_ext_csa = [9, 4, 1, 81, 11, 2];
-        let len = build_protected_action_mpdu(
-            sta_mac,
-            bssid,
-            bssid,
-            &ptk,
-            6,
-            &prot_ext_csa,
-            &mut buf,
-        );
+        let len =
+            build_protected_action_mpdu(sta_mac, bssid, bssid, &ptk, 6, &prot_ext_csa, &mut buf);
         fsm.handle_rx_mpdu(&buf[..len], -45, 2_600, &mut sink, |_| {})
             .expect("protected ext csa");
         assert_eq!(fsm.pending_ap_csa, Some((11, 2)));
@@ -8799,15 +8777,8 @@ mod tests {
         //    and produces a CCMP-encrypted ADDBA Response.
         let mut large_addba_req = [0u8; 160];
         large_addba_req[..9].copy_from_slice(&[3, 0, 7, 0x02, 0x04, 0x00, 0x00, 0x10, 0x00]);
-        let len = build_protected_action_mpdu(
-            sta_mac,
-            bssid,
-            bssid,
-            &ptk,
-            1,
-            &large_addba_req,
-            &mut buf,
-        );
+        let len =
+            build_protected_action_mpdu(sta_mac, bssid, bssid, &ptk, 1, &large_addba_req, &mut buf);
         fsm.handle_rx_mpdu(&buf[..len], -45, 3_000, &mut sink, |_| {})
             .expect("large protected addba req");
         assert!(fsm.rx_ba.is_active());
@@ -9014,8 +8985,13 @@ mod tests {
         conf_body[30..62].copy_from_slice(&sta_nonce);
         let conf_mic = hmac_sha256_vector(mak, &[&conf_body[..62]]);
         conf_body[62..82].copy_from_slice(&conf_mic[..20]);
-        let conf_len = build_wai_packet(WaiSubtype::UnicastKeyNegConfirm, 2, &conf_body, &mut wai_pkt)
-            .expect("build conf");
+        let conf_len = build_wai_packet(
+            WaiSubtype::UnicastKeyNegConfirm,
+            2,
+            &conf_body,
+            &mut wai_pkt,
+        )
+        .expect("build conf");
         let len = build_ap_to_sta_data(
             sta_mac,
             bssid,
@@ -9030,14 +9006,8 @@ mod tests {
         let usk = fsm.wapi_unicast_key().expect("usk installed");
 
         // 4. Unencrypted Ethernet data must be rejected under WAPI.
-        let unenc_len = build_ap_to_sta_data(
-            sta_mac,
-            bssid,
-            bssid,
-            [0x08, 0x00],
-            b"plaintext",
-            &mut mpdu,
-        );
+        let unenc_len =
+            build_ap_to_sta_data(sta_mac, bssid, bssid, [0x08, 0x00], b"plaintext", &mut mpdu);
         assert_eq!(
             fsm.handle_rx_mpdu(&mpdu[..unenc_len], -45, 1_400, &mut sink, |_| {}),
             Err(StaError::Frame(FrameError::UnencryptedPayloadRejected))
@@ -9174,13 +9144,8 @@ mod tests {
 
         // 9. encode_wapi_eth_mpdu_into error zeroizes out_mpdu.
         let mut small_out = [0u8; 44];
-        let err = StaMacCore::encode_wapi_eth_mpdu_into(
-            &usk,
-            (bssid, 2, 1),
-            0,
-            &eth_tx,
-            &mut small_out,
-        );
+        let err =
+            StaMacCore::encode_wapi_eth_mpdu_into(&usk, (bssid, 2, 1), 0, &eth_tx, &mut small_out);
         assert!(err.is_err());
         assert!(small_out.iter().all(|&b| b == 0));
 
@@ -9234,7 +9199,8 @@ mod tests {
         fsm.set_wapi_psk(b"new-wapi-psk", bssid);
         assert!(fsm.wapi_usk.is_none());
         assert!(fsm.wapi_msk.is_none());
-        fsm.start_wps(WpsMode::Pbc, &[0x66; 32]).expect("restart wps");
+        fsm.start_wps(WpsMode::Pbc, &[0x66; 32])
+            .expect("restart wps");
         assert!(fsm.wps_credential.is_none());
         fsm.set_dpp_enrollee(DppEnrollee::new(&[0x33; 32], &[0x44; 32]).expect("dpp2"));
         assert!(fsm.dpp_config.is_none());
@@ -9463,9 +9429,9 @@ mod tests {
         assert_eq!(fsm.ptk_gcmp256, Some([0x5Au8; 32]));
         assert_eq!(fsm.gtk_gcmp256[1], Some([0x6Bu8; 32]));
         let igtk = fsm.igtk.as_ref().expect("BIP-GMAC-256 IGTK installed");
-        assert_eq!(igtk.cipher, BipCipher::Gmac256);
-        assert_eq!(igtk.key_len, 32);
-        assert_eq!(igtk.key, [0x7Cu8; 32]);
+        assert_eq!(igtk.cipher(), BipCipher::Gmac256);
+        assert_eq!(igtk.key_len(), 32);
+        assert!(igtk.matches_key(4, &[0x7Cu8; 32]));
 
         // Verify on_rx_mpdu decrypts FromDS=1 GCMP-256 frame into caller's eth_out buffer.
         let mut ap_hdr = [0u8; 24];
@@ -9479,9 +9445,8 @@ mod tests {
         ap_plain[6..8].copy_from_slice(&[0x08, 0x00]);
         ap_plain[8..26].copy_from_slice(&[0xCDu8; 18]);
         let mut rx_mpdu = [0u8; 128];
-        let rx_len =
-            gcmp_encrypt_mpdu(&[0x5Au8; 32], 0, 1, &ap_hdr, &ap_plain, &mut rx_mpdu)
-                .expect("encrypt AP->STA GCMP-256");
+        let rx_len = gcmp_encrypt_mpdu(&[0x5Au8; 32], 0, 1, &ap_hdr, &ap_plain, &mut rx_mpdu)
+            .expect("encrypt AP->STA GCMP-256");
         let mut eth_out = [0u8; 128];
         let mut eth_len = 0usize;
         fsm.handle_rx_mpdu(&rx_mpdu[..rx_len], -45, 150, &mut sink, |eth| {
@@ -9579,7 +9544,8 @@ mod tests {
             ..EMPTY_CANDIDATE
         };
         fsm.insert_scan_candidate(cand_h2e);
-        fsm.finish_scan_sweep(100, &mut sink).expect("start H2E SAE");
+        fsm.finish_scan_sweep(100, &mut sink)
+            .expect("start H2E SAE");
         assert_eq!(fsm.state(), StaState::SaeCommitWait);
 
         let mut commit_frame = [0u8; 256];
@@ -9625,7 +9591,8 @@ mod tests {
         };
         fsm.candidate_count = 0;
         fsm.insert_scan_candidate(cand_hp);
-        fsm.finish_scan_sweep(200, &mut sink).expect("start H&P SAE");
+        fsm.finish_scan_sweep(200, &mut sink)
+            .expect("start H&P SAE");
         assert_eq!(fsm.state(), StaState::SaeCommitWait);
 
         let bad_h2e_len = build_sae_commit_frame(
@@ -10027,7 +9994,11 @@ mod tests {
             disable_rx_ba_calls: 0,
         };
         let err = fsm
-            .handle_tx_done_action(TxDoneAction::InstallAndComplete(install.clone()), 5_000, &mut sink)
+            .handle_tx_done_action(
+                TxDoneAction::InstallAndComplete(install.clone()),
+                5_000,
+                &mut sink,
+            )
             .expect_err("PTK hardware key install failure must propagate");
         assert!(matches!(err, StaError::BufferTooSmall));
         assert_eq!(fsm.state(), StaState::Disconnected);
@@ -10132,15 +10103,23 @@ mod tests {
 
         let mut sink = CountingKeyInstallSink { install_calls: 0 };
         fsm.mgmt_rx_pn = 42;
-        fsm.handle_tx_done_action(TxDoneAction::InstallAndComplete(install.clone()), 1_000, &mut sink)
-            .expect("initial key install succeeds");
+        fsm.handle_tx_done_action(
+            TxDoneAction::InstallAndComplete(install.clone()),
+            1_000,
+            &mut sink,
+        )
+        .expect("initial key install succeeds");
         assert_eq!(sink.install_calls, 2);
         assert_eq!(fsm.mgmt_rx_pn, 0);
 
         // Duplicate PTK + GTK (KRACK) must skip hardware key reinstall and preserve mgmt_rx_pn.
         fsm.mgmt_rx_pn = 99;
-        fsm.handle_tx_done_action(TxDoneAction::InstallAndComplete(install.clone()), 2_000, &mut sink)
-            .expect("duplicate key install succeeds without hw reinstall");
+        fsm.handle_tx_done_action(
+            TxDoneAction::InstallAndComplete(install.clone()),
+            2_000,
+            &mut sink,
+        )
+        .expect("duplicate key install succeeds without hw reinstall");
         assert_eq!(sink.install_calls, 2);
         assert_eq!(fsm.mgmt_rx_pn, 99);
 
@@ -10200,10 +10179,11 @@ mod tests {
 
         // 1. AuthWait: send_mpdu failure during AssocReq TX must disconnect and return primary error.
         let mut fsm = StaMacCore::new(sta_mac);
-        let cfg = StaConnectConfig::from_slices(b"TestNet", b"testpassword", None, -90)
-            .expect("cfg");
+        let cfg =
+            StaConnectConfig::from_slices(b"TestNet", b"testpassword", None, -90).expect("cfg");
         let mut sink = TxFailSink::new(None);
-        fsm.start_connect(cfg, 100, &mut sink).expect("start_connect");
+        fsm.start_connect(cfg, 100, &mut sink)
+            .expect("start_connect");
         let mut ap_ie = [0u8; 128];
         let rsn_len = esp32_wpa2::ie::gen_wpa_ie(
             WPA_PROTO_RSN,
@@ -10230,7 +10210,8 @@ mod tests {
             ..EMPTY_CANDIDATE
         };
         fsm.insert_scan_candidate(cand_psk);
-        fsm.finish_scan_sweep(100, &mut sink).expect("start AuthWait");
+        fsm.finish_scan_sweep(100, &mut sink)
+            .expect("start AuthWait");
         assert_eq!(fsm.state(), StaState::AuthWait);
 
         sink.fail_send_after = Some(sink.send_count);
@@ -10246,10 +10227,11 @@ mod tests {
 
         // 2. SaeCommitWait (anti-clogging token retry): send_mpdu failure must disconnect.
         let mut fsm = StaMacCore::new(sta_mac);
-        let cfg = StaConnectConfig::from_slices(b"SaeNet", b"sae-password-123", None, -90)
-            .expect("cfg");
+        let cfg =
+            StaConnectConfig::from_slices(b"SaeNet", b"sae-password-123", None, -90).expect("cfg");
         let mut sink = TxFailSink::new(None);
-        fsm.start_connect(cfg, 200, &mut sink).expect("start_connect");
+        fsm.start_connect(cfg, 200, &mut sink)
+            .expect("start_connect");
         let rsn_sae_len = esp32_wpa2::ie::gen_wpa_ie(
             WPA_PROTO_RSN,
             WPA_CIPHER_CCMP,
@@ -10276,7 +10258,8 @@ mod tests {
             ..EMPTY_CANDIDATE
         };
         fsm.insert_scan_candidate(cand_sae);
-        fsm.finish_scan_sweep(200, &mut sink).expect("start SaeCommitWait");
+        fsm.finish_scan_sweep(200, &mut sink)
+            .expect("start SaeCommitWait");
         assert_eq!(fsm.state(), StaState::SaeCommitWait);
 
         sink.fail_send_after = Some(sink.send_count);
@@ -10298,7 +10281,8 @@ mod tests {
         pos += 2;
         token_frame[pos..pos + 2].copy_from_slice(&1u16.to_le_bytes());
         pos += 2;
-        token_frame[pos..pos + 2].copy_from_slice(&SAE_STATUS_ANTI_CLOGGING_TOKEN_REQUIRED.to_le_bytes());
+        token_frame[pos..pos + 2]
+            .copy_from_slice(&SAE_STATUS_ANTI_CLOGGING_TOKEN_REQUIRED.to_le_bytes());
         pos += 2;
         token_frame[pos..pos + 2].copy_from_slice(&SAE_GROUP_P256.to_le_bytes());
         pos += 2;
@@ -10312,18 +10296,22 @@ mod tests {
 
         // 3. SaeCommitWait (SAE confirm TX): send_mpdu failure must disconnect.
         let mut fsm = StaMacCore::new(sta_mac);
-        let cfg = StaConnectConfig::from_slices(b"SaeNet", b"sae-password-123", None, -90)
-            .expect("cfg");
+        let cfg =
+            StaConnectConfig::from_slices(b"SaeNet", b"sae-password-123", None, -90).expect("cfg");
         let mut sink = TxFailSink::new(None);
-        fsm.start_connect(cfg, 300, &mut sink).expect("start_connect");
+        fsm.start_connect(cfg, 300, &mut sink)
+            .expect("start_connect");
         fsm.insert_scan_candidate(cand_sae);
-        fsm.finish_scan_sweep(300, &mut sink).expect("start SaeCommitWait");
+        fsm.finish_scan_sweep(300, &mut sink)
+            .expect("start SaeCommitWait");
         assert_eq!(fsm.state(), StaState::SaeCommitWait);
 
         sink.fail_send_after = Some(sink.send_count);
         let peer_pwe = derive_pwe_hp(&bssid, &sta_mac, b"sae-password-123").expect("peer pwe");
         let mut peer_sae = SaeState::new(peer_pwe);
-        let peer_commit = peer_sae.build_commit(&[0x55; 32], &[0x66; 32]).expect("peer commit");
+        let peer_commit = peer_sae
+            .build_commit(&[0x55; 32], &[0x66; 32])
+            .expect("peer commit");
         let mut commit_frame = [0u8; 256];
         let commit_len = build_sae_commit_frame(
             &mut commit_frame,

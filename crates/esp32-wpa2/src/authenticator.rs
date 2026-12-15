@@ -398,7 +398,11 @@ pub fn build_group_m1_for_akm_with_rsc_igtk(
         }
     }
 
-    let (plain_len, wrapped_len) = if igtk.is_some() { (56usize, 64usize) } else { (24usize, 32usize) };
+    let (plain_len, wrapped_len) = if igtk.is_some() {
+        (56usize, 64usize)
+    } else {
+        (24usize, 32usize)
+    };
     let total_eapol = 99 + wrapped_len;
     if out.len() < total_eapol {
         return Err(AuthRejectReason::BufferTooSmall);
@@ -427,7 +431,13 @@ pub fn build_group_m1_for_akm_with_rsc_igtk(
     }
 
     let mut kd_wrapped = [0u8; 64];
-    if aes_wrap(kek, &kd_plain.0[..plain_len], &mut kd_wrapped[..wrapped_len]).is_err() {
+    if aes_wrap(
+        kek,
+        &kd_plain.0[..plain_len],
+        &mut kd_wrapped[..wrapped_len],
+    )
+    .is_err()
+    {
         return Err(AuthRejectReason::KeyWrapFailed);
     }
 

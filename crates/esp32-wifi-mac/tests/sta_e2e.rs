@@ -231,7 +231,10 @@ fn wrap_fromds_ccmp(
 
     let mut out = [0u8; 256];
     let len_res = ccmp_encrypt_mpdu(key, key_id, pn, &hdr, &llc[..pt_len], &mut out);
-    assert!(len_res.is_ok(), "AP CCMP encrypt should succeed: {len_res:?}");
+    assert!(
+        len_res.is_ok(),
+        "AP CCMP encrypt should succeed: {len_res:?}"
+    );
     let len = len_res.unwrap_or(0);
     (out, len)
 }
