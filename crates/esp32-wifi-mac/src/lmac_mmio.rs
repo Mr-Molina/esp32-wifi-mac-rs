@@ -264,7 +264,7 @@ pub fn parse_espnow_action_frame(mpdu: &[u8]) -> Option<&[u8]> {
     if mpdu.len() < HDR_LEN {
         return None;
     }
-    if (mpdu[0] & 0xFC) != 0xD0 || (mpdu[1] & 0x40) != 0 {
+    if mpdu[0] != 0xD0 || (mpdu[1] & 0x40) != 0 {
         return None;
     }
     if mpdu[24] != ACTION_CATEGORY_VENDOR_SPECIFIC {
@@ -4557,6 +4557,13 @@ mod tests {
 
         let parsed = parse_espnow_action_frame(&buf[..len]).expect("roundtrip parses");
         assert_eq!(parsed, payload);
+
+        // Rejects non-zero 802.11 Protocol Version bits in mpdu[0].
+        for ver in 1u8..=3 {
+            let mut bad_ver = buf;
+            bad_ver[0] = 0xD0 | ver;
+            assert_eq!(parse_espnow_action_frame(&bad_ver[..len]), None);
+        }
 
         // Rejects non-matching OUI, category, or truncated frame.
         let mut bad_oui = buf;

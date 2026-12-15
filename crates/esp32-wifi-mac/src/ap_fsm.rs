@@ -707,24 +707,28 @@ impl ApMacCore {
         Ok(())
     }
 
-    fn derive_pmk_and_gtk(cfg: &ApConfig, rng: &mut HardwareTrng) -> ([u8; 32], [u8; 16]) {
+    fn derive_pmk_and_gtk(
+        cfg: &ApConfig,
+        rng: &mut HardwareTrng,
+    ) -> Result<([u8; 32], [u8; 16]), ApError> {
         if cfg.security == ApSecurity::Open {
-            return ([0u8; 32], [0u8; 16]);
+            return Ok(([0u8; 32], [0u8; 16]));
         }
         let mut pmk = [0u8; 32];
         if matches!(
             cfg.security,
             ApSecurity::Wpa2Psk | ApSecurity::Wpa2Wpa3Transition
         ) {
-            let _ = pbkdf2_hmac_sha1(
+            pbkdf2_hmac_sha1(
                 cfg.passphrase_bytes(),
                 cfg.ssid_bytes(),
                 WPA2_PBKDF2_ITERS,
                 &mut pmk,
-            );
+            )
+            .map_err(|_| ApError::InvalidConfig)?;
         }
         let gtk = generate_gtk(rng);
-        (pmk, gtk)
+        Ok((pmk, gtk))
     }
 
     /// Initializes an [`ApMacCore`] directly inside `slot`, avoiding an
@@ -739,7 +743,7 @@ impl ApMacCore {
     ) -> Result<&mut Self, ApError> {
         Self::validate_config(&cfg)?;
         let mut rng = HardwareTrng::new(&cfg.ap_mac);
-        let (pmk, gtk) = Self::derive_pmk_and_gtk(&cfg, &mut rng);
+        let (pmk, gtk) = Self::derive_pmk_and_gtk(&cfg, &mut rng)?;
         let sae_anticlog_secret = generate_nonce(&mut rng);
         let mut igtk_key = generate_igtk(&mut rng);
         let igtk_res = IgtkState::new(4, &igtk_key, BipCipher::Cmac128, 1);
@@ -849,7 +853,7 @@ impl ApMacCore {
     pub fn new(cfg: ApConfig) -> Result<Self, ApError> {
         Self::validate_config(&cfg)?;
         let mut rng = HardwareTrng::new(&cfg.ap_mac);
-        let (pmk, gtk) = Self::derive_pmk_and_gtk(&cfg, &mut rng);
+        let (pmk, gtk) = Self::derive_pmk_and_gtk(&cfg, &mut rng)?;
         let sae_anticlog_secret = generate_nonce(&mut rng);
         let mut igtk_key = generate_igtk(&mut rng);
         let igtk_res = IgtkState::new(4, &igtk_key, BipCipher::Cmac128, 1);
@@ -5638,6 +5642,30 @@ mod tests {
         assert_eq!(&out[..n], secret);
         assert!(q.frames[0].iter().all(|&b| b == 0));
         assert_eq!(q.lens[0], 0);
+    }
+
+    #[test]
+    fn derive_pmk_and_gtk_returns_ok_for_open_and_wpa2() {
+        let open_cfg = ApConfig::new(AP_MAC, b"open-ssid", 1);
+        let mut rng_open = HardwareTrng::new(&open_cfg.ap_mac);
+        let (open_pmk, open_gtk) =
+            ApMacCore::derive_pmk_and_gtk(&open_cfg, &mut rng_open).expect("open derive");
+        assert_eq!(open_pmk, [0u8; 32]);
+        assert_eq!(open_gtk, [0u8; 16]);
+
+        let wpa2_cfg = ApConfig::new_wpa2(AP_MAC, b"test-ssid", b"test-passphrase", 1);
+        let mut rng_wpa2 = HardwareTrng::new(&wpa2_cfg.ap_mac);
+        let (wpa2_pmk, _) =
+            ApMacCore::derive_pmk_and_gtk(&wpa2_cfg, &mut rng_wpa2).expect("wpa2 derive");
+        let mut expected_pmk = [0u8; 32];
+        pbkdf2_hmac_sha1(
+            wpa2_cfg.passphrase_bytes(),
+            wpa2_cfg.ssid_bytes(),
+            WPA2_PBKDF2_ITERS,
+            &mut expected_pmk,
+        )
+        .expect("pbkdf2");
+        assert_eq!(wpa2_pmk, expected_pmk);
     }
 
     #[test]

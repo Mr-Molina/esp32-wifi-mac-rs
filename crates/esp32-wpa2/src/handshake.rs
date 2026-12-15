@@ -576,6 +576,13 @@ impl WpaStaStateMachine {
         if ap_parsed.proto != proto {
             return Err(HandshakeError::BadParam);
         }
+        let ap_mfpr = (ap_parsed.capabilities & 0x0040) != 0;
+        let ap_mfpc = (ap_parsed.capabilities & 0x0080) != 0;
+        let sta_mfpr = (rsn_caps & 0x0040) != 0;
+        let sta_mfpc = (rsn_caps & 0x0080) != 0;
+        if (ap_mfpr && !ap_mfpc) || (sta_mfpr && !ap_mfpc) || (ap_mfpr && !sta_mfpc) {
+            return Err(HandshakeError::BadParam);
+        }
 
         // Derive/decode PMK directly into a local zeroizing buffer before committing.
         let mut new_pmk = ZeroizeBuf::<32>::new();
@@ -618,6 +625,13 @@ impl WpaStaStateMachine {
         }
         let ap_parsed = parse_wpa_or_rsn_ie(ap_ie_bytes).map_err(|_| HandshakeError::BadParam)?;
         if ap_parsed.proto != proto {
+            return Err(HandshakeError::BadParam);
+        }
+        let ap_mfpr = (ap_parsed.capabilities & 0x0040) != 0;
+        let ap_mfpc = (ap_parsed.capabilities & 0x0080) != 0;
+        let sta_mfpr = (rsn_caps & 0x0040) != 0;
+        let sta_mfpc = (rsn_caps & 0x0080) != 0;
+        if (ap_mfpr && !ap_mfpc) || (sta_mfpr && !ap_mfpc) || (ap_mfpr && !sta_mfpc) {
             return Err(HandshakeError::BadParam);
         }
 
@@ -2084,13 +2098,15 @@ mod tests {
         assert_eq!(&ie_opt[22..24], &[0x00, 0x00]);
         assert_eq!(&ie_opt[24..28], &[0x00, 0x0f, 0xac, 0x06]);
 
+        let mut ap_rsn_mfpc = AP_RSN_CCMP_IE;
+        ap_rsn_mfpc[20] = 0x80;
         let (ie_req, len_req) = sm
             .start_connect(
                 STA,
                 BSSID,
                 b"test_ssid",
                 test_passphrase(),
-                &AP_RSN_CCMP_IE,
+                &ap_rsn_mfpc,
                 WPA_PROTO_RSN,
                 WPA_CIPHER_CCMP,
                 WPA_CIPHER_CCMP,
@@ -2464,5 +2480,98 @@ mod tests {
         sm.strip_already_installed_group_keys(&mut pi);
         assert_eq!(pi.gtk_len, 0, "reinstalled FT GTK must be stripped");
         assert!(!pi.has_igtk, "reinstalled FT IGTK must be stripped");
+    }
+
+    #[test]
+    fn test_logic_023_start_connect_with_pmk_validates_ap_rsn_caps_pmf_policy() {
+        let own_addr = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02];
+        let pmk = [0x55u8; 32];
+
+        let build_ap_rsn = |ap_caps: u16, mgmt_cipher: u32| -> ([u8; 64], usize) {
+            let mut buf = [0u8; 64];
+            let len = gen_wpa_ie(
+                WPA_PROTO_RSN,
+                WPA_CIPHER_CCMP,
+                WPA_CIPHER_CCMP,
+                WPA_KEY_MGMT_PSK,
+                ap_caps,
+                mgmt_cipher,
+                &mut buf,
+            )
+            .expect("ap rsn");
+            (buf, len)
+        };
+
+        // 1. Illegal AP MFPR=1 && MFPC=0 (0x0040) must be rejected.
+        let mut sm = WpaStaStateMachine::new();
+        let (ap_ie, ap_len) = build_ap_rsn(0x0040, 0);
+        assert_eq!(
+            sm.start_connect_with_pmk(
+                own_addr,
+                bssid,
+                Some(&pmk),
+                &ap_ie[..ap_len],
+                WPA_PROTO_RSN,
+                WPA_CIPHER_CCMP,
+                WPA_CIPHER_CCMP,
+                WPA_KEY_MGMT_PSK,
+                WPA_CIPHER_AES_128_CMAC,
+                0x0080,
+            ),
+            Err(HandshakeError::BadParam)
+        );
+
+        // 2. AP MFPC=0 (0x0000) when STA requires PMF (0x00C0) must be rejected.
+        let (ap_ie, ap_len) = build_ap_rsn(0x0000, 0);
+        assert_eq!(
+            sm.start_connect_with_pmk(
+                own_addr,
+                bssid,
+                Some(&pmk),
+                &ap_ie[..ap_len],
+                WPA_PROTO_RSN,
+                WPA_CIPHER_CCMP,
+                WPA_CIPHER_CCMP,
+                WPA_KEY_MGMT_PSK,
+                WPA_CIPHER_AES_128_CMAC,
+                0x00C0,
+            ),
+            Err(HandshakeError::BadParam)
+        );
+
+        // 3. AP MFPR=1 (0x00C0) when STA disables PMF (0x0000) must be rejected.
+        let (ap_ie, ap_len) = build_ap_rsn(0x00C0, WPA_CIPHER_AES_128_CMAC);
+        assert_eq!(
+            sm.start_connect_with_pmk(
+                own_addr,
+                bssid,
+                Some(&pmk),
+                &ap_ie[..ap_len],
+                WPA_PROTO_RSN,
+                WPA_CIPHER_CCMP,
+                WPA_CIPHER_CCMP,
+                WPA_KEY_MGMT_PSK,
+                0,
+                0x0000,
+            ),
+            Err(HandshakeError::BadParam)
+        );
+
+        // 4. Compatible AP MFPC=1, MFPR=1 (0x00C0) with STA requiring PMF (0x00C0) succeeds.
+        assert!(sm
+            .start_connect_with_pmk(
+                own_addr,
+                bssid,
+                Some(&pmk),
+                &ap_ie[..ap_len],
+                WPA_PROTO_RSN,
+                WPA_CIPHER_CCMP,
+                WPA_CIPHER_CCMP,
+                WPA_KEY_MGMT_PSK,
+                WPA_CIPHER_AES_128_CMAC,
+                0x00C0,
+            )
+            .is_ok());
     }
 }

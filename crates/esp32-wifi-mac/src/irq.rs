@@ -119,6 +119,33 @@ impl AtomicWakerSlot {
             return;
         }
 
+        // RAII guard ensures `STATE_REGISTERING` (and any concurrent wake/reset
+        // bits) cannot remain stuck if `Waker::will_wake` or `clone` unwinds.
+        struct RegisterGuard<'a> {
+            slot: &'a AtomicWakerSlot,
+            armed: bool,
+        }
+
+        impl<'a> RegisterGuard<'a> {
+            fn new(slot: &'a AtomicWakerSlot) -> Self {
+                Self { slot, armed: true }
+            }
+
+            fn disarm(&mut self) {
+                self.armed = false;
+            }
+        }
+
+        impl Drop for RegisterGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.slot.state.store(STATE_WAITING, Ordering::Release);
+                }
+            }
+        }
+
+        let mut guard = RegisterGuard::new(self);
+
         // JUSTIFICATION: State transitioned `WAITING -> REGISTERING`, granting
         // exclusive mutable access to `slot`.
         // SAFETY: No other caller can access `slot` while `STATE_REGISTERING` is set.
@@ -144,6 +171,7 @@ impl AtomicWakerSlot {
                 )
                 .is_ok()
         {
+            guard.disarm();
             drop(replaced);
             return;
         }
@@ -155,6 +183,7 @@ impl AtomicWakerSlot {
         if FLASH_CACHE_DISABLED.load(Ordering::Acquire)
             && (self.state.load(Ordering::Acquire) & STATE_RESET_PENDING) == 0
         {
+            guard.disarm();
             let final_state = self.state.swap(STATE_WAITING, Ordering::AcqRel);
             drop(replaced);
             if (final_state & STATE_RESET_PENDING) != 0 {
@@ -170,6 +199,7 @@ impl AtomicWakerSlot {
         // JUSTIFICATION: `STATE_REGISTERING` is still set, so `slot` remains exclusive.
         // SAFETY: No other thread accesses `slot` until `STATE_REGISTERING` clears.
         let pending_waker = unsafe { (*self.slot.get()).take() };
+        guard.disarm();
         let final_state = self.state.swap(STATE_WAITING, Ordering::AcqRel);
         drop(replaced);
 
@@ -1600,6 +1630,43 @@ mod tests {
         set_flash_cache_disabled(false);
         slot.drain_deferred_wake();
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "simulated waker clone panic")]
+    fn test_atomic_waker_slot_register_recovers_state_on_clone_panic() {
+        let _guard = FlashCacheTestGuard::acquire();
+        use core::task::{RawWaker, RawWakerVTable};
+
+        struct StateCheck<'a>(&'a AtomicWakerSlot);
+        impl Drop for StateCheck<'_> {
+            fn drop(&mut self) {
+                assert_eq!(self.0.state.load(Ordering::Acquire), STATE_WAITING);
+                let wakes = AtomicUsize::new(0);
+                let normal_waker = make_test_waker(&wakes);
+                self.0.register(&normal_waker);
+                self.0.wake();
+                assert_eq!(wakes.load(Ordering::SeqCst), 1);
+            }
+        }
+
+        unsafe fn panic_clone(_: *const ()) -> RawWaker {
+            panic!("simulated waker clone panic");
+        }
+        unsafe fn noop_wake(_: *const ()) {}
+        unsafe fn noop_wake_by_ref(_: *const ()) {}
+        unsafe fn noop_drop(_: *const ()) {}
+
+        static PANIC_VTABLE: RawWakerVTable =
+            RawWakerVTable::new(panic_clone, noop_wake, noop_wake_by_ref, noop_drop);
+
+        let slot = AtomicWakerSlot::new();
+        let _check = StateCheck(&slot);
+        // SAFETY: `PANIC_VTABLE` functions are valid for null pointer data.
+        let panicking_waker =
+            unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &PANIC_VTABLE)) };
+
+        slot.register(&panicking_waker);
     }
 
     #[test]

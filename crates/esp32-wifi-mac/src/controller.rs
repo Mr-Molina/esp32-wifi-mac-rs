@@ -1713,6 +1713,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                 }
             }
         }
+        let mut deferred_err: Option<DriverError> = None;
         if tx.ap_active {
             let mut switched_ap_ch = None;
             {
@@ -1728,10 +1729,16 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                 }
             }
             if let Some(target_ch) = switched_ap_ch {
-                crate::phy_bridge::phy_switch_channel_20mhz(target_ch)?;
-                tx.sta.set_channel_for_csa(target_ch);
-                self.coex
-                    .set_state_for_chip::<C, B>(tx.lmac.bus_mut(), CoexState::Connect);
+                match crate::phy_bridge::phy_switch_channel_20mhz(target_ch) {
+                    Ok(()) => {
+                        tx.sta.set_channel_for_csa(target_ch);
+                        self.coex
+                            .set_state_for_chip::<C, B>(tx.lmac.bus_mut(), CoexState::Connect);
+                    }
+                    Err(err) => {
+                        deferred_err = Some(DriverError::Phy(err));
+                    }
+                }
             }
         }
         if tx.sta_active {
@@ -1761,7 +1768,9 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
             }
             if let Err(err) = tick_res {
                 tx.last_sta_error = Some(err);
-                return Err(DriverError::Sta(err));
+                if deferred_err.is_none() {
+                    deferred_err = Some(DriverError::Sta(err));
+                }
             }
         }
         if tx.sta.is_connected() != prev_sta_connected {
@@ -1777,6 +1786,9 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         }
         crate::irq::WIFI_IRQ_NOTIFY.wake();
 
+        if let Some(err) = deferred_err {
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -4667,6 +4679,187 @@ mod tests {
         assert_eq!(
             ctrl_ref.lmac().bus().multicast_filter_slot(0),
             Some(ap_mac_2)
+        );
+
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    fn counting_waker(
+        counter: &alloc::sync::Arc<core::sync::atomic::AtomicUsize>,
+    ) -> core::task::Waker {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use core::task::{RawWaker, RawWakerVTable, Waker};
+
+        unsafe fn clone(ptr: *const ()) -> RawWaker {
+            // SAFETY: `ptr` was created via `Arc::into_raw` for `AtomicUsize`.
+            let arc = unsafe { Arc::from_raw(ptr as *const AtomicUsize) };
+            let cloned = Arc::clone(&arc);
+            let _ = Arc::into_raw(arc);
+            RawWaker::new(Arc::into_raw(cloned) as *const (), &VTABLE)
+        }
+        unsafe fn wake(ptr: *const ()) {
+            // SAFETY: `ptr` was created via `Arc::into_raw` for `AtomicUsize`.
+            let arc = unsafe { Arc::from_raw(ptr as *const AtomicUsize) };
+            arc.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe fn wake_by_ref(ptr: *const ()) {
+            // SAFETY: `ptr` points to a live `Arc<AtomicUsize>` owned by the `Waker`.
+            let arc = unsafe { &*(ptr as *const AtomicUsize) };
+            arc.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe fn drop_waker(ptr: *const ()) {
+            // SAFETY: `ptr` was created via `Arc::into_raw` for `AtomicUsize`.
+            let _ = unsafe { Arc::from_raw(ptr as *const AtomicUsize) };
+        }
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop_waker);
+
+        let raw = Arc::into_raw(Arc::clone(counter)) as *const ();
+        // SAFETY: `VTABLE` upholds all `RawWaker` reference-counting and thread-safety invariants.
+        unsafe { Waker::from_raw(RawWaker::new(raw, &VTABLE)) }
+    }
+
+    #[test]
+    fn poll_once_defers_phy_switch_channel_error_until_rx_rearm_and_irq_wake() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let ap_mac = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+
+        let mut ctrl = Box::pin(WifiController::new(bus));
+        ctrl.as_mut()
+            .init_pinned(Some(sta_mac))
+            .expect("init_pinned");
+        // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+        let ctrl_ref = unsafe { ctrl.as_mut().get_unchecked_mut() };
+
+        ctrl_ref
+            .enter_ap_mode(crate::ap_fsm::ApConfig::new(ap_mac, b"ap-csa", 6))
+            .expect("enter_ap_mode");
+        if let (_, _, Some(ap)) = ctrl_ref.tx.get_mut().ap_sink_and_core() {
+            // Channel 14 is accepted by `ApMacCore::schedule_csa` (`1..=14`),
+            // but `phy_switch_channel_20mhz(14)` fails under the default US domain.
+            ap.schedule_csa(14, 1);
+        }
+        // Inject MAX_RX_PER_POLL frames into `rx_ring` so `rx_drained_empty` stays false
+        // and `processed > 0`.
+        let dummy_mpdu = [0x80u8; 40];
+        for idx in 0..MAX_RX_PER_POLL {
+            ctrl_ref.rx_ring.as_rx_ring_mut().test_inject_hw_rx_frame(
+                idx,
+                dummy_mpdu.len(),
+                &dummy_mpdu,
+            );
+        }
+
+        let wake_count = alloc::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let waker = counting_waker(&wake_count);
+        crate::irq::WIFI_IRQ_NOTIFY.register_waker(&waker);
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_rx_pending();
+
+        let err = ctrl_ref
+            .poll(200)
+            .expect_err("CSA channel switch to channel 14 must return Err");
+        assert!(matches!(err, DriverError::Phy(_)));
+        assert!(
+            crate::irq::WIFI_IRQ_NOTIFY.take_rx_pending(),
+            "RX ISR must be re-armed even when phy_switch_channel_20mhz fails"
+        );
+        assert!(
+            wake_count.load(core::sync::atomic::Ordering::SeqCst) > 0,
+            "WIFI_IRQ_NOTIFY.wake() must run even when phy_switch_channel_20mhz fails"
+        );
+
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    #[test]
+    fn poll_once_defers_sta_poll_tick_error_until_wmm_drain_rx_rearm_and_wake() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+
+        let mut ctrl = Box::pin(WifiController::new(bus));
+        ctrl.as_mut()
+            .init_pinned(Some(sta_mac))
+            .expect("init_pinned");
+        // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+        let ctrl_ref = unsafe { ctrl.as_mut().get_unchecked_mut() };
+
+        ctrl_ref
+            .connect(
+                crate::sta_fsm::StaConnectConfig::from_slices(
+                    b"test-ssid",
+                    b"password123",
+                    None,
+                    -100,
+                )
+                .expect("cfg"),
+                0,
+            )
+            .expect("connect");
+        ctrl_ref.tx.get_mut().lmac.bus_mut().auto_tx_done = false;
+        // Inject MAX_RX_PER_POLL frames into `rx_ring` so `rx_drained_empty` stays false
+        // and `processed > 0`.
+        let dummy_mpdu = [0x80u8; 40];
+        for idx in 0..MAX_RX_PER_POLL {
+            ctrl_ref.rx_ring.as_rx_ring_mut().test_inject_hw_rx_frame(
+                idx,
+                dummy_mpdu.len(),
+                &dummy_mpdu,
+            );
+        }
+
+        // Queue a WMM TX frame while `tx_pending` is active so the pre-tick
+        // `drain_wmm_tx_queue()` skips it, `cancel_pending_tx()` clears `tx_pending`,
+        // and only the post-tick `drain_wmm_tx_queue()` can drain it.
+        {
+            let tx = ctrl_ref.tx.get_mut();
+            tx.tx_pending = Some(crate::smoltcp_phy::PendingStaTx {
+                mpdu_len: 64,
+                rate: crate::WifiPhyRate::Rate11mL,
+                started_ms: 0,
+                used_fallback: false,
+                tx_crypto: TxCrypto::None,
+            });
+            let eth = [0xFFu8; 24];
+            tx.submit_staged_eth_for_vif(VifId::Sta, &eth);
+            assert!(!tx.wmm_tx_queue.is_empty());
+        }
+
+        // Disable PHY so `sta.poll_tick` fails on scan channel dwell switch.
+        crate::phy_bridge::host_mock_set_phy_enabled(false);
+        let wake_count = alloc::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let waker = counting_waker(&wake_count);
+        crate::irq::WIFI_IRQ_NOTIFY.register_waker(&waker);
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_rx_pending();
+
+        let err = ctrl_ref
+            .poll(200)
+            .expect_err("sta.poll_tick channel switch with PHY disabled must return Err");
+        assert!(matches!(err, DriverError::Sta(_)));
+        assert!(ctrl_ref.tx.get_mut().last_sta_error.is_some());
+        assert!(
+            ctrl_ref.tx.get_mut().wmm_tx_queue.is_empty(),
+            "post-tick drain_wmm_tx_queue() must run even when sta.poll_tick fails"
+        );
+        assert!(
+            crate::irq::WIFI_IRQ_NOTIFY.take_rx_pending(),
+            "RX ISR must be re-armed even when sta.poll_tick fails"
+        );
+        assert!(
+            wake_count.load(core::sync::atomic::Ordering::SeqCst) > 0,
+            "WIFI_IRQ_NOTIFY.wake() must run even when sta.poll_tick fails"
         );
 
         crate::phy_bridge::host_mock_reset();

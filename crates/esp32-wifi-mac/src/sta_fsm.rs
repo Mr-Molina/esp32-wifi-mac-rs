@@ -97,6 +97,7 @@ use esp32_wpa2::ie::WPA_KEY_MGMT_OWE;
 use esp32_wpa2::ie::WPA_KEY_MGMT_PSK;
 use esp32_wpa2::ie::WPA_KEY_MGMT_PSK_SHA256;
 use esp32_wpa2::ie::WPA_KEY_MGMT_SAE;
+use esp32_wpa2::ie::WPA_KEY_MGMT_SAE_PK;
 use esp32_wpa2::ie::WPA_PROTO_RSN;
 use esp32_wpa2::kdf::pbkdf2_hmac_sha1;
 use esp32_wpa2::owe::OweState;
@@ -3754,6 +3755,15 @@ impl StaMacCore {
             return;
         }
 
+        let ap_mfpr = (data.capabilities & 0x0040) != 0;
+        let ap_mfpc = (data.capabilities & 0x0080) != 0;
+        let (_, sta_rsn_caps) = self.pmf_params_for_akm(data.key_mgmt);
+        let sta_mfpr = (sta_rsn_caps & 0x0040) != 0;
+        let sta_mfpc = (sta_rsn_caps & 0x0080) != 0;
+        if (ap_mfpr && !ap_mfpc) || (sta_mfpr && !ap_mfpc) || (ap_mfpr && !sta_mfpc) {
+            return;
+        }
+
         let proto = WPA_PROTO_RSN;
         let group_cipher = data.group_cipher;
         let mut ap_ie_buf = [0u8; 128];
@@ -4946,12 +4956,18 @@ impl StaMacCore {
     }
 
     fn pmf_params_for_akm(&self, akm: u32) -> (u32, u16) {
-        let eff =
-            if akm == WPA_KEY_MGMT_SAE || akm == WPA_KEY_MGMT_FT_SAE || akm == WPA_KEY_MGMT_OWE {
-                PmfConfig::Required
-            } else {
-                self.config.pmf
-            };
+        let eff = if (akm
+            & (WPA_KEY_MGMT_SAE
+                | WPA_KEY_MGMT_FT_SAE
+                | WPA_KEY_MGMT_OWE
+                | WPA_KEY_MGMT_SAE_PK
+                | WPA_KEY_MGMT_IEEE8021X_SUITE_B_192))
+            != 0
+        {
+            PmfConfig::Required
+        } else {
+            self.config.pmf
+        };
         match eff {
             PmfConfig::Disabled => (0, 0),
             PmfConfig::Capable | PmfConfig::Required => (WPA_CIPHER_AES_128_CMAC, eff.rsn_caps()),
@@ -8696,5 +8712,99 @@ mod tests {
         assert!(fsm.dpp_enrollee.is_none());
         assert!(fsm.dpp_config.is_none());
         assert_eq!(fsm.active_key_mgmt, WPA_KEY_MGMT_PSK);
+    }
+
+    #[test]
+    fn test_logic_023_mandatory_pmf_akms_and_scan_beacon_rsn_caps_policy() {
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+        let mut fsm = StaMacCore::new(sta_mac);
+        fsm.config.pmf = PmfConfig::Disabled;
+        fsm.config.ssid = [0u8; 32];
+        fsm.config.ssid[..7].copy_from_slice(b"PmfTest");
+        fsm.config.ssid_len = 7;
+
+        // 1. Mandatory-PMF AKMs must force PmfConfig::Required even when config.pmf == Disabled.
+        for akm in [
+            WPA_KEY_MGMT_SAE,
+            WPA_KEY_MGMT_FT_SAE,
+            WPA_KEY_MGMT_OWE,
+            WPA_KEY_MGMT_SAE_PK,
+            WPA_KEY_MGMT_IEEE8021X_SUITE_B_192,
+        ] {
+            assert_eq!(
+                fsm.pmf_params_for_akm(akm),
+                (WPA_CIPHER_AES_128_CMAC, PmfConfig::Required.rsn_caps()),
+                "AKM {akm:#x} must force PmfConfig::Required"
+            );
+        }
+        assert_eq!(fsm.pmf_params_for_akm(WPA_KEY_MGMT_PSK), (0, 0));
+
+        let build_beacon = |akm: u32, ap_caps: u16, mgmt_cipher: u32| -> ([u8; 128], usize) {
+            let mut rsn = [0u8; 64];
+            let rsn_len = esp32_wpa2::ie::gen_wpa_ie(
+                WPA_PROTO_RSN,
+                WPA_CIPHER_CCMP,
+                WPA_CIPHER_CCMP,
+                akm,
+                ap_caps,
+                mgmt_cipher,
+                &mut rsn,
+            )
+            .expect("rsn");
+            let mut bcn = [0u8; 128];
+            bcn[0] = 0x80;
+            bcn[4..10].fill(0xFF);
+            bcn[10..16].copy_from_slice(&bssid);
+            bcn[16..22].copy_from_slice(&bssid);
+            bcn[34] = 0x11;
+            let mut p = 36;
+            bcn[p] = 0;
+            bcn[p + 1] = 7;
+            bcn[p + 2..p + 9].copy_from_slice(b"PmfTest");
+            p += 9;
+            bcn[p..p + 3].copy_from_slice(&[3, 1, 6]);
+            p += 3;
+            bcn[p..p + rsn_len].copy_from_slice(&rsn[..rsn_len]);
+            p += rsn_len;
+            (bcn, p)
+        };
+
+        // 2. Reject illegal MFPR=1 && MFPC=0 (0x0040).
+        fsm.candidate_count = 0;
+        let (bcn, len) = build_beacon(WPA_KEY_MGMT_PSK, 0x0040, 0);
+        fsm.record_scan_beacon(&bcn[..len], -45);
+        assert_eq!(fsm.candidate_count, 0);
+
+        // 3. Reject AP MFPR=1 (0x00C0) when STA disables PMF.
+        fsm.config.pmf = PmfConfig::Disabled;
+        fsm.candidate_count = 0;
+        let (bcn, len) = build_beacon(WPA_KEY_MGMT_PSK, 0x00C0, WPA_CIPHER_AES_128_CMAC);
+        fsm.record_scan_beacon(&bcn[..len], -45);
+        assert_eq!(fsm.candidate_count, 0);
+
+        // 4. Reject AP MFPC=0 (0x0000) when STA requires PMF (via config or mandatory-PMF AKM).
+        fsm.config.pmf = PmfConfig::Required;
+        fsm.candidate_count = 0;
+        let (bcn, len) = build_beacon(WPA_KEY_MGMT_PSK, 0x0000, 0);
+        fsm.record_scan_beacon(&bcn[..len], -45);
+        assert_eq!(fsm.candidate_count, 0);
+
+        fsm.config.pmf = PmfConfig::Disabled;
+        fsm.candidate_count = 0;
+        let (bcn, len) = build_beacon(WPA_KEY_MGMT_FT_SAE, 0x0000, 0);
+        fsm.record_scan_beacon(&bcn[..len], -45);
+        assert_eq!(fsm.candidate_count, 0);
+
+        fsm.candidate_count = 0;
+        let (bcn, len) = build_beacon(WPA_KEY_MGMT_IEEE8021X_SUITE_B_192, 0x0000, 0);
+        fsm.record_scan_beacon(&bcn[..len], -45);
+        assert_eq!(fsm.candidate_count, 0);
+
+        // 5. Accept valid AP MFPC=1, MFPR=1 when STA requires PMF.
+        fsm.candidate_count = 0;
+        let (bcn, len) = build_beacon(WPA_KEY_MGMT_FT_SAE, 0x00C0, WPA_CIPHER_AES_128_CMAC);
+        fsm.record_scan_beacon(&bcn[..len], -45);
+        assert_eq!(fsm.candidate_count, 1);
     }
 }
