@@ -11,8 +11,9 @@ use crate::ap_fsm::ApStats;
 use crate::coex::CoexArbiter;
 use crate::coex::CoexPreference;
 use crate::coex::CoexState;
+use crate::dma_ring::DmaBacking;
+use crate::dma_ring::DynamicWifiDma;
 use crate::dma_ring::ExternalWifiDma;
-use crate::dma_ring::InlineWifiDma;
 use crate::dma_ring::RxPop;
 use crate::dma_ring::RxRingStorage;
 use crate::dma_ring::TxSlotStorage;
@@ -85,7 +86,7 @@ pub struct VifTxToken<
     'a,
     C: crate::hal::ChipLmacHal = crate::hal::Esp32Chip,
     B: WifiMmioBus = HardwareWifiMmioBus<C>,
-    D: WifiDmaStorage = InlineWifiDma,
+    D: WifiDmaStorage = DynamicWifiDma,
 > {
     pub(crate) tx: &'a TxCell<C, B, D>,
     pub(crate) vif: VifId,
@@ -105,7 +106,7 @@ pub struct StaNetDevice<
     'a,
     C: crate::hal::ChipLmacHal = crate::hal::Esp32Chip,
     B: WifiMmioBus = HardwareWifiMmioBus<C>,
-    D: WifiDmaStorage = InlineWifiDma,
+    D: WifiDmaStorage = DynamicWifiDma,
 > {
     pub(crate) rx_queue: &'a mut RxEthQueue,
     pub(crate) rx_spill: Option<&'a mut dyn ExternalRxSpillQueue>,
@@ -210,7 +211,7 @@ pub struct ApNetDevice<
     'a,
     C: crate::hal::ChipLmacHal = crate::hal::Esp32Chip,
     B: WifiMmioBus = HardwareWifiMmioBus<C>,
-    D: WifiDmaStorage = InlineWifiDma,
+    D: WifiDmaStorage = DynamicWifiDma,
 > {
     pub(crate) rx_queue: &'a mut RxEthQueue<AP_RX_ETH_QUEUE_CAP>,
     pub(crate) rx_spill: Option<&'a mut dyn ExternalRxSpillQueue>,
@@ -315,7 +316,7 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> smoltcp:
 pub struct WifiController<
     C: crate::hal::ChipLmacHal = crate::hal::Esp32Chip,
     B: WifiMmioBus = HardwareWifiMmioBus<C>,
-    D: WifiDmaStorage = InlineWifiDma,
+    D: WifiDmaStorage = DynamicWifiDma,
 > {
     rx_ring: D::RxRing,
     sta_rx_queue: RxEthQueue,
@@ -345,7 +346,7 @@ pub struct WifiController<
     _pin: PhantomPinned,
 }
 
-impl<B: WifiMmioBus> WifiController<crate::hal::Esp32Chip, B, InlineWifiDma> {
+impl<B: WifiMmioBus> WifiController<crate::hal::Esp32Chip, B, DynamicWifiDma> {
     /// Creates an uninitialized Wi-Fi controller for [`Esp32Chip`](crate::hal::Esp32Chip)
     /// bound to the specified MMIO bus.
     pub const fn new(bus: B) -> Self {
@@ -353,10 +354,15 @@ impl<B: WifiMmioBus> WifiController<crate::hal::Esp32Chip, B, InlineWifiDma> {
     }
 }
 
-impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> WifiController<C, B, InlineWifiDma> {
-    /// Initializes a [`WifiController`] directly inside `slot`, avoiding a
-    /// large stack allocation when instantiating in static or heap storage.
-    pub fn init_in_place(slot: &mut MaybeUninit<Self>, bus: B) -> &mut Self {
+impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> WifiController<C, B, DynamicWifiDma> {
+    fn init_in_place_dynamic<'a>(
+        slot: &'a mut MaybeUninit<Self>,
+        bus: B,
+        ext_dma: Option<(
+            &'static mut WifiRxRing<8, 1600>,
+            &'static mut WifiTxSlot<1600>,
+        )>,
+    ) -> &'a mut Self {
         let ptr = slot.as_mut_ptr();
         // JUSTIFICATION: Initializing `WifiController` directly inside a
         // caller-provided `MaybeUninit` slot avoids stack temporaries.
@@ -364,20 +370,47 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> WifiController<C, B, InlineWifi
         // properly aligned, and every field is initialized before `assume_init_mut`.
         unsafe {
             let rx_ring_slot = &mut *core::ptr::addr_of_mut!((*ptr).rx_ring)
-                .cast::<MaybeUninit<WifiRxRing<8, 1600>>>();
-            let _ = WifiRxRing::init_in_place(rx_ring_slot);
+                .cast::<MaybeUninit<DmaBacking<WifiRxRing<8, 1600>>>>();
             let tx_slot = &mut *core::ptr::addr_of_mut!((*ptr).tx)
-                .cast::<MaybeUninit<TxCell<C, B, InlineWifiDma>>>();
-            let _ = TxCell::init_in_place(tx_slot, bus);
+                .cast::<MaybeUninit<TxCell<C, B, DynamicWifiDma>>>();
+            match ext_dma {
+                Some((ext_rx, ext_tx)) => {
+                    let _ = DmaBacking::init_external_in_place(rx_ring_slot, ext_rx);
+                    let _ = TxCell::init_in_place_with_external_tx(tx_slot, bus, Some(ext_tx));
+                }
+                None => {
+                    let _ = DmaBacking::init_inline_in_place(rx_ring_slot, |s| {
+                        let _ = WifiRxRing::init_in_place(s);
+                    });
+                    let _ = TxCell::init_in_place_with_external_tx(tx_slot, bus, None);
+                }
+            }
             Self::init_common_fields(ptr);
             slot.assume_init_mut()
         }
     }
 
+    /// Initializes a [`WifiController`] directly inside `slot`, avoiding a
+    /// large stack allocation when instantiating in static or heap storage.
+    pub fn init_in_place(slot: &mut MaybeUninit<Self>, bus: B) -> &mut Self {
+        Self::init_in_place_dynamic(slot, bus, None)
+    }
+
+    /// Initializes a [`WifiController`] directly inside `slot` while binding
+    /// hardware RX and TX DMA to `'static` internal-SRAM buffers.
+    pub fn init_in_place_with_external_dma<'a>(
+        slot: &'a mut MaybeUninit<Self>,
+        bus: B,
+        rx_ring: &'static mut WifiRxRing<8, 1600>,
+        tx_slot: &'static mut WifiTxSlot<1600>,
+    ) -> &'a mut Self {
+        Self::init_in_place_dynamic(slot, bus, Some((rx_ring, tx_slot)))
+    }
+
     /// Creates an uninitialized Wi-Fi controller for chip backend `C` bound to `bus`.
     pub const fn new_for_chip(bus: B) -> Self {
         Self {
-            rx_ring: WifiRxRing::new(),
+            rx_ring: DmaBacking::new_inline(WifiRxRing::new()),
             sta_rx_queue: RxEthQueue::new(),
             ap_rx_queue: RxEthQueue::new(),
             sta_spill_staging: [0u8; TX_ETH_STAGING_MAX],
@@ -1261,8 +1294,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                 {
                     self.diag.rx_bssid_invalid_frame =
                         self.diag.rx_bssid_invalid_frame.saturating_add(0);
-                    self.diag.rx_bssid_not_for_us =
-                        self.diag.rx_bssid_not_for_us.saturating_add(1);
+                    self.diag.rx_bssid_not_for_us = self.diag.rx_bssid_not_for_us.saturating_add(1);
                 }
                 rx_accepted = Self::dispatch_rx_mpdu(
                     tx,
@@ -3254,7 +3286,7 @@ mod tests {
             let ring_idx = ctrl.rx_ring().head_index();
             inject_rx_data_frame(ctrl.rx_ring_mut(), ring_idx, sta_mac, bssid, src_mac, seq);
 
-            let (rx_ring, tx_state) = (&mut ctrl.rx_ring as *mut _, &mut ctrl.tx);
+            let (rx_ring, tx_state) = (ctrl.rx_ring.as_rx_ring_mut() as *mut _, &mut ctrl.tx);
             let bus_ptr: *mut dyn WifiMmioBus = tx_state.get_mut().lmac.bus_mut();
             // Simulate hardware setting INT_RX_MASK and firing ISR during 150ms app stall.
             // SAFETY: `bus_ptr` is valid for the duration of this test.
@@ -3262,8 +3294,7 @@ mod tests {
                 (*bus_ptr).write_reg(regs::INT_STATUS_REG, regs::INT_RX_MASK);
             }
             // SAFETY: `rx_ring`, `raw_queue`, and `bus_ptr` remain valid for the ISR call.
-            let mut isr_ctx =
-                unsafe { WifiIsrContext::new(rx_ring, Some(&*raw_queue), bus_ptr) };
+            let mut isr_ctx = unsafe { WifiIsrContext::new(rx_ring, Some(&*raw_queue), bus_ptr) };
             // SAFETY: `isr_ctx` pointers remain valid for the duration of the ISR call.
             unsafe {
                 wifi_mac_hard_isr(&mut isr_ctx);
@@ -3366,9 +3397,10 @@ mod tests {
                 pt[8] = seq_id;
                 pt[9] = 0xA5;
                 let mut mpdu = [0u8; 128];
-                let enc_len =
-                    esp32_wpa2::crypto::ccm::ccmp_encrypt_mpdu(&gtk, 1, pn, &hdr, &pt, &mut mpdu)
-                        .expect("ccmp_encrypt_mpdu");
+                let enc_len = esp32_wpa2::crypto::ccm::ccmp_encrypt_mpdu(
+                    &gtk, 1, pn, &hdr, &pt, &mut mpdu,
+                )
+                .expect("ccmp_encrypt_mpdu");
                 let sig_len = enc_len + 4; // + 4-byte FCS
                 let ring_idx = ctrl.rx_ring().head_index();
                 ctrl.rx_ring_mut()
@@ -3906,8 +3938,17 @@ mod tests {
         let txstate_sz =
             core::mem::size_of::<DriverTxState<Esp32Chip, HardwareWifiMmioBus<Esp32Chip>>>();
 
+        let pure_inline_ctrl_sz = core::mem::size_of::<
+            WifiController<
+                Esp32Chip,
+                HardwareWifiMmioBus<Esp32Chip>,
+                crate::dma_ring::InlineWifiDma,
+            >,
+        >();
+
         std::println!(
             "SIZES: WifiDmaBuffers={dma_sz} InlineWifiController={inline_ctrl_sz} \
+             PureInlineWifiController={pure_inline_ctrl_sz} \
              ExternalWifiController={ext_ctrl_sz} StaMacCore={sta_sz} ApMacCore={ap_sz} \
              RxEthQueue={rxq_sz} WmmTxQueue={wmm_sz} DriverTxState={txstate_sz}"
         );
@@ -3930,8 +3971,8 @@ mod tests {
             not(feature = "wapi")
         ))]
         assert!(
-            inline_ctrl_sz <= 73_728,
-            "compact WifiController ({inline_ctrl_sz} B) exceeds 72 KiB (73,728 B) budget"
+            pure_inline_ctrl_sz <= 73_728 && inline_ctrl_sz <= 73_728,
+            "compact WifiController (inline={pure_inline_ctrl_sz} B, dynamic={inline_ctrl_sz} B) exceeds 72 KiB (73,728 B) budget"
         );
     }
 

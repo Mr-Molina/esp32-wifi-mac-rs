@@ -70,7 +70,9 @@ pub use crate::coex::CoexOwner;
 pub use crate::coex::CoexPreference;
 pub use crate::coex::CoexState;
 
+pub use crate::dma_ring::DmaBacking;
 pub use crate::dma_ring::DmaRingError;
+pub use crate::dma_ring::DynamicWifiDma;
 pub use crate::dma_ring::ExternalWifiDma;
 pub use crate::dma_ring::InlineWifiDma;
 pub use crate::dma_ring::RxRingStorage;

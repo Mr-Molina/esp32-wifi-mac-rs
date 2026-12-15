@@ -6,6 +6,7 @@
 //! ISR-safe and non-blocking. If both `log` and `defmt` features are enabled
 //! via Cargo feature unification, only `log` emits to avoid duplicate lines.
 
+#[cfg(any(test, target_arch = "xtensa"))]
 use core::ffi::c_char;
 
 /// Maximum number of bytes read from a C `tag` pointer in `__esp_radio_printf`.
@@ -32,11 +33,9 @@ pub fn force_rf_clock_link() -> usize {
 /// # Safety
 /// `ptr` must be non-null and point to readable memory up to the first `NUL`
 /// byte or `N` bytes, whichever comes first.
+#[cfg(any(test, all(target_arch = "xtensa", feature = "sys-logs")))]
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
-unsafe fn read_bounded_sanitized<const N: usize>(
-    ptr: *const c_char,
-    buf: &mut [u8; N],
-) -> &str {
+unsafe fn read_bounded_sanitized<const N: usize>(ptr: *const c_char, buf: &mut [u8; N]) -> &str {
     let mut raw = [0u8; N];
     let mut raw_len = 0usize;
     while raw_len < N {
@@ -77,6 +76,7 @@ unsafe fn read_bounded_sanitized<const N: usize>(
     core::str::from_utf8(&buf[..out_len]).unwrap_or("")
 }
 
+#[cfg(any(test, all(target_arch = "xtensa", feature = "sys-logs")))]
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 fn push_sanitized_str<const N: usize>(s: &str, buf: &mut [u8; N], mut out_len: usize) -> usize {
     for ch in s.chars() {

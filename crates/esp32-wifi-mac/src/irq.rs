@@ -726,9 +726,9 @@ impl WifiIsrContext {
     ///   before calling this method.
     /// - If `Some`, `raw_rx_queue` must remain valid for the entire duration it
     ///   stays attached to this [`WifiIsrContext`].
-    pub unsafe fn set_raw_rx_queue<'a>(
+    pub unsafe fn set_raw_rx_queue(
         &mut self,
-        raw_rx_queue: Option<&'a IsrRawRxQueue<ISR_RAW_RX_CAP>>,
+        raw_rx_queue: Option<&IsrRawRxQueue<ISR_RAW_RX_CAP>>,
     ) {
         let next = raw_rx_queue.map(NonNull::from);
         let has_queue = next.is_some();

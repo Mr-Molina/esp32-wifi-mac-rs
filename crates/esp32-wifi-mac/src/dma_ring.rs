@@ -1941,8 +1941,10 @@ impl<const SLOTS: usize, const DESC_PER_SLOT: usize> Default for WifiTxRing<SLOT
 /// MAC controller state can reside in PSRAM.
 #[repr(C, align(4))]
 pub struct WifiDmaBuffers {
-    pub(crate) rx_ring: WifiRxRing<8, 1600>,
-    pub(crate) tx_slot: WifiTxSlot<1600>,
+    /// Hardware RX descriptor ring and frame buffers.
+    pub rx_ring: WifiRxRing<8, 1600>,
+    /// Hardware TX descriptor and frame buffer slot.
+    pub tx_slot: WifiTxSlot<1600>,
 }
 
 impl WifiDmaBuffers {
@@ -2109,6 +2111,137 @@ impl<'a> WifiDmaStorage for ExternalWifiDma<'a> {
 /// Convenience alias for [`ExternalWifiDma<'static>`] backed by `'static`
 /// internal-SRAM [`WifiDmaBuffers`].
 pub type StaticWifiDma = ExternalWifiDma<'static>;
+
+pub struct DmaBacking<T: 'static> {
+    external: Option<&'static mut T>,
+    inline: core::mem::MaybeUninit<T>,
+}
+
+impl<T: 'static> DmaBacking<T> {
+    /// Creates an inline-backed DMA container from an already-constructed value.
+    #[inline]
+    #[must_use]
+    pub const fn new_inline(val: T) -> Self {
+        Self {
+            external: None,
+            inline: core::mem::MaybeUninit::new(val),
+        }
+    }
+
+    /// Initializes an inline-backed DMA container directly inside `slot`
+    /// without staging `T` on the stack.
+    pub fn init_inline_in_place(
+        slot: &mut core::mem::MaybeUninit<Self>,
+        init_t: impl FnOnce(&mut core::mem::MaybeUninit<T>),
+    ) -> &mut Self {
+        let ptr = slot.as_mut_ptr();
+        // DEVIATION R9-1, R9-2: In-place MaybeUninit initialization avoids large stack temporaries on Xtensa. Approved by user on 2026-12-13.
+        // JUSTIFICATION: Initializes `DmaBacking` inline payload directly inside
+        // caller's `MaybeUninit` slot without copying `T` through the stack.
+        // SAFETY: `ptr` is non-null, properly aligned, `external` is set to `None`,
+        // and `init_t` initializes `inline` before `slot.assume_init_mut()`.
+        unsafe {
+            ptr::addr_of_mut!((*ptr).external).write(None);
+            let inline_slot = &mut *ptr::addr_of_mut!((*ptr).inline);
+            init_t(inline_slot);
+            slot.assume_init_mut()
+        }
+    }
+
+    /// Initializes an external-backed DMA container directly inside `slot`
+    /// pointing to a `'static` internal-DRAM buffer without touching `inline`.
+    pub fn init_external_in_place<'a>(
+        slot: &'a mut core::mem::MaybeUninit<Self>,
+        external: &'static mut T,
+    ) -> &'a mut Self {
+        let ptr = slot.as_mut_ptr();
+        // DEVIATION R9-1, R9-2: In-place MaybeUninit initialization binds external internal-DRAM DMA storage without staging `T` on the stack. Approved by user on 2026-12-13.
+        // JUSTIFICATION: Writes only the `Option<&'static mut T>` discriminant
+        // and pointer into `slot`, keeping `inline` validly uninitialized.
+        // SAFETY: `ptr` is non-null, properly aligned, `external` is initialized
+        // to `Some(...)`, and `Drop`/`Deref` never access `inline` when `external` is `Some`.
+        unsafe {
+            ptr::addr_of_mut!((*ptr).external).write(Some(external));
+            slot.assume_init_mut()
+        }
+    }
+}
+
+impl<T: 'static> Drop for DmaBacking<T> {
+    fn drop(&mut self) {
+        if self.external.is_none() {
+            // DEVIATION R9-1: Drop inline MaybeUninit payload when external backing is absent. Approved by user on 2026-12-13.
+            // JUSTIFICATION: `external.is_none()` proves `inline` was initialized.
+            // SAFETY: `self.inline` is initialized and never read again after drop.
+            unsafe {
+                self.inline.assume_init_drop();
+            }
+        }
+    }
+}
+
+impl<T: 'static> core::ops::Deref for DmaBacking<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        if let Some(ref ext) = self.external {
+            ext
+        } else {
+            // DEVIATION R9-1: Read initialized inline MaybeUninit payload when external backing is absent. Approved by user on 2026-12-13.
+            // JUSTIFICATION: `external.is_none()` invariant guarantees `inline` is initialized.
+            // SAFETY: `self.inline` was initialized by `new_inline` or `init_inline_in_place`.
+            unsafe { self.inline.assume_init_ref() }
+        }
+    }
+}
+
+impl<T: 'static> core::ops::DerefMut for DmaBacking<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        if let Some(ref mut ext) = self.external {
+            ext
+        } else {
+            // DEVIATION R9-1: Mutably borrow initialized inline MaybeUninit payload when external backing is absent. Approved by user on 2026-12-13.
+            // JUSTIFICATION: `external.is_none()` invariant guarantees `inline` is initialized.
+            // SAFETY: `self.inline` was initialized and uniquely borrowed via `&mut self`.
+            unsafe { self.inline.assume_init_mut() }
+        }
+    }
+}
+
+impl RxRingStorage for DmaBacking<WifiRxRing<8, 1600>> {
+    #[inline]
+    fn as_rx_ring(&self) -> &WifiRxRing<8, 1600> {
+        self
+    }
+
+    #[inline]
+    fn as_rx_ring_mut(&mut self) -> &mut WifiRxRing<8, 1600> {
+        self
+    }
+}
+
+impl TxSlotStorage for DmaBacking<WifiTxSlot<1600>> {
+    #[inline]
+    fn as_tx_slot(&self) -> &WifiTxSlot<1600> {
+        self
+    }
+
+    #[inline]
+    fn as_tx_slot_mut(&mut self) -> &mut WifiTxSlot<1600> {
+        self
+    }
+}
+
+/// Runtime inline-or-external DMA storage selector preserving unparameterized
+/// [`crate::smoltcp_phy::Esp32StaWifiDriver`] signatures for `klipper-cam-fw`.
+pub struct DynamicWifiDma;
+
+impl WifiDmaStorage for DynamicWifiDma {
+    type RxRing = DmaBacking<WifiRxRing<8, 1600>>;
+    type TxSlot = DmaBacking<WifiTxSlot<1600>>;
+}
 
 #[cfg(test)]
 mod tests {
