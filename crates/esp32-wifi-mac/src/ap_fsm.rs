@@ -2434,34 +2434,32 @@ impl ApMacCore {
             return;
         }
 
-        if self.config.security != ApSecurity::Open {
-            if let Some(idx) = self.find_client_slot(&parsed.addr2) {
-                if let Some(existing) = self.clients[idx].as_ref() {
-                    if existing.key_mgmt == WPA_KEY_MGMT_SAE
-                        && existing.state != ApClientState::SaeCommitSent
-                    {
-                        return;
-                    }
-                    if matches!(
-                        existing.state,
-                        ApClientState::Authorized
-                            | ApClientState::GroupRekeySent
-                            | ApClientState::FourWayM1Sent
-                            | ApClientState::FourWayM3Sent
+        if let Some(idx) = self.find_client_slot(&parsed.addr2) {
+            if let Some(existing) = self.clients[idx].as_ref() {
+                if existing.key_mgmt == WPA_KEY_MGMT_SAE
+                    && existing.state != ApClientState::SaeCommitSent
+                {
+                    return;
+                }
+                if matches!(
+                    existing.state,
+                    ApClientState::Authorized
+                        | ApClientState::GroupRekeySent
+                        | ApClientState::FourWayM1Sent
+                        | ApClientState::FourWayM3Sent
+                ) {
+                    let seq = self.next_seq();
+                    if let Ok(len) = build_open_auth_resp(
+                        &parsed.addr2,
+                        &self.config.ap_mac,
+                        2,
+                        STATUS_SUCCESS,
+                        seq,
+                        &mut buf,
                     ) {
-                        let seq = self.next_seq();
-                        if let Ok(len) = build_open_auth_resp(
-                            &parsed.addr2,
-                            &self.config.ap_mac,
-                            2,
-                            STATUS_SUCCESS,
-                            seq,
-                            &mut buf,
-                        ) {
-                            let _ = sink.send_mpdu(&buf[..len], WifiPhyRate::Rate1mL, true);
-                        }
-                        return;
+                        let _ = sink.send_mpdu(&buf[..len], WifiPhyRate::Rate1mL, true);
                     }
+                    return;
                 }
             }
         }
@@ -5825,5 +5823,33 @@ mod tests {
         );
         assert!(!ap.buffer_eth_if_ps(&oversized_eth));
         assert_eq!(sink.count, 0);
+    }
+
+    #[test]
+    fn open_auth_preserves_already_authorized_client() {
+        let cfg = ApConfig::for_setup_mac(AP_MAC, 1);
+        let mut ap = ApMacCore::new(cfg).expect("ap");
+        let mut sink = RecordingSink::new();
+        let mut eth_out = [0u8; 1536];
+        let sta = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x91];
+
+        let aid = associate_sta(&mut ap, &mut sink, sta, 100);
+        assert_eq!(aid, 1);
+        assert!(ap.is_authorized(&sta));
+        assert_eq!(ap.associated_client_count(), 1);
+        sink.clear();
+
+        // Impersonated Open Auth (seq 1) with a fresh 802.11 sequence number
+        // must not reset the already-authorized Open client.
+        let mut auth = [0u8; 64];
+        let len = build_open_auth_req(&mut auth, AP_MAC, sta, 20).expect("auth");
+        ap.handle_rx_mpdu(&auth[..len], 200, &mut sink, &mut eth_out);
+
+        assert_eq!(sink.count, 1);
+        let (seq, status) = parse_auth_resp(sink.last_frame()).expect("auth resp");
+        assert_eq!(seq, 2);
+        assert_eq!(status, 0);
+        assert!(ap.is_authorized(&sta));
+        assert_eq!(ap.associated_client_count(), 1);
     }
 }

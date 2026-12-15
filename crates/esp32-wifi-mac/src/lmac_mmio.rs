@@ -3247,7 +3247,11 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             let r3104 = self.bus.read_reg(regs::MAC_RX_REG_3104) & 0xFFFF;
             self.bus.write_reg(
                 regs::MAC_RX_REG_3104,
-                if enable { r3104 | ctrl_mask } else { r3104 },
+                if enable {
+                    r3104 | ctrl_mask
+                } else {
+                    r3104 & !ctrl_mask
+                },
             );
 
             let r30f8 = self.bus.read_reg(regs::MAC_RX_REG_30F8);
@@ -5104,6 +5108,7 @@ mod tests {
 
         hal.set_sniffer_mode(false, false, 0x000C);
         assert_eq!(hal.bus().reg(reg_map.int_enable), unrelated_int);
+        assert_eq!(hal.bus().reg(regs::MAC_RX_REG_3104), 0x0000_0100);
         assert_eq!(hal.bus().reg(regs::MAC_RX_REG_30F8), 0x0500_0200);
         assert_eq!(hal.bus().reg(regs::MAC_RX_REG_30FC), 0x0500_0400);
     }

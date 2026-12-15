@@ -2836,9 +2836,23 @@ impl StaMacCore {
                 mgmt_group_supp,
                 rsn_caps,
             );
-            let (mut ie, mut ie_len) = connect_res.map_err(StaError::Handshake)?;
-            let dh_len = build_owe_dh_ie(SAE_GROUP_P256, owe.public_key_x(), &mut ie[ie_len..])
-                .map_err(|_| StaError::InvalidConfig)?;
+            let (mut ie, mut ie_len) = match connect_res {
+                Ok(res) => res,
+                Err(e) => {
+                    self.record_bssid_failure(candidate.bssid);
+                    let _ = self.handle_disconnection(now_ms, sink);
+                    return Err(StaError::Handshake(e));
+                }
+            };
+            let dh_len =
+                match build_owe_dh_ie(SAE_GROUP_P256, owe.public_key_x(), &mut ie[ie_len..]) {
+                    Ok(len) => len,
+                    Err(_) => {
+                        self.record_bssid_failure(candidate.bssid);
+                        let _ = self.handle_disconnection(now_ms, sink);
+                        return Err(StaError::InvalidConfig);
+                    }
+                };
             ie_len += dh_len;
             self.owe = Some(owe);
             (ie, ie_len)
@@ -9528,5 +9542,56 @@ mod tests {
             enc_type: 0x0001,
         });
         assert!(fsm.wps_connect_config().is_none());
+    }
+
+    #[test]
+    fn test_logic_066_owe_connect_res_error_records_bssid_failure_and_disconnects() {
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x66];
+        let mut fsm = StaMacCore::new(sta_mac);
+        let cfg = StaConnectConfig::from_slices(b"OweNet", b"", None, -90).expect("cfg");
+        fsm.apply_connect_config(cfg).expect("apply cfg");
+        fsm.state = StaState::Scanning;
+
+        let mut rsn = [0u8; 64];
+        let rsn_len = esp32_wpa2::ie::gen_wpa_ie(
+            WPA_PROTO_RSN,
+            WPA_CIPHER_CCMP,
+            WPA_CIPHER_CCMP,
+            WPA_KEY_MGMT_OWE,
+            PmfConfig::Required.rsn_caps(),
+            WPA_CIPHER_AES_128_CMAC,
+            &mut rsn,
+        )
+        .expect("rsn");
+        let mut bcn = [0u8; 128];
+        bcn[0] = 0x80;
+        bcn[4..10].fill(0xFF);
+        bcn[10..16].copy_from_slice(&bssid);
+        bcn[16..22].copy_from_slice(&bssid);
+        bcn[34] = 0x11;
+        let mut p = 36;
+        bcn[p] = 0;
+        bcn[p + 1] = 6;
+        bcn[p + 2..p + 8].copy_from_slice(b"OweNet");
+        p += 8;
+        bcn[p..p + 3].copy_from_slice(&[3, 1, 6]);
+        p += 3;
+        bcn[p..p + rsn_len].copy_from_slice(&rsn[..rsn_len]);
+        p += rsn_len;
+
+        fsm.record_scan_beacon(&bcn[..p], -45);
+        assert_eq!(fsm.candidate_count, 1);
+        // Force `start_connect_with_pmk` to return Err while keeping RSN IE parseable as OWE.
+        fsm.candidates[0].proto = 0;
+
+        let mut sink = MockSink::new();
+        let err = fsm
+            .finish_scan_sweep(1_000, &mut sink)
+            .expect_err("OWE setup must fail with invalid proto");
+        assert!(matches!(err, StaError::Handshake(_)));
+        assert_eq!(fsm.state(), StaState::Disconnected);
+        assert_eq!(fsm.failed_bssid_len, 1);
+        assert_eq!(fsm.failed_bssids[0], bssid);
     }
 }

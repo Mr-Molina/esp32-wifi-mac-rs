@@ -2917,6 +2917,9 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         self.ap_rx_queue.clear();
         self.diag.last_connected_rx_info = None;
         self.diag.last_non_beacon_rx = None;
+        self.promiscuous_enabled = false;
+        self.promiscuous_filter = crate::sniffer::PromiscuousFilter::NONE;
+        self.promiscuous_cb = None;
         tx.initialized = false;
         #[cfg(feature = "esp-now")]
         self.zeroize_espnow();
@@ -5005,6 +5008,45 @@ mod tests {
             ctrl_ref.lmac().bus().read_reg(crypto_disable_reg),
             0x0003_0000
         );
+
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    #[test]
+    fn shutdown_resets_promiscuous_state_and_callback() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        fn dummy_promiscuous_cb(_mpdu: &[u8], _ctrl: &crate::dma_ring::WifiRxCtrl) {}
+
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+
+        let mut ctrl = Box::pin(WifiController::new(bus));
+        ctrl.as_mut()
+            .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
+            .expect("init_pinned");
+
+        // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+        let ctrl_ref = unsafe { ctrl.as_mut().get_unchecked_mut() };
+        let filter =
+            crate::sniffer::PromiscuousFilter::MGMT | crate::sniffer::PromiscuousFilter::FCSFAIL;
+        ctrl_ref.set_promiscuous(true, filter, Some(dummy_promiscuous_cb));
+
+        assert!(ctrl_ref.promiscuous_enabled);
+        assert_eq!(ctrl_ref.promiscuous_filter, filter);
+        assert!(ctrl_ref.promiscuous_cb.is_some());
+
+        ctrl_ref.shutdown();
+
+        assert!(!ctrl_ref.promiscuous_enabled);
+        assert_eq!(
+            ctrl_ref.promiscuous_filter,
+            crate::sniffer::PromiscuousFilter::NONE
+        );
+        assert!(ctrl_ref.promiscuous_cb.is_none());
 
         crate::phy_bridge::host_mock_reset();
     }
