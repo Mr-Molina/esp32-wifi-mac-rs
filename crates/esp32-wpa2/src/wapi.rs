@@ -552,6 +552,7 @@ pub struct WapiStaStateMachine {
     /// Key Encryption Key (KEK, derived[48..64]) for decrypting multicast NMK.
     mck: [u8; 16],
     pending_unicast: Option<PendingWapiUnicast>,
+    last_key_ann_id: [u8; 16],
     pkt_seq: u16,
     state: WapiState,
 }
@@ -564,6 +565,7 @@ impl Drop for WapiStaStateMachine {
         zeroize_bytes(&mut self.ap_challenge);
         zeroize_bytes(&mut self.mak);
         zeroize_bytes(&mut self.mck);
+        zeroize_bytes(&mut self.last_key_ann_id);
         if let Some(ref mut u) = self.usk {
             u.zeroize();
         }
@@ -596,6 +598,7 @@ impl WapiStaStateMachine {
             mak: [0u8; 16],
             mck: [0u8; 16],
             pending_unicast: None,
+            last_key_ann_id: [0u8; 16],
             pkt_seq: 1,
             state: WapiState::WaitUnicastReq,
         }
@@ -619,6 +622,7 @@ impl WapiStaStateMachine {
             mak: [0u8; 16],
             mck: [0u8; 16],
             pending_unicast: None,
+            last_key_ann_id: [0u8; 16],
             pkt_seq: 1,
             state: WapiState::Init,
         }
@@ -823,6 +827,7 @@ impl WapiStaStateMachine {
                     p.zeroize();
                 }
                 self.pending_unicast = None;
+                self.last_key_ann_id = [0u8; 16];
                 if self.state != WapiState::Connected {
                     self.state = WapiState::WaitMulticastNotif;
                 }
@@ -850,11 +855,14 @@ impl WapiStaStateMachine {
                     return Err(WapiError::MicMismatch);
                 }
 
+                let mut iv = [0u8; 16];
+                iv.copy_from_slice(&body[15..31]);
+                if iv <= self.last_key_ann_id {
+                    return Err(WapiError::InvalidFrame);
+                }
                 let msk_id = body[1] & 0x01;
                 let mut nmk = [0u8; 32];
                 nmk.copy_from_slice(&body[32..64]);
-                let mut iv = [0u8; 16];
-                iv.copy_from_slice(&body[15..31]);
                 sms4_ofb_crypt(&self.mck, &iv, &mut nmk);
                 let mut mek = [0u8; 16];
                 let mut mck_key = [0u8; 16];
@@ -885,6 +893,7 @@ impl WapiStaStateMachine {
                     }
                 };
                 self.next_seq();
+                self.last_key_ann_id = iv;
                 self.msk = Some(WapiKeyPair {
                     enc_key: mek,
                     mic_key: mck_key,
@@ -1070,6 +1079,12 @@ mod tests {
         assert_eq!(msk.mic_key, [0x77u8; 16]);
         assert_eq!(msk.key_idx, 1);
 
+        // Replaying the same MulticastKeyNotif (equal key_ann_id) is rejected.
+        assert_eq!(
+            sta.on_rx_wai(&pkt[..mlen], &sta_nonce, &mut out),
+            Err(WapiError::InvalidFrame)
+        );
+
         // Cert-mode Init state rejects UnicastKeyNegReq and MulticastKeyNotif.
         let mut cert_sta = WapiStaStateMachine::from_cert_bk(bk, sta_mac, ap_mac);
         assert_eq!(
@@ -1184,7 +1199,14 @@ mod tests {
         );
         assert_eq!(sta.unicast_key(), Some(orig_usk));
 
-        // MulticastKeyNotif signed with original live MAK1/KEK1 must still succeed!
+        // MulticastKeyNotif signed with original live MAK1/KEK1 and a fresh key_ann_id must still succeed!
+        let key_ann2 = [0x34u8; 16];
+        mnotif[15..31].copy_from_slice(&key_ann2);
+        let mut enc_nmk2 = [0x44u8; 32];
+        sms4_ofb_crypt(&kek1, &key_ann2, &mut enc_nmk2);
+        mnotif[32..64].copy_from_slice(&enc_nmk2);
+        let mmic2 = hmac_sha256_vector(&mak1, &[&mnotif[..64]]);
+        mnotif[64..84].copy_from_slice(&mmic2[..20]);
         let mlen2 =
             build_wai_packet(WaiSubtype::MulticastKeyNotif, 6, &mnotif, &mut pkt).expect("mnotif2");
         assert!(sta.on_rx_wai(&pkt[..mlen2], &nonce2, &mut out).is_ok());

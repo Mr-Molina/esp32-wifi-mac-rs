@@ -1280,8 +1280,17 @@ fn b64_decode(src: &[u8], out: &mut [u8]) -> Result<usize, DppError> {
     if !src.len().is_multiple_of(4) {
         return Err(DppError::InvalidUri);
     }
+    let chunks = src.as_chunks::<4>().0;
+    let num_chunks = chunks.len();
     let mut oi = 0;
-    for chunk in src.as_chunks::<4>().0 {
+    for (ci, chunk) in chunks.iter().enumerate() {
+        let is_last = ci + 1 == num_chunks;
+        if (chunk[2] == b'=' || chunk[3] == b'=') && !is_last {
+            return Err(DppError::InvalidUri);
+        }
+        if chunk[2] == b'=' && chunk[3] != b'=' {
+            return Err(DppError::InvalidUri);
+        }
         let v0 = b64_val(chunk[0]).ok_or(DppError::InvalidUri)?;
         let v1 = b64_val(chunk[1]).ok_or(DppError::InvalidUri)?;
         if oi >= out.len() {
@@ -2148,5 +2157,14 @@ mod tests {
         };
         assert_eq!(bad_cfg.ssid_bytes().len(), 32);
         assert_eq!(bad_cfg.passphrase_bytes().len(), 64);
+    }
+
+    #[test]
+    fn test_b64_decode_rejects_non_canonical_padding() {
+        let mut out = [0u8; 16];
+        assert_eq!(b64_decode(b"AB=C", &mut out), Err(DppError::InvalidUri));
+        assert_eq!(b64_decode(b"AA==AAAA", &mut out), Err(DppError::InvalidUri));
+        assert_eq!(b64_decode(b"AAA=AAAA", &mut out), Err(DppError::InvalidUri));
+        assert_eq!(b64_decode(b"AAAAQQ==", &mut out), Ok(4));
     }
 }

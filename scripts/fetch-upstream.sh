@@ -69,7 +69,7 @@ fetch_one() {
   current_tmp="${tmp}"
 
   echo "fetch-upstream: downloading ${name} ${VERSION}" >&2
-  curl --proto '=https' --tlsv1.2 -sSfL --retry 5 -o "${tmp}/crate.tar.gz" "${url}"
+  curl --proto '=https' --tlsv1.2 -sSfL --connect-timeout 15 --max-time 300 --retry 5 -o "${tmp}/crate.tar.gz" "${url}"
 
   local actual
   actual="$(sha256sum "${tmp}/crate.tar.gz" | cut -d' ' -f1)"

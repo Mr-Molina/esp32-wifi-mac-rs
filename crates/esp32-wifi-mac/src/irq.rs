@@ -794,7 +794,7 @@ fn isr_mmio_barrier() {
 // DEVIATION R9-6: Trait object `&mut dyn WifiMmioBus` matches cross-target ISR context bus signature with zero recursion. Approved by Jose Molina on 2026-12-14.
 #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
 #[link_section = ".iram1.text"]
-fn reload_rx_dma_iram(_bus: &mut dyn WifiMmioBus, ring: &WifiRxRing<8, 1600>) -> bool {
+fn reload_rx_dma_iram(ring: &WifiRxRing<8, 1600>) -> bool {
     crate::phy_bridge::with_mmio_rmw_lock(|| {
         let r = isr_mmio_read(regs::RX_CTRL_REG);
         isr_mmio_write(regs::RX_CTRL_REG, r | regs::RX_CTRL_BIT_RELOAD);
@@ -897,12 +897,6 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
     // JUSTIFICATION: Caller guarantees `ctx` is non-null and valid for ISR duration.
     // SAFETY: Exclusive ISR access to `WifiIsrContext` checked non-null above.
     let ctx_ref = unsafe { &mut *ctx };
-    if ctx_ref.bus.is_null() {
-        return;
-    }
-    // JUSTIFICATION: `ctx_ref.bus` was checked non-null and points to a valid MMIO bus.
-    // SAFETY: Caller guarantees `bus` outlives the ISR invocation.
-    let bus = unsafe { &mut *ctx_ref.bus };
 
     #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
     let status = {
@@ -922,6 +916,16 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
             }
         }
         st
+    };
+
+    #[cfg(not(all(target_arch = "xtensa", feature = "esp32")))]
+    let bus = {
+        if ctx_ref.bus.is_null() {
+            return;
+        }
+        // JUSTIFICATION: `ctx_ref.bus` was checked non-null and points to a valid MMIO bus.
+        // SAFETY: Caller guarantees `bus` outlives the ISR invocation.
+        unsafe { &mut *ctx_ref.bus }
     };
 
     #[cfg(not(all(target_arch = "xtensa", feature = "esp32")))]
@@ -973,10 +977,16 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
                     }
                 }
 
-                if recycled > 0 && !reload_rx_dma_iram(bus, rx_ring) {
-                    WIFI_IRQ_NOTIFY
-                        .rx_reload_timeouts
-                        .fetch_add(1, Ordering::Relaxed);
+                if recycled > 0 {
+                    #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
+                    let reloaded = reload_rx_dma_iram(rx_ring);
+                    #[cfg(not(all(target_arch = "xtensa", feature = "esp32")))]
+                    let reloaded = reload_rx_dma_iram(bus, rx_ring);
+                    if !reloaded {
+                        WIFI_IRQ_NOTIFY
+                            .rx_reload_timeouts
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
         }

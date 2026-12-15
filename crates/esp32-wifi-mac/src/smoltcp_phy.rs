@@ -113,13 +113,16 @@ impl smoltcp::phy::RxToken for StaRxToken<'_> {
 
 /// External overflow queue receiving decapsulated Ethernet RX frames when
 /// the driver's fixed-capacity internal RX queue is full (`GAP-07`).
-pub trait ExternalRxSpillQueue {
+///
+/// Implementations must be lock-free SPSC and `Sync` so producer/consumer
+/// access never requires `&mut` aliasing.
+pub trait ExternalRxSpillQueue: Sync {
     /// Pushes a decapsulated Ethernet frame into the external queue, returning
     /// `true` if accepted.
-    fn push(&mut self, frame: &[u8]) -> bool;
+    fn push(&self, frame: &[u8]) -> bool;
     /// Pops the next queued Ethernet frame into `out`, returning its byte
     /// length if non-empty.
-    fn pop(&mut self, out: &mut [u8]) -> Option<usize>;
+    fn pop(&self, out: &mut [u8]) -> Option<usize>;
     /// Returns the number of frames currently stored in the external queue.
     fn len(&self) -> usize;
     /// Returns `true` when the external queue contains no frames.
@@ -5321,50 +5324,69 @@ mod tests {
     }
 
     struct FixedSpillQueue {
-        frames: [[u8; 64]; 8],
-        lens: [usize; 8],
-        head: usize,
-        tail: usize,
-        count: usize,
+        frames: core::cell::UnsafeCell<[[u8; 64]; 8]>,
+        lens: core::cell::UnsafeCell<[usize; 8]>,
+        head: core::sync::atomic::AtomicUsize,
+        tail: core::sync::atomic::AtomicUsize,
     }
+
+    // SAFETY: FixedSpillQueue is a single-producer single-consumer lock-free ring
+    // synchronized via Acquire/Release operations on `head` and `tail`.
+    unsafe impl Sync for FixedSpillQueue {}
 
     impl FixedSpillQueue {
         const fn new() -> Self {
             Self {
-                frames: [[0u8; 64]; 8],
-                lens: [0; 8],
-                head: 0,
-                tail: 0,
-                count: 0,
+                frames: core::cell::UnsafeCell::new([[0u8; 64]; 8]),
+                lens: core::cell::UnsafeCell::new([0; 8]),
+                head: core::sync::atomic::AtomicUsize::new(0),
+                tail: core::sync::atomic::AtomicUsize::new(0),
             }
         }
     }
 
     impl ExternalRxSpillQueue for FixedSpillQueue {
-        fn push(&mut self, frame: &[u8]) -> bool {
-            if self.count >= 8 || frame.len() > 64 {
+        fn push(&self, frame: &[u8]) -> bool {
+            let tail = self.tail.load(core::sync::atomic::Ordering::Relaxed);
+            let head = self.head.load(core::sync::atomic::Ordering::Acquire);
+            if tail.wrapping_sub(head) >= 8 || frame.len() > 64 {
                 return false;
             }
-            self.frames[self.tail][..frame.len()].copy_from_slice(frame);
-            self.lens[self.tail] = frame.len();
-            self.tail = (self.tail + 1) % 8;
-            self.count += 1;
+            let slot = tail % 8;
+            // SAFETY: SPSC producer owns `slot` while `tail - head < 8` and `frame.len() <= 64`.
+            unsafe {
+                let dst = self.frames.get().cast::<[u8; 64]>().add(slot).cast::<u8>();
+                core::ptr::copy_nonoverlapping(frame.as_ptr(), dst, frame.len());
+                *self.lens.get().cast::<usize>().add(slot) = frame.len();
+            }
+            self.tail
+                .store(tail.wrapping_add(1), core::sync::atomic::Ordering::Release);
             true
         }
 
-        fn pop(&mut self, out: &mut [u8]) -> Option<usize> {
-            if self.count == 0 {
+        fn pop(&self, out: &mut [u8]) -> Option<usize> {
+            let head = self.head.load(core::sync::atomic::Ordering::Relaxed);
+            let tail = self.tail.load(core::sync::atomic::Ordering::Acquire);
+            if head == tail {
                 return None;
             }
-            let n = self.lens[self.head].min(out.len());
-            out[..n].copy_from_slice(&self.frames[self.head][..n]);
-            self.head = (self.head + 1) % 8;
-            self.count -= 1;
+            let slot = head % 8;
+            // SAFETY: SPSC consumer owns `slot` while `head != tail`.
+            let n = unsafe {
+                let len = (*self.lens.get().cast::<usize>().add(slot)).min(out.len());
+                let src = self.frames.get().cast::<[u8; 64]>().add(slot).cast::<u8>();
+                core::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), len);
+                len
+            };
+            self.head
+                .store(head.wrapping_add(1), core::sync::atomic::Ordering::Release);
             Some(n)
         }
 
         fn len(&self) -> usize {
-            self.count
+            let tail = self.tail.load(core::sync::atomic::Ordering::Acquire);
+            let head = self.head.load(core::sync::atomic::Ordering::Acquire);
+            tail.wrapping_sub(head)
         }
     }
 
@@ -5442,8 +5464,8 @@ mod tests {
             sim_hw_rx_slot(drv, (head + i) % 8, 0xD8, 0, 42, 42, &mpdu);
         }
 
-        let mut spill = FixedSpillQueue::new();
-        drv.poll_with_rx_spill(200, &mut spill)
+        let spill = FixedSpillQueue::new();
+        drv.poll_with_rx_spill(200, &spill)
             .expect("poll_with_rx_spill");
         assert_eq!(spill.len(), 2);
         let mut out = [0u8; 64];

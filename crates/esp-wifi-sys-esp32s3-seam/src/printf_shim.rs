@@ -6,6 +6,8 @@
 //! ISR-safe and non-blocking. If both `log` and `defmt` features are enabled
 //! via Cargo feature unification, only `log` emits to avoid duplicate lines.
 
+#[cfg(target_arch = "xtensa")]
+use core::arch::global_asm;
 use core::ffi::c_char;
 
 /// Maximum number of bytes read from a C `tag` pointer in `__esp_radio_printf`.
@@ -109,7 +111,7 @@ fn push_sanitized_str<const N: usize>(s: &str, buf: &mut [u8; N], mut out_len: u
 #[cfg(all(target_arch = "xtensa", feature = "sys-logs"))]
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 #[no_mangle]
-unsafe extern "C" fn __esp_radio_printf(tag: *const c_char, msg: *const c_char) {
+unsafe extern "C" fn __esp_wifi_sys_esp32s3_printf_shim(tag: *const c_char, msg: *const c_char) {
     let _ = core::hint::black_box(force_rf_clock_link());
     if tag.is_null() || msg.is_null() {
         return;
@@ -143,9 +145,35 @@ unsafe extern "C" fn __esp_radio_printf(tag: *const c_char, msg: *const c_char) 
 #[cfg(all(target_arch = "xtensa", not(feature = "sys-logs")))]
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 #[no_mangle]
-unsafe extern "C" fn __esp_radio_printf(_tag: *const c_char, _msg: *const c_char) {
+unsafe extern "C" fn __esp_wifi_sys_esp32s3_printf_shim(_tag: *const c_char, _msg: *const c_char) {
     let _ = core::hint::black_box(force_rf_clock_link());
 }
+
+// JUSTIFICATION: Emit a weak `__esp_radio_printf` trampoline in assembly so
+// external radio crates (e.g., `esp-radio` under `btdm`) or sibling Xtensa
+// seam crates can coexist without duplicate strong symbol collisions.
+// SAFETY: Follows the Xtensa Call8 windowed ABI (`entry`/`retw.n`) and forwards
+// `(tag, msg)` in `a2`/`a3` to the crate-scoped `__esp_wifi_sys_esp32s3_printf_shim`
+// symbol in `.iram1.text`.
+#[cfg(target_arch = "xtensa")]
+global_asm!(
+    r#".pushsection .iram1.text.__esp_radio_printf,"ax",@progbits"#,
+    ".align 4",
+    ".L__esp_radio_printf_target:",
+    ".word __esp_wifi_sys_esp32s3_printf_shim",
+    ".weak __esp_radio_printf",
+    ".type __esp_radio_printf,@function",
+    ".align 4",
+    "__esp_radio_printf:",
+    "entry a1, 32",
+    "mov.n a10, a2",
+    "mov.n a11, a3",
+    "l32r a8, .L__esp_radio_printf_target",
+    "callx8 a8",
+    "retw.n",
+    ".size __esp_radio_printf, .-__esp_radio_printf",
+    ".popsection",
+);
 
 #[cfg(test)]
 mod tests {

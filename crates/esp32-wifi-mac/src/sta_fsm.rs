@@ -4016,12 +4016,14 @@ impl StaMacCore {
                             return Err(StaError::InvalidConfig);
                         }
                     };
-                    if let Some(msk) = eap.msk() {
-                        let mut pmk = [0u8; 32];
-                        pmk.copy_from_slice(&msk[..32]);
-                        self.wpa.set_pmk(&pmk);
-                        volatile_zeroize(&mut pmk);
-                        self.eap_authenticated = true;
+                    if eap.is_succeeded() {
+                        if let Some(msk) = eap.msk() {
+                            let mut pmk = [0u8; 32];
+                            pmk.copy_from_slice(&msk[..32]);
+                            self.wpa.set_pmk(&pmk);
+                            volatile_zeroize(&mut pmk);
+                            self.eap_authenticated = true;
+                        }
                     }
                     if from_scratch {
                         volatile_zeroize(&mut self.tx_buf[..eapol_start + eapol_len]);
@@ -4079,14 +4081,23 @@ impl StaMacCore {
                     9
                 };
                 let mut wsc_out = [0u8; 512];
-                let step = if eapol_payload[8] == 1 {
+                let step_res = if eapol_payload[8] == 1 {
                     // EAP-Request/Identity -> send WSC M1
                     wps.build_m1(&mut wsc_out)
                         .map(WpsStep::SendMessage)
-                        .map_err(|_| StaError::InvalidConfig)?
+                        .map_err(|_| StaError::InvalidConfig)
                 } else {
                     wps.handle_message(&eapol_payload[wsc_offset..], &mut wsc_out)
-                        .map_err(|_| StaError::InvalidConfig)?
+                        .map_err(|_| StaError::InvalidConfig)
+                };
+                let step = match step_res {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if from_scratch {
+                            volatile_zeroize(&mut self.tx_buf[..eapol_start + eapol_len]);
+                        }
+                        return Err(e);
+                    }
                 };
                 let tx_len = match step {
                     WpsStep::SendMessage(n) => n,

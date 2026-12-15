@@ -896,7 +896,7 @@ impl XtensaPhySession {
 
                 if check_failed {
                     let mut fresh = cal_data_from_bytes(&[]);
-                    with_mmio_rmw_lock(|| {
+                    let full_res = with_mmio_rmw_lock(|| {
                         // JUSTIFICATION: Fallback to `PhyCalMode::Full` when cached
                         // calibration data fails checksum/version validation.
                         // SAFETY: `PHY_INIT_DATA_DEFAULT` and `fresh` are valid structs;
@@ -907,17 +907,20 @@ impl XtensaPhySession {
                                 &mut fresh,
                                 PhyCalMode::Full
                                     as esp_wifi_sys_esp32::include::esp_phy_calibration_mode_t,
-                            );
+                            )
                         }
                     });
-                    cal_data_to_bytes(&fresh, &mut cal_buf);
-                    store.save(&cal_buf);
+                    if full_res == 0 {
+                        cal_data_to_bytes(&fresh, &mut cal_buf);
+                        cal_buf[CAL_STRUCT_LEN..].fill(0);
+                        store.save(&cal_buf);
+                    }
                 }
                 guard
             } else {
                 let guard = esp_phy::enable_phy();
                 let mut fresh = cal_data_from_bytes(&[]);
-                with_mmio_rmw_lock(|| {
+                let full_res = with_mmio_rmw_lock(|| {
                     // JUSTIFICATION: Performs full RF calibration via `libphy.a`
                     // `register_chipv7_phy` on cold boot or forced recalibration.
                     // SAFETY: `PHY_INIT_DATA_DEFAULT` and `fresh` are valid structs;
@@ -928,11 +931,14 @@ impl XtensaPhySession {
                             &mut fresh,
                             PhyCalMode::Full
                                 as esp_wifi_sys_esp32::include::esp_phy_calibration_mode_t,
-                        );
+                        )
                     }
                 });
-                cal_data_to_bytes(&fresh, &mut cal_buf);
-                store.save(&cal_buf);
+                if full_res == 0 {
+                    cal_data_to_bytes(&fresh, &mut cal_buf);
+                    cal_buf[CAL_STRUCT_LEN..].fill(0);
+                    store.save(&cal_buf);
+                }
                 guard
             };
 

@@ -525,14 +525,18 @@ impl EapClient {
         }
     }
 
-    /// Return the 64-byte Master Session Key (`MSK`) once derived.
+    /// Return the 64-byte Master Session Key (`MSK`) once EAP-Success is verified.
     pub fn msk(&self) -> Option<&[u8; 64]> {
-        self.msk.as_ref()
+        if self.succeeded && !self.failed {
+            self.msk.as_ref()
+        } else {
+            None
+        }
     }
 
     /// Return the 32-byte Pairwise Master Key (`&MSK[..32]`) for `WpaStaStateMachine::set_pmk`.
     pub fn pmk(&self) -> Option<[u8; 32]> {
-        self.msk.map(|m| {
+        self.msk().map(|m| {
             let mut pmk = [0u8; 32];
             pmk.copy_from_slice(&m[..32]);
             pmk

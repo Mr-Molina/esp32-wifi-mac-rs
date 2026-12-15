@@ -991,9 +991,7 @@ impl TlsSession {
 
             // Server state machine (for loopback E2E testing)
             (TlsRole::Server, HsState::WaitClientHello, HS_CLIENT_HELLO) => {
-                if body.len() < 34 {
-                    return Err(EapError::TlsHandshakeFailed);
-                }
+                validate_client_hello_body(body)?;
                 self.client_random.copy_from_slice(&body[2..34]);
                 self.transcript.extend_from_slice(full_msg);
                 self.send_server_flight()?;
@@ -1394,6 +1392,73 @@ fn parse_certificate_list(body: &[u8]) -> Result<Vec<&[u8]>, EapError> {
     Ok(certs)
 }
 
+fn validate_client_hello_body(body: &[u8]) -> Result<(), EapError> {
+    // Version (2) + Random (32) + SessionID len (1) + CipherSuites len (2) + Compression len (1)
+    if body.len() < 38 {
+        return Err(EapError::TlsHandshakeFailed);
+    }
+    let version = u16::from_be_bytes([body[0], body[1]]);
+    if version != TLS_VERSION_1_2 {
+        return Err(EapError::TlsHandshakeFailed);
+    }
+    let sid_len = usize::from(body[34]);
+    let cs_off = 35usize
+        .checked_add(sid_len)
+        .ok_or(EapError::TlsHandshakeFailed)?;
+    if sid_len > 32 || body.len() < cs_off + 2 {
+        return Err(EapError::TlsHandshakeFailed);
+    }
+    let cs_len = u16::from_be_bytes([body[cs_off], body[cs_off + 1]]) as usize;
+    if cs_len < 2 || cs_len % 2 != 0 {
+        return Err(EapError::TlsHandshakeFailed);
+    }
+    let comp_off = cs_off
+        .checked_add(2 + cs_len)
+        .ok_or(EapError::TlsHandshakeFailed)?;
+    if body.len() < comp_off + 1 {
+        return Err(EapError::TlsHandshakeFailed);
+    }
+    let suites = &body[cs_off + 2..comp_off];
+    if !suites
+        .chunks_exact(2)
+        .any(|c| u16::from_be_bytes([c[0], c[1]]) == TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
+    {
+        return Err(EapError::TlsHandshakeFailed);
+    }
+    let comp_len = usize::from(body[comp_off]);
+    let ext_off = comp_off
+        .checked_add(1 + comp_len)
+        .ok_or(EapError::TlsHandshakeFailed)?;
+    if comp_len == 0 || body.len() < ext_off {
+        return Err(EapError::TlsHandshakeFailed);
+    }
+    if !body[comp_off + 1..ext_off].contains(&0) {
+        return Err(EapError::TlsHandshakeFailed);
+    }
+    if ext_off < body.len() {
+        if body.len() < ext_off + 2 {
+            return Err(EapError::TlsHandshakeFailed);
+        }
+        let ext_len = u16::from_be_bytes([body[ext_off], body[ext_off + 1]]) as usize;
+        if ext_off + 2 + ext_len != body.len() {
+            return Err(EapError::TlsHandshakeFailed);
+        }
+        let mut pos = ext_off + 2;
+        while pos < body.len() {
+            if body.len() - pos < 4 {
+                return Err(EapError::TlsHandshakeFailed);
+            }
+            let item_len = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
+            pos += 4;
+            if body.len() - pos < item_len {
+                return Err(EapError::TlsHandshakeFailed);
+            }
+            pos += item_len;
+        }
+    }
+    Ok(())
+}
+
 fn validate_certificate_request_body(body: &[u8]) -> Result<(), EapError> {
     // TLS 1.2 CertificateRequest (RFC 5246 §7.4.4):
     //   certificate_types<1..2^8-1>
@@ -1773,5 +1838,59 @@ mod tests {
             cli.feed_incoming(&valid_rec),
             Err(EapError::TlsHandshakeFailed)
         );
+    }
+
+    #[test]
+    fn server_rejects_malformed_client_hello() {
+        let mut srv_cfg = TlsConfig::new(test_seed(16));
+        srv_cfg.cert_der = Some(SRV_CERT_DER);
+        srv_cfg.key_der = Some(SRV_KEY_DER);
+
+        let valid_prefix = || {
+            let mut v = Vec::new();
+            v.extend_from_slice(&TLS_VERSION_1_2.to_be_bytes());
+            v.extend_from_slice(&[0x11; 32]);
+            v.push(0); // session_id_len
+            v.extend_from_slice(&2u16.to_be_bytes());
+            v.extend_from_slice(&TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256.to_be_bytes());
+            v.extend_from_slice(&[1, 0]); // compression: null
+            v
+        };
+
+        // Bad version (TLS 1.0)
+        let mut bad_ver = valid_prefix();
+        bad_ver[0..2].copy_from_slice(&0x0301u16.to_be_bytes());
+
+        // Oversized session_id_len (33 > 32)
+        let mut bad_sid = Vec::new();
+        bad_sid.extend_from_slice(&TLS_VERSION_1_2.to_be_bytes());
+        bad_sid.extend_from_slice(&[0x11; 32]);
+        bad_sid.push(33);
+        bad_sid.extend_from_slice(&[0x22; 33]);
+        bad_sid.extend_from_slice(&2u16.to_be_bytes());
+        bad_sid.extend_from_slice(&TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256.to_be_bytes());
+        bad_sid.extend_from_slice(&[1, 0]);
+
+        // Unsupported cipher suite
+        let mut bad_cs = valid_prefix();
+        bad_cs[37..39].copy_from_slice(&TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256.to_be_bytes());
+
+        // Missing null compression
+        let mut bad_comp = valid_prefix();
+        bad_comp[40] = 1;
+
+        // Truncated extension framing
+        let mut bad_ext = valid_prefix();
+        bad_ext.extend_from_slice(&4u16.to_be_bytes());
+        bad_ext.extend_from_slice(&[0x00, 0x0A, 0x00, 0x04]);
+
+        for bad in [&[][..], &bad_ver, &bad_sid, &bad_cs, &bad_comp, &bad_ext] {
+            let mut srv = TlsSession::new(TlsRole::Server, &srv_cfg);
+            let rec = build_tls_record(
+                CONTENT_HANDSHAKE,
+                &wrap_handshake(HS_CLIENT_HELLO, bad).expect("wrap"),
+            );
+            assert_eq!(srv.feed_incoming(&rec), Err(EapError::TlsHandshakeFailed));
+        }
     }
 }

@@ -1451,21 +1451,38 @@ impl SaeState {
         if self.phase != SaePhase::Init {
             return Err(SaeError::InvalidState);
         }
-        let rand = parse_nonzero_scalar(rand_bytes)?;
-        let mask = parse_nonzero_scalar(mask_bytes)?;
+        let mut rand = parse_nonzero_scalar(rand_bytes)?;
+        let mut mask = match parse_nonzero_scalar(mask_bytes) {
+            Ok(m) => m,
+            Err(err) => {
+                rand.zeroize();
+                return Err(err);
+            }
+        };
         let scalar = rand.add_mod(mask, P256_Q);
         if scalar.ct_is_zero() == 1 || scalar.ct_eq(U256::ONE) == 1 {
+            rand.zeroize();
+            mask.zeroize();
             return Err(SaeError::InvalidScalar);
         }
 
         // element = -(mask * PWE) = (q - mask) * PWE
-        let neg_mask = P256_Q.sub_mod(mask, P256_Q);
-        let element = scalar_mul(neg_mask, self.pwe).ok_or(SaeError::InvalidScalar)?;
+        let mut neg_mask = P256_Q.sub_mod(mask, P256_Q);
+        let Some(element) = scalar_mul(neg_mask, self.pwe) else {
+            rand.zeroize();
+            mask.zeroize();
+            neg_mask.zeroize();
+            return Err(SaeError::InvalidScalar);
+        };
 
         self.rand = rand;
         self.own_scalar = scalar;
         self.own_element = element;
         self.phase = SaePhase::Committed;
+
+        rand.zeroize();
+        mask.zeroize();
+        neg_mask.zeroize();
 
         Ok(SaeCommit {
             scalar: scalar.to_be_bytes(),

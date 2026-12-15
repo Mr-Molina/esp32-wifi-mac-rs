@@ -21,10 +21,13 @@ btdm = ["libcoexist"]
 defmt = ["dep:defmt"]
 log = ["dep:log"]
 
+# DEVIATION R8-9: Optional `sys-logs`, `libcoexist`, `btdm`, `defmt`, and `log`
+# features preserve `[patch.crates-io]` feature parity and gate logging/coex
+# backends while keeping `default-features = false` on `#![no_std]` dependencies.
 [dependencies]
-defmt = { version = "1.0.1", optional = true }
-esp32-rf-clock = { path = "../esp32-rf-clock" }
-log = { version = "0.4.25", optional = true }
+defmt = { version = "1.0.1", default-features = false, optional = true }
+esp32-rf-clock = { path = "../esp32-rf-clock", default-features = false }
+log = { version = "0.4.25", default-features = false, optional = true }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -1328,29 +1328,33 @@ impl ApMacCore {
             }
             FrameType::Data => self.handle_data_frame(raw_mpdu, &parsed, now_ms, sink, eth_out),
             FrameType::Control if parsed.subtype == 0x08 => {
-                if let Ok((tid, ssn)) = parse_bar(raw_mpdu) {
-                    if self.rx_ba_peer == Some(parsed.addr2) {
-                        self.rx_ba.on_bar(tid, ssn);
-                        return self.rx_ba.pop_ready(eth_out);
+                if parsed.addr1 == self.config.ap_mac {
+                    if let Ok((tid, ssn)) = parse_bar(raw_mpdu) {
+                        if self.rx_ba_peer == Some(parsed.addr2) {
+                            self.rx_ba.on_bar(tid, ssn);
+                            return self.rx_ba.pop_ready(eth_out);
+                        }
                     }
                 }
                 None
             }
             FrameType::Control if parsed.subtype == 0x09 => {
-                if let Ok((tid, start_seq, bitmap)) = parse_compressed_block_ack(raw_mpdu) {
-                    if self.tx_ba_peer == Some(parsed.addr2) && tid == self.tx_ba.tid() {
-                        self.tx_ba.process_block_ack(start_seq, bitmap);
-                        let mut retry_idx = 0usize;
-                        while let Some((_seq, len)) = self
-                            .tx_ba
-                            .next_retry_frame(retry_idx, &mut self.ps_mpdu_scratch)
-                        {
-                            let _ = sink.send_mpdu(
-                                &self.ps_mpdu_scratch[..len],
-                                WifiPhyRate::Mcs0Lgi,
-                                true,
-                            );
-                            retry_idx += 1;
+                if parsed.addr1 == self.config.ap_mac {
+                    if let Ok((tid, start_seq, bitmap)) = parse_compressed_block_ack(raw_mpdu) {
+                        if self.tx_ba_peer == Some(parsed.addr2) && tid == self.tx_ba.tid() {
+                            self.tx_ba.process_block_ack(start_seq, bitmap);
+                            let mut retry_idx = 0usize;
+                            while let Some((_seq, len)) = self
+                                .tx_ba
+                                .next_retry_frame(retry_idx, &mut self.ps_mpdu_scratch)
+                            {
+                                let _ = sink.send_mpdu(
+                                    &self.ps_mpdu_scratch[..len],
+                                    WifiPhyRate::Mcs0Lgi,
+                                    true,
+                                );
+                                retry_idx += 1;
+                            }
                         }
                     }
                 }

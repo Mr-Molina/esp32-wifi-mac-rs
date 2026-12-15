@@ -206,45 +206,65 @@ pub fn parse_x509_der(der: &[u8]) -> Result<X509Cert<'_>, EapError> {
     let mut san_dns_names = Vec::new();
     let mut is_ca = false;
     let mut path_len_constraint = None;
+    let mut seen_issuer_uid = false;
+    let mut seen_subject_uid = false;
+    let mut seen_extensions = false;
 
     while !tbs.is_empty() {
         let field = tbs.read_tlv()?;
-        // [3] EXPLICIT Extensions
-        if field.tag == 0xA3 {
-            let mut ext_outer = DerReader::new(field.value);
-            let mut exts = ext_outer.read_sequence()?;
-            if !ext_outer.is_empty() {
-                return Err(EapError::InvalidCertificate);
+        match field.tag {
+            // [1] IMPLICIT issuerUniqueID (must precede subjectUniqueID and extensions)
+            0x81 if !seen_issuer_uid && !seen_subject_uid && !seen_extensions => {
+                seen_issuer_uid = true;
             }
-            while !exts.is_empty() {
-                let mut ext = exts.read_sequence()?;
-                let oid = ext.read_tag(TAG_OID)?.value;
-                // Optional critical BOOLEAN (DER: 0x00 or 0xFF)
-                let next = ext.read_tlv()?;
-                let (is_critical, octets) = if next.tag == TAG_BOOLEAN {
-                    let crit = parse_der_boolean(next.value)?;
-                    let oct = ext.read_tag(TAG_OCTET_STRING)?.value;
-                    (crit, oct)
-                } else if next.tag == TAG_OCTET_STRING {
-                    (false, next.value)
-                } else {
-                    return Err(EapError::InvalidCertificate);
-                };
-                if !ext.is_empty() {
+            // [2] IMPLICIT subjectUniqueID (must precede extensions)
+            0x82 if !seen_subject_uid && !seen_extensions => {
+                seen_subject_uid = true;
+            }
+            // [3] EXPLICIT Extensions (at most one block)
+            0xA3 if !seen_extensions => {
+                seen_extensions = true;
+                let mut ext_outer = DerReader::new(field.value);
+                let mut exts = ext_outer.read_sequence()?;
+                if !ext_outer.is_empty() {
                     return Err(EapError::InvalidCertificate);
                 }
+                let mut seen_oids: Vec<&[u8]> = Vec::new();
+                while !exts.is_empty() {
+                    let mut ext = exts.read_sequence()?;
+                    let oid = ext.read_tag(TAG_OID)?.value;
+                    if seen_oids.contains(&oid) {
+                        return Err(EapError::InvalidCertificate);
+                    }
+                    seen_oids.push(oid);
+                    // Optional critical BOOLEAN (DER: 0x00 or 0xFF)
+                    let next = ext.read_tlv()?;
+                    let (is_critical, octets) = if next.tag == TAG_BOOLEAN {
+                        let crit = parse_der_boolean(next.value)?;
+                        let oct = ext.read_tag(TAG_OCTET_STRING)?.value;
+                        (crit, oct)
+                    } else if next.tag == TAG_OCTET_STRING {
+                        (false, next.value)
+                    } else {
+                        return Err(EapError::InvalidCertificate);
+                    };
+                    if !ext.is_empty() {
+                        return Err(EapError::InvalidCertificate);
+                    }
 
-                if oid == OID_BASIC_CONSTRAINTS {
-                    let (ca, path_len) = parse_basic_constraints(octets)?;
-                    is_ca = ca;
-                    path_len_constraint = path_len;
-                } else if oid == OID_SUBJECT_ALT_NAME {
-                    parse_san_dns(octets, &mut san_dns_names)?;
-                } else if is_critical {
-                    // RFC 5280 Section 4.2: unrecognized critical extensions MUST be rejected.
-                    return Err(EapError::InvalidCertificate);
+                    if oid == OID_BASIC_CONSTRAINTS {
+                        let (ca, path_len) = parse_basic_constraints(octets)?;
+                        is_ca = ca;
+                        path_len_constraint = path_len;
+                    } else if oid == OID_SUBJECT_ALT_NAME {
+                        parse_san_dns(octets, &mut san_dns_names)?;
+                    } else if is_critical {
+                        // RFC 5280 Section 4.2: unrecognized critical extensions MUST be rejected.
+                        return Err(EapError::InvalidCertificate);
+                    }
                 }
             }
+            _ => return Err(EapError::InvalidCertificate),
         }
     }
 

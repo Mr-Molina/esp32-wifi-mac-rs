@@ -248,7 +248,7 @@ impl EapTtlsClient {
         for avp in avps {
             if avp.vendor_id == Some(VENDOR_MICROSOFT) && avp.code == AVP_MS_CHAP2_SUCCESS {
                 // RFC 2548 / RFC 5281 Section 11.4: Ident (1 byte) || "S=<40 uppercase hex>" (42 bytes)
-                if avp.data.len() < 43 || avp.data[0] != expected_ident {
+                if avp.data.len() != 43 || avp.data[0] != expected_ident {
                     return Err(EapError::AuthenticationFailed);
                 }
                 if !verify_authenticator_response(

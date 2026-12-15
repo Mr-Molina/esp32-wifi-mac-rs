@@ -2329,22 +2329,24 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         if !C::is_esp32_classic() {
             return;
         }
-        self.bus
-            .write_reg(regs::AUTOACK_RATE_INIT_REGS[7], 0x090B_0B0B);
-        self.bus
-            .write_reg(regs::AUTOACK_RATE_INIT_REGS[6], 0x0909_0909);
+        crate::phy_bridge::with_mmio_rmw_lock(|| {
+            self.bus
+                .write_reg(regs::AUTOACK_RATE_INIT_REGS[7], 0x090B_0B0B);
+            self.bus
+                .write_reg(regs::AUTOACK_RATE_INIT_REGS[6], 0x0909_0909);
 
-        // M-167: Barrier across PeriBus1 (0x3FF7_*) -> PeriBus2 (0x6001_*).
-        self.bus.mem_barrier();
+            // M-167: Barrier across PeriBus1 (0x3FF7_*) -> PeriBus2 (0x6001_*).
+            self.bus.mem_barrier();
 
-        let r6860 = self.bus.read_reg(regs::MAC_LOW_RATE_DISABLE_REG_6860);
-        self.bus
-            .write_reg(regs::MAC_LOW_RATE_DISABLE_REG_6860, r6860 & 0xFFFF_F3FF);
+            let r6860 = self.bus.read_reg(regs::MAC_LOW_RATE_DISABLE_REG_6860);
+            self.bus
+                .write_reg(regs::MAC_LOW_RATE_DISABLE_REG_6860, r6860 & 0xFFFF_F3FF);
 
-        let r687c = self.bus.read_reg(regs::MAC_LOW_RATE_DISABLE_REG_687C);
-        self.bus
-            .write_reg(regs::MAC_LOW_RATE_DISABLE_REG_687C, r687c & 0xFFFF_F7FF);
-        self.bus.mem_barrier();
+            let r687c = self.bus.read_reg(regs::MAC_LOW_RATE_DISABLE_REG_687C);
+            self.bus
+                .write_reg(regs::MAC_LOW_RATE_DISABLE_REG_687C, r687c & 0xFFFF_F7FF);
+            self.bus.mem_barrier();
+        });
     }
 
     /// Enables 802.11b 1/2 Mbps CCK low-rate transmissions in MAC tables.
@@ -2352,22 +2354,24 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         if !C::is_esp32_classic() {
             return;
         }
-        self.bus
-            .write_reg(regs::AUTOACK_RATE_INIT_REGS[7], 0x0B0B_0B0B);
-        self.bus
-            .write_reg(regs::AUTOACK_RATE_INIT_REGS[6], 0x0B0B_0B0B);
+        crate::phy_bridge::with_mmio_rmw_lock(|| {
+            self.bus
+                .write_reg(regs::AUTOACK_RATE_INIT_REGS[7], 0x0B0B_0B0B);
+            self.bus
+                .write_reg(regs::AUTOACK_RATE_INIT_REGS[6], 0x0B0B_0B0B);
 
-        // M-167: Barrier across PeriBus1 (0x3FF7_*) -> PeriBus2 (0x6001_*).
-        self.bus.mem_barrier();
+            // M-167: Barrier across PeriBus1 (0x3FF7_*) -> PeriBus2 (0x6001_*).
+            self.bus.mem_barrier();
 
-        let r6860 = self.bus.read_reg(regs::MAC_LOW_RATE_DISABLE_REG_6860);
-        self.bus
-            .write_reg(regs::MAC_LOW_RATE_DISABLE_REG_6860, r6860 | 0x0000_0C00);
+            let r6860 = self.bus.read_reg(regs::MAC_LOW_RATE_DISABLE_REG_6860);
+            self.bus
+                .write_reg(regs::MAC_LOW_RATE_DISABLE_REG_6860, r6860 | 0x0000_0C00);
 
-        let r687c = self.bus.read_reg(regs::MAC_LOW_RATE_DISABLE_REG_687C);
-        self.bus
-            .write_reg(regs::MAC_LOW_RATE_DISABLE_REG_687C, r687c | 0x0000_0800);
-        self.bus.mem_barrier();
+            let r687c = self.bus.read_reg(regs::MAC_LOW_RATE_DISABLE_REG_687C);
+            self.bus
+                .write_reg(regs::MAC_LOW_RATE_DISABLE_REG_687C, r687c | 0x0000_0800);
+            self.bus.mem_barrier();
+        });
     }
 
     /// Reads the interrupt status register, clears only handled asserted
@@ -2530,7 +2534,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
     }
 
     /// Programs WMM EDCA parameters (`AIFSN`, `CWmin`, `timeout`) for `slot`.
-    pub fn configure_edca_slot(
+    /// Caller must hold `crate::phy_bridge::with_mmio_rmw_lock`.
+    fn configure_edca_slot_locked(
         &mut self,
         slot: regs::HwTxSlot,
         params: regs::EdcaParams,
@@ -2544,16 +2549,30 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         );
     }
 
+    /// Programs WMM EDCA parameters (`AIFSN`, `CWmin`, `timeout`) for `slot`.
+    pub fn configure_edca_slot(
+        &mut self,
+        slot: regs::HwTxSlot,
+        params: regs::EdcaParams,
+        timeout: u16,
+    ) {
+        crate::phy_bridge::with_mmio_rmw_lock(|| {
+            self.configure_edca_slot_locked(slot, params, timeout);
+        });
+    }
+
     /// Programs default IEEE 802.11 Table 9-137 WMM EDCA parameters across all 5
     /// hardware TX slots (`0..=4`) with the `512` TU (`0x200`) MSDU lifetime
     /// verified from `libpp.a::lmacSetTxFrame`.
     // DEVIATION R5-1: File-wide assertion ratio in lmac_mmio.rs is below 2.0 under S-5, and void public API cannot use ? assertions. Approved by Jose Molina on 2026-12-14.
     // DEVIATION R6-4: Public visibility retained to preserve esp32-wifi-mac public crate API. Approved by Jose Molina on 2026-12-14.
     pub fn configure_default_edca_slots(&mut self) {
-        for slot in regs::HwTxSlot::ALL {
-            self.configure_edca_slot(slot, regs::EdcaParams::for_slot(slot), 512);
-        }
-        self.bus.mem_barrier();
+        crate::phy_bridge::with_mmio_rmw_lock(|| {
+            for slot in regs::HwTxSlot::ALL {
+                self.configure_edca_slot_locked(slot, regs::EdcaParams::for_slot(slot), 512);
+            }
+            self.bus.mem_barrier();
+        });
     }
 
     /// Programs TX DMA/PLCP registers and triggers hardware transmission without
@@ -2712,7 +2731,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
                 let cw_mask = edca.cw_min.max(15);
                 edca.cw_min = rnd & cw_mask;
             }
-            self.configure_edca_slot(slot, edca, 512);
+            self.configure_edca_slot_locked(slot, edca, 512);
 
             // 2. Program PLCP1 parameters.
             self.bus.write_reg(C::REG_MAP.tx_plcp1_slots[slot.index()], plcp1);
