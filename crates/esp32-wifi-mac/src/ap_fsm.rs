@@ -2560,7 +2560,7 @@ impl ApMacCore {
             || prev_key_mgmt == WPA_KEY_MGMT_SAE;
         let pmf_capable = matches!(self.config.pmf, PmfConfig::Capable)
             || self.config.security == ApSecurity::Wpa2Wpa3Transition;
-        if pmf_required && req_rsn_ie.is_some() && !sta_mfpc {
+        if pmf_required && (req_rsn_ie.is_none() || !sta_mfpc) {
             zeroize_bytes(&mut prev_pmk);
             return;
         }
@@ -2582,8 +2582,6 @@ impl ApMacCore {
                 } else {
                     selected_key_mgmt = WPA_KEY_MGMT_PSK;
                 }
-            } else if req_rsn_ie.is_none() && matches!(self.config.pmf, PmfConfig::Required) {
-                selected_key_mgmt = WPA_KEY_MGMT_PSK_SHA256;
             }
         }
 
@@ -4918,6 +4916,17 @@ mod tests {
         let dh_len = build_owe_dh_ie(SAE_GROUP_P256, peer_owe.public_key_x(), &mut reassoc[pos..])
             .expect("owe dh ie");
         pos += dh_len;
+        let rsn_len = gen_wpa_ie(
+            WPA_PROTO_RSN,
+            WPA_CIPHER_CCMP,
+            WPA_CIPHER_CCMP,
+            WPA_KEY_MGMT_OWE,
+            0x00C0,
+            WPA_CIPHER_AES_128_CMAC,
+            &mut reassoc[pos..],
+        )
+        .expect("owe rsn ie");
+        pos += rsn_len;
 
         sink.clear();
         ap.handle_rx_mpdu(&reassoc[..pos], 500, &mut sink, &mut eth_out);
@@ -5851,5 +5860,89 @@ mod tests {
         assert_eq!(status, 0);
         assert!(ap.is_authorized(&sta));
         assert_eq!(ap.associated_client_count(), 1);
+    }
+
+    #[test]
+    fn assoc_req_pmf_required_rejects_omitted_rsn_ie() {
+        // 1. OWE (always pmf_required): AssocReq with OWE DH IE but omitted RSN IE must be dropped.
+        let mut owe_cfg = ApConfig::new(AP_MAC, b"OWE-PMF", 6);
+        owe_cfg.security = ApSecurity::Owe;
+        let mut owe_ap = ApMacCore::new(owe_cfg).expect("owe ap");
+        let mut sink = RecordingSink::new();
+        let mut eth_out = [0u8; 1536];
+        let sta_owe = [0x02, 0x77, 0x88, 0x99, 0xAA, 0x11];
+
+        let mut auth = [0u8; 64];
+        let auth_len = build_open_auth_req(&mut auth, AP_MAC, sta_owe, 1).expect("auth");
+        owe_ap.handle_rx_mpdu(&auth[..auth_len], 100, &mut sink, &mut eth_out);
+
+        let peer_owe = OweState::generate(&[0x44u8; 32]).expect("peer owe");
+        let mut owe_dh_ie = [0u8; 40];
+        let owe_dh_len =
+            build_owe_dh_ie(SAE_GROUP_P256, peer_owe.public_key_x(), &mut owe_dh_ie)
+                .expect("owe dh ie");
+        let mut assoc = [0u8; 160];
+        let assoc_len = build_assoc_req(
+            &mut assoc,
+            AP_MAC,
+            sta_owe,
+            b"OWE-PMF",
+            &owe_dh_ie[..owe_dh_len],
+            2,
+            10,
+        )
+        .expect("assoc without rsn");
+        sink.clear();
+        owe_ap.handle_rx_mpdu(&assoc[..assoc_len], 110, &mut sink, &mut eth_out);
+        assert_eq!(sink.count, 0, "OWE AssocReq without RSN IE must be rejected");
+        assert_eq!(owe_ap.associated_client_count(), 0);
+
+        // 2. WPA2-PSK with PmfConfig::Required: AssocReq omitting RSN IE must be dropped.
+        let mut psk_cfg = ApConfig::new_wpa2(AP_MAC, b"PSK-PMF", b"correcthorse", 6);
+        psk_cfg.pmf = PmfConfig::Required;
+        let mut psk_ap = ApMacCore::new(psk_cfg).expect("psk ap");
+        let sta_psk = [0x02, 0x77, 0x88, 0x99, 0xAA, 0x12];
+        let auth_len = build_open_auth_req(&mut auth, AP_MAC, sta_psk, 1).expect("auth");
+        psk_ap.handle_rx_mpdu(&auth[..auth_len], 100, &mut sink, &mut eth_out);
+
+        let assoc_len =
+            build_assoc_req(&mut assoc, AP_MAC, sta_psk, b"PSK-PMF", &[], 2, 10).expect("assoc");
+        sink.clear();
+        psk_ap.handle_rx_mpdu(&assoc[..assoc_len], 110, &mut sink, &mut eth_out);
+        assert_eq!(
+            sink.count, 0,
+            "WPA2-PSK PMF-required AssocReq without RSN IE must be rejected"
+        );
+        assert_eq!(psk_ap.associated_client_count(), 0);
+
+        // With valid RSN IE carrying MFPC + AKM-SHA256, WPA2-PSK PMF-required association succeeds.
+        let mut rsn_ie = [0u8; 64];
+        let rsn_len = gen_wpa_ie(
+            WPA_PROTO_RSN,
+            WPA_CIPHER_CCMP,
+            WPA_CIPHER_CCMP,
+            WPA_KEY_MGMT_PSK_SHA256,
+            0x00C0,
+            WPA_CIPHER_AES_128_CMAC,
+            &mut rsn_ie,
+        )
+        .expect("rsn ie");
+        let assoc_len_ok = build_assoc_req(
+            &mut assoc,
+            AP_MAC,
+            sta_psk,
+            b"PSK-PMF",
+            &rsn_ie[..rsn_len],
+            3,
+            10,
+        )
+        .expect("assoc with rsn");
+        sink.clear();
+        psk_ap.handle_rx_mpdu(&assoc[..assoc_len_ok], 120, &mut sink, &mut eth_out);
+        assert_eq!(
+            sink.count, 2,
+            "WPA2-PSK PMF-required AssocReq with valid RSN IE must succeed"
+        );
+        assert_eq!(psk_ap.associated_client_count(), 1);
     }
 }

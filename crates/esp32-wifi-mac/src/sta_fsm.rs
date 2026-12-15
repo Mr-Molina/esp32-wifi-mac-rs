@@ -3651,7 +3651,10 @@ impl StaMacCore {
                                         self.handle_disconnection(now_ms, sink)?;
                                     }
                                 }
-                            } else if parse_deauth_or_disassoc(raw_mpdu).is_ok() {
+                            } else if (parsed.addr1 == self.sta_mac
+                                || (parsed.addr1[0] & 0x01) != 0)
+                                && parse_deauth_or_disassoc(raw_mpdu).is_ok()
+                            {
                                 self.handle_disconnection(now_ms, sink)?;
                             }
                         }
@@ -6163,6 +6166,67 @@ mod tests {
             .is_ok());
         assert_eq!(fsm.reconnect_due_ms, saved_due);
         assert_eq!(fsm.backoff_ms, saved_backoff);
+    }
+
+    #[test]
+    fn test_deauth_disassoc_non_pmf_requires_matching_or_group_addr1() {
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let other_mac = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+        let bssid = [0x02, 0x66, 0x77, 0x88, 0x99, 0xAA];
+        let mut fsm = StaMacCore::new(sta_mac);
+        let mut sink = MockSink::new();
+        let cand = ScanCandidate {
+            bssid,
+            channel: 6,
+            rssi: -50,
+            privacy: true,
+            has_ccmp: true,
+            has_psk: true,
+            group_cipher: WPA_CIPHER_CCMP,
+            proto: WPA_PROTO_RSN,
+            ap_ie: [0u8; 128],
+            ap_ie_len: 0,
+            score: 0,
+            ..EMPTY_CANDIDATE
+        };
+
+        // 1. Unicast Deauth addressed to another STA must be ignored.
+        fsm.state = StaState::Connected;
+        fsm.selected_candidate = Some(cand);
+        let mut frame = [0u8; 26];
+        frame[0] = 0xC0; // Deauth
+        frame[4..10].copy_from_slice(&other_mac);
+        frame[10..16].copy_from_slice(&bssid);
+        frame[16..22].copy_from_slice(&bssid);
+        assert!(fsm
+            .handle_rx_mpdu(&frame, -50, 1000, &mut sink, |_| {})
+            .is_ok());
+        assert_eq!(fsm.state(), StaState::Connected);
+
+        // 2. Unicast Disassoc addressed to another STA in pre-connected state must be ignored.
+        fsm.state = StaState::AssocWait;
+        frame[0] = 0xA0; // Disassoc
+        assert!(fsm
+            .handle_rx_mpdu(&frame, -50, 1100, &mut sink, |_| {})
+            .is_ok());
+        assert_eq!(fsm.state(), StaState::AssocWait);
+
+        // 3. Broadcast Deauth/Disassoc disconnects.
+        frame[4..10].copy_from_slice(&[0xFF; 6]);
+        assert!(fsm
+            .handle_rx_mpdu(&frame, -50, 1200, &mut sink, |_| {})
+            .is_ok());
+        assert_eq!(fsm.state(), StaState::Disconnected);
+
+        // 4. Unicast Deauth addressed to our STA disconnects.
+        fsm.state = StaState::Connected;
+        fsm.selected_candidate = Some(cand);
+        frame[0] = 0xC0;
+        frame[4..10].copy_from_slice(&sta_mac);
+        assert!(fsm
+            .handle_rx_mpdu(&frame, -50, 1300, &mut sink, |_| {})
+            .is_ok());
+        assert_eq!(fsm.state(), StaState::Disconnected);
     }
 
     #[test]
