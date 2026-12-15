@@ -22,8 +22,6 @@ pub use self::printf_shim::{
     force_rf_clock_link, is_flash_cache_disabled, set_flash_cache_disabled,
 };
 pub use self::upstream_bindings::c_types;
-#[allow(unused_imports)]
-pub(crate) use self::upstream_bindings::fmt;
 pub use self::upstream_bindings::include;
 
 #[cfg(test)]

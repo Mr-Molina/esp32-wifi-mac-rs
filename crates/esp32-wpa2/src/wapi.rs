@@ -776,7 +776,7 @@ impl WapiStaStateMachine {
                         return Err(e);
                     }
                 };
-                self.next_seq();
+                let _ = self.next_seq();
                 if let Some(ref mut prev) = self.pending_unicast {
                     prev.zeroize();
                 }
@@ -908,7 +908,7 @@ impl WapiStaStateMachine {
                         return Err(e);
                     }
                 };
-                self.next_seq();
+                let _ = self.next_seq();
                 self.last_key_ann_id = iv;
                 if let Some(ref mut old_msk) = self.msk {
                     old_msk.zeroize();
