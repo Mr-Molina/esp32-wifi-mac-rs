@@ -1423,6 +1423,7 @@ impl ApMacCore {
         tid: u8,
         sink: &mut impl ApTxSink,
     ) -> Result<(), ApError> {
+        let tid = tid & 0x07;
         let authorized = self
             .clients
             .iter()
@@ -1433,9 +1434,7 @@ impl ApMacCore {
         }
         let seq = self.next_seq();
         let dialog_token = (seq as u8) | 1;
-        let start_seq = self.tid_seq_num[usize::from(tid & 0x07)];
-        self.tx_ba.start_negotiation(tid, dialog_token, start_seq);
-        self.tx_ba_peer = Some(peer_mac);
+        let start_seq = self.tid_seq_num[usize::from(tid)];
         let mut buf = [0u8; 64];
         let len = build_addba_req(
             &mut buf,
@@ -1449,7 +1448,10 @@ impl ApMacCore {
             seq,
         )
         .map_err(|_| ApError::BufferTooSmall)?;
-        sink.send_mpdu(&buf[..len], WifiPhyRate::Rate6m, true)
+        sink.send_mpdu(&buf[..len], WifiPhyRate::Rate6m, true)?;
+        self.tx_ba.start_negotiation(tid, dialog_token, start_seq);
+        self.tx_ba_peer = Some(peer_mac);
+        Ok(())
     }
 
     /// Returns a shared reference to the SoftAP TX BlockAck session.
@@ -5726,5 +5728,34 @@ mod tests {
         let unauth_client = ap.clients[auth_slot + 1].as_ref().expect("unauth client");
         assert_eq!(unauth_client.replay_counter, unauth_replay);
         assert_eq!(unauth_client.state, ApClientState::Authenticated);
+    }
+
+    #[test]
+    fn initiate_tx_ba_masks_tid_and_commits_only_after_send() {
+        let mut ap = ApMacCore::new(ApConfig::new_wpa2(AP_MAC, b"test-ssid", b"test-passphrase", 1))
+            .expect("ap");
+        let mut ok_sink = RecordingSink::new();
+        let sta = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x71];
+        let _ = ap.install_authorized_client_for_test(sta, [0x22u8; 16], &mut ok_sink);
+        ok_sink.clear();
+
+        let mut err_sink = FailingSink {
+            err: ApError::Hardware(LmacError::TxTimeout),
+        };
+        let err = ap
+            .initiate_tx_ba(sta, 0xFB, &mut err_sink)
+            .expect_err("send failure must propagate");
+        assert_eq!(err, ApError::Hardware(LmacError::TxTimeout));
+        assert!(!ap.tx_ba().is_pending());
+        assert!(!ap.tx_ba().is_active());
+        assert_eq!(ap.tx_ba_peer, None);
+
+        ap.initiate_tx_ba(sta, 0xFB, &mut ok_sink)
+            .expect("initiate_tx_ba should succeed");
+        assert_eq!(ok_sink.count, 1);
+        assert!(ap.tx_ba().is_pending());
+        assert!(!ap.tx_ba().is_active());
+        assert_eq!(ap.tx_ba().tid(), 0xFB & 0x07);
+        assert_eq!(ap.tx_ba_peer, Some(sta));
     }
 }

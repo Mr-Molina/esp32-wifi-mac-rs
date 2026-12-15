@@ -1408,6 +1408,7 @@ impl StaMacCore {
     }
 
     /// Returns the currently installed pairwise Temporal Key (`TK`) for tests.
+    #[cfg(any(test, not(target_os = "none")))]
     #[must_use]
     pub fn sta_tk_for_test(&self) -> Option<[u8; 16]> {
         self.ptk.as_ref().map(|p| *p.as_bytes())

@@ -673,9 +673,27 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         }
         let rx_ring_base = self.rx_ring.as_rx_ring().base_desc_addr();
         let tx = self.tx.get_mut();
-        let mac = match custom_mac {
-            Some(m) => m,
-            None => tx.lmac.read_efuse_sta_mac(),
+        let mac_res = match custom_mac {
+            Some(m) => {
+                if m == [0u8; 6] || m == [0xFFu8; 6] || (m[0] & 0x01) != 0 {
+                    Err(LmacError::InvalidParam)
+                } else {
+                    Ok(m)
+                }
+            }
+            None => tx.lmac.try_read_efuse_sta_mac(),
+        };
+        let mac = match mac_res {
+            Ok(m) => m,
+            Err(err) => {
+                crate::phy_bridge::phy_disable_rx();
+                // JUSTIFICATION: MAC resolution failed and `phy_disable_rx()` halted RX DMA.
+                // SAFETY: Hardware RX DMA is halted/clock-gated before disarming `self.rx_ring`.
+                unsafe {
+                    self.rx_ring.as_rx_ring_mut().disarm();
+                }
+                return Err(DriverError::Lmac(err));
+            }
         };
         tx.sta.reset_with_mac(mac);
         let protocol_mode = tx.lmac.protocol_mode();
@@ -4862,6 +4880,54 @@ mod tests {
             wake_count.load(core::sync::atomic::Ordering::SeqCst) > 0,
             "WIFI_IRQ_NOTIFY.wake() must run even when sta.poll_tick fails"
         );
+
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    #[test]
+    fn test_controller_init_rejects_invalid_efuse_and_custom_mac_and_disarms_rx_ring() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+        let mut ctrl = Box::pin(WifiController::new(bus));
+
+        // 1. Default unprogrammed eFuse ([0; 6] / bad CRC-8) must fail with InvalidEfuseMac
+        //    and disarm `rx_ring`.
+        let err = ctrl
+            .as_mut()
+            .init_pinned(None)
+            .expect_err("unprogrammed eFuse MAC must fail init_pinned(None)");
+        assert_eq!(err, DriverError::Lmac(LmacError::InvalidEfuseMac));
+        {
+            // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+            let ctrl_ref = unsafe { ctrl.as_mut().get_unchecked_mut() };
+            assert!(!ctrl_ref.rx_ring.as_rx_ring().is_armed());
+        }
+
+        // 2. Invalid `custom_mac` values (zero, broadcast, multicast) must fail with
+        //    InvalidParam and disarm `rx_ring`.
+        for bad_mac in [[0u8; 6], [0xFFu8; 6], [0x01, 0x11, 0x22, 0x33, 0x44, 0x55]] {
+            let err = ctrl
+                .as_mut()
+                .init_pinned(Some(bad_mac))
+                .expect_err("invalid custom_mac must fail init_pinned");
+            assert_eq!(err, DriverError::Lmac(LmacError::InvalidParam));
+            // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+            let ctrl_ref = unsafe { ctrl.as_mut().get_unchecked_mut() };
+            assert!(!ctrl_ref.rx_ring.as_rx_ring().is_armed());
+        }
+
+        // 3. Subsequent valid `custom_mac` init must succeed without RingBusy.
+        let valid_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let mac = ctrl
+            .as_mut()
+            .init_pinned(Some(valid_mac))
+            .expect("valid custom_mac after rejected init must succeed");
+        assert_eq!(mac, valid_mac);
 
         crate::phy_bridge::host_mock_reset();
     }
