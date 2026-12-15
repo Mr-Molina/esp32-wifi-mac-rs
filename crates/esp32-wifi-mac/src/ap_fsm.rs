@@ -494,9 +494,22 @@ impl PsClientQueue {
             return None;
         }
         out[..n].copy_from_slice(&self.frames[self.head][..n]);
+        zeroize_bytes(&mut self.frames[self.head][..n]);
+        self.lens[self.head] = 0;
         self.head = Self::wrap_idx(self.head + 1);
         self.len -= 1;
         Some((n, self.len > 0))
+    }
+}
+
+impl Drop for PsClientQueue {
+    fn drop(&mut self) {
+        for frame in &mut self.frames {
+            zeroize_bytes(frame);
+        }
+        self.lens = [0u16; AP_PS_QUEUE_CAP];
+        self.head = 0;
+        self.len = 0;
     }
 }
 
@@ -5610,5 +5623,37 @@ mod tests {
         assert_eq!(ap.release_hw_key_slot(&sta), None);
         assert_eq!(sink.cleared_ccmp_count, 1);
         assert_eq!(sink.cleared_ccmp_slots[0], hw_slot);
+    }
+
+    #[test]
+    fn ps_client_queue_pop_zeroizes_slot() {
+        let mut q = PsClientQueue::new();
+        let secret = b"plaintext-ps-frame-secret";
+        assert!(q.push(secret));
+
+        let mut out = [0u8; 64];
+        let (n, more) = q.pop(&mut out).expect("popped frame");
+        assert_eq!(n, secret.len());
+        assert!(!more);
+        assert_eq!(&out[..n], secret);
+        assert!(q.frames[0].iter().all(|&b| b == 0));
+        assert_eq!(q.lens[0], 0);
+    }
+
+    #[test]
+    fn ps_client_queue_drop_zeroizes_frames() {
+        let mut q = core::mem::MaybeUninit::new(PsClientQueue::new());
+        // SAFETY: `q` is initialized above; `drop_in_place` runs `Drop` without
+        // deallocating stack storage, and `frames` is a plain `[u8]` array.
+        unsafe {
+            let ptr = q.as_mut_ptr();
+            assert!((*ptr).push(b"secret-plaintext-frame-1"));
+            assert!((*ptr).push(b"secret-plaintext-frame-2"));
+            core::ptr::drop_in_place(ptr);
+            let frames_ptr = core::ptr::addr_of!((*ptr).frames) as *const u8;
+            let frames_bytes =
+                core::slice::from_raw_parts(frames_ptr, AP_PS_QUEUE_CAP * AP_PS_FRAME_MAX);
+            assert!(frames_bytes.iter().all(|&b| b == 0));
+        }
     }
 }

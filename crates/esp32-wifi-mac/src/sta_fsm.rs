@@ -109,7 +109,12 @@ use esp32_wpa2::sae::SaeState;
 use esp32_wpa2::sae::SAE_GROUP_P256;
 use esp32_wpa2::sae::SAE_STATUS_ANTI_CLOGGING_TOKEN_REQUIRED;
 #[cfg(feature = "wapi")]
-use esp32_wpa2::wapi::{WaiAction, WapiKeyPair, WapiStaStateMachine, WAI_ETHERTYPE};
+use esp32_wpa2::wapi::{
+    wpi_sms4_decrypt, wpi_sms4_encrypt, WaiAction, WapiKeyPair, WapiStaStateMachine, WAI_ETHERTYPE,
+};
+
+#[cfg(feature = "wapi")]
+const WPA_KEY_MGMT_WAPI: u32 = 0x8000;
 #[cfg(feature = "wps-dpp")]
 use esp32_wpa2::wps_dpp::{
     build_dpp_action_frame, build_wps_ie, parse_dpp_action_frame, DppConfigObject, DppEnrollee,
@@ -1098,6 +1103,7 @@ impl StaMacCore {
         self.config = StaConnectConfig::new();
         self.rate_ctrl = RateController::new();
         self.wpa.reset();
+        self.active_key_mgmt = WPA_KEY_MGMT_PSK;
         self.current_channel = 1;
         self.seq_num = 0;
         self.tid_seq_num = [0u16; 8];
@@ -1198,6 +1204,10 @@ impl StaMacCore {
     #[must_use]
     pub(crate) const fn data_tx_crypto(&self) -> TxCrypto {
         if self.active_key_mgmt == WPA_KEY_MGMT_NONE {
+            return TxCrypto::SoftwareBypass;
+        }
+        #[cfg(feature = "wapi")]
+        if self.active_key_mgmt == WPA_KEY_MGMT_WAPI {
             return TxCrypto::SoftwareBypass;
         }
         if self.use_hw_ccmp_tx {
@@ -1561,11 +1571,14 @@ impl StaMacCore {
             entropy[14],
             entropy[15],
         ];
+        if let Some(ref mut cred) = self.wps_credential {
+            cred.zeroize();
+        }
+        self.wps_credential = None;
         self.wps_enrollee = Some(
             WpsEnrollee::new(mode, self.sta_mac, uuid, entropy)
                 .map_err(|_| StaError::InvalidConfig)?,
         );
-        self.wps_credential = None;
         Ok(())
     }
 
@@ -1586,6 +1599,9 @@ impl StaMacCore {
     #[cfg(feature = "wps-dpp")]
     pub fn set_dpp_enrollee(&mut self, enrollee: DppEnrollee) {
         self.dpp_enrollee = Some(enrollee);
+        if let Some(ref mut cfg) = self.dpp_config {
+            cfg.zeroize();
+        }
         self.dpp_config = None;
     }
 
@@ -1599,8 +1615,15 @@ impl StaMacCore {
     #[cfg(feature = "wapi")]
     pub fn set_wapi_psk(&mut self, psk: &[u8], ap_mac: [u8; 6]) {
         self.wapi_sm = Some(WapiStaStateMachine::from_psk(psk, self.sta_mac, ap_mac));
+        if let Some(ref mut usk) = self.wapi_usk {
+            usk.zeroize();
+        }
         self.wapi_usk = None;
+        if let Some(ref mut msk) = self.wapi_msk {
+            msk.zeroize();
+        }
         self.wapi_msk = None;
+        self.active_key_mgmt = WPA_KEY_MGMT_WAPI;
     }
 
     /// Returns the installed WAPI unicast key pair, if negotiated.
@@ -2056,6 +2079,15 @@ impl StaMacCore {
             let seq = self.next_tid_seq(tid);
             return Ok((bssid, 0, seq));
         }
+        #[cfg(feature = "wapi")]
+        if self.active_key_mgmt == WPA_KEY_MGMT_WAPI {
+            if self.wapi_usk.is_none() {
+                return Err(StaError::NotConnected);
+            }
+            let pn = self.allocate_ptk_tx_pn(now_ms, sink)?;
+            let seq = self.next_tid_seq(tid);
+            return Ok((bssid, pn, seq));
+        }
         if self.ptk.is_none() {
             return Err(StaError::NotConnected);
         }
@@ -2095,6 +2127,51 @@ impl StaMacCore {
         Ok(len)
     }
 
+    #[cfg(feature = "wapi")]
+    fn encode_wapi_eth_mpdu_into(
+        usk: &WapiKeyPair,
+        (bssid, pn, seq): ([u8; 6], u64, u16),
+        tid: u8,
+        eth_frame: &[u8],
+        out_mpdu: &mut [u8],
+    ) -> Result<usize, StaError> {
+        if eth_frame.len() < 14 {
+            return Err(StaError::Frame(FrameError::MalformedHeader));
+        }
+        let plain_mpdu_len = eth_to_80211_data_tid(out_mpdu, eth_frame, bssid, seq, tid, None)?;
+        let is_qos = ((out_mpdu[0] >> 4) & 0x0F) == 0x08;
+        let hdr_len = if is_qos { 26 } else { 24 };
+        if plain_mpdu_len < hdr_len + 8 {
+            return Err(StaError::Frame(FrameError::MalformedHeader));
+        }
+        // Set Protected Frame bit (FC1 bit 6 = 0x40) for WPI-SMS4 data MPDU.
+        out_mpdu[1] |= 0x40;
+        let mut aad = [0u8; 26];
+        aad[..hdr_len].copy_from_slice(&out_mpdu[..hdr_len]);
+        // Mask Retry bit (0x08) so fallback retransmissions preserve the MIC.
+        aad[1] &= !0x08;
+        let mut pn16 = [0u8; 16];
+        pn16[..8].copy_from_slice(&pn.to_le_bytes());
+        let plain_body_len = plain_mpdu_len - hdr_len;
+        let mut plain_buf = [0u8; 1536];
+        if plain_body_len > plain_buf.len() {
+            return Err(StaError::BufferTooSmall);
+        }
+        plain_buf[..plain_body_len].copy_from_slice(&out_mpdu[hdr_len..plain_mpdu_len]);
+        let enc_res = wpi_sms4_encrypt(
+            &usk.enc_key,
+            &usk.mic_key,
+            usk.key_idx,
+            &pn16,
+            &aad[..hdr_len],
+            &plain_buf[..plain_body_len],
+            &mut out_mpdu[hdr_len..],
+        );
+        volatile_zeroize(&mut plain_buf[..plain_body_len]);
+        let enc_len = enc_res.map_err(|_| StaError::BufferTooSmall)?;
+        Ok(hdr_len + enc_len)
+    }
+
     pub(crate) fn encode_staged_eth_mpdu(
         &self,
         eth_len: usize,
@@ -2103,6 +2180,13 @@ impl StaMacCore {
         seq: u16,
         out_mpdu: &mut [u8],
     ) -> Result<usize, StaError> {
+        #[cfg(feature = "wapi")]
+        if self.active_key_mgmt == WPA_KEY_MGMT_WAPI {
+            let usk = self.wapi_usk.as_ref().ok_or(StaError::NotConnected)?;
+            let eth_frame = self.tx_buf.get(..eth_len).ok_or(StaError::BufferTooSmall)?;
+            let tid = classify_eth_wmm_tid(eth_frame);
+            return Self::encode_wapi_eth_mpdu_into(usk, (bssid, pn, seq), tid, eth_frame, out_mpdu);
+        }
         if self.active_key_mgmt != WPA_KEY_MGMT_NONE && self.ptk.is_none() {
             return Err(StaError::NotConnected);
         }
@@ -2144,15 +2228,39 @@ impl StaMacCore {
         let tid = classify_eth_wmm_tid(eth_frame);
         let (bssid, pn, seq) = self.begin_staged_eth_tx_tid(tid, now_ms, sink)?;
         let tx_crypto = self.data_tx_crypto();
-        let len = Self::encode_eth_mpdu_into(
-            self.use_hw_ccmp_tx,
-            self.ptk.as_ref(),
-            &self.sta_mac,
-            (bssid, pn, seq),
-            tid,
-            eth_frame,
-            &mut self.tx_buf,
-        )?;
+        let len = {
+            #[cfg(feature = "wapi")]
+            if self.active_key_mgmt == WPA_KEY_MGMT_WAPI {
+                let usk = self.wapi_usk.as_ref().ok_or(StaError::NotConnected)?;
+                Self::encode_wapi_eth_mpdu_into(
+                    usk,
+                    (bssid, pn, seq),
+                    tid,
+                    eth_frame,
+                    &mut self.tx_buf,
+                )?
+            } else {
+                Self::encode_eth_mpdu_into(
+                    self.use_hw_ccmp_tx,
+                    self.ptk.as_ref(),
+                    &self.sta_mac,
+                    (bssid, pn, seq),
+                    tid,
+                    eth_frame,
+                    &mut self.tx_buf,
+                )?
+            }
+            #[cfg(not(feature = "wapi"))]
+            Self::encode_eth_mpdu_into(
+                self.use_hw_ccmp_tx,
+                self.ptk.as_ref(),
+                &self.sta_mac,
+                (bssid, pn, seq),
+                tid,
+                eth_frame,
+                &mut self.tx_buf,
+            )?
+        };
         let supported_mask = self.selected_supported_rates_mask();
         let mut rate = self.rate_ctrl.current_data_rate_clamped(supported_mask);
         let mut used_fallback = false;
@@ -2250,6 +2358,7 @@ impl StaMacCore {
         self.selected_candidate = None;
         self.reset_crypto_and_keys();
         self.wpa.reset();
+        self.active_key_mgmt = WPA_KEY_MGMT_PSK;
         self.rate_ctrl.set_ht_capable(false, 0);
         self.last_beacon_ms = 0;
         self.consecutive_keepalive_failures = 0;
@@ -3310,11 +3419,13 @@ impl StaMacCore {
                                     // Unicast Deauth/Disassoc under PMF MUST be CCMP-protected.
                                     if let Some(ref ptk) = self.ptk {
                                         let mut plain = [0u8; 64];
-                                        if let Ok((plen, pn)) = decrypt_protected_mgmt_ccmp(
+                                        let dec_res = decrypt_protected_mgmt_ccmp(
                                             ptk.as_bytes(),
                                             raw_mpdu,
                                             &mut plain,
-                                        ) {
+                                        );
+                                        volatile_zeroize(&mut plain);
+                                        if let Ok((plen, pn)) = dec_res {
                                             if plen >= 2 && pn > self.mgmt_rx_pn {
                                                 self.mgmt_rx_pn = pn;
                                                 self.handle_disconnection(now_ms, sink)?;
@@ -3423,11 +3534,15 @@ impl StaMacCore {
                         }
                         DppFrameType::ConfigResponse => {
                             if let Ok(cfg) = dpp.handle_config_resp(payload) {
+                                if let Some(ref mut old_cfg) = self.dpp_config {
+                                    old_cfg.zeroize();
+                                }
                                 self.dpp_config = Some(cfg);
                             }
                         }
                         _ => {}
                     }
+                    volatile_zeroize(&mut resp_payload);
                 }
             }
             // Action/ADDBA Request, DELBA, or SA Query is unicast-only and valid only when Connected.
@@ -3700,6 +3815,11 @@ impl StaMacCore {
             return Err(StaError::Frame(FrameError::UnsupportedSubtype));
         }
 
+        #[cfg(feature = "wapi")]
+        if self.active_key_mgmt == WPA_KEY_MGMT_WAPI {
+            return self.handle_wapi_data_frame(raw_mpdu, parsed, bssid, now_ms, sink, eth_out);
+        }
+
         // Select the GTK slot matching the wire CCMP Key ID (supports GTK
         // rekey overlap); `rx_80211_data_to_eth` re-verifies the key_id
         // returned by `ccmp_decrypt_mpdu` after MIC authentication.
@@ -3789,56 +3909,7 @@ impl StaMacCore {
             } => {
                 #[cfg(feature = "wapi")]
                 if ethertype == WAI_ETHERTYPE {
-                    if let Some(ref mut wapi) = self.wapi_sm {
-                        let mut sta_nonce = [0u8; 32];
-                        for chunk in sta_nonce.as_chunks_mut::<4>().0 {
-                            let r = match sink.hw_random_u32() {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    volatile_zeroize(&mut sta_nonce);
-                                    return Err(e);
-                                }
-                            };
-                            chunk.copy_from_slice(&r.to_le_bytes());
-                        }
-                        let mut wai_out = [0u8; 256];
-                        let wai_res = wapi.on_rx_wai(body, &sta_nonce, &mut wai_out);
-                        volatile_zeroize(&mut sta_nonce);
-                        if let Ok(act) = wai_res {
-                            match act {
-                                WaiAction::Ignore => {}
-                                WaiAction::SendWai(n) => {
-                                    let seq = self.next_seq();
-                                    let mpdu_len = eth_parts_to_80211_data_tid_with_key(
-                                        &mut self.tx_buf,
-                                        EthTxHeader {
-                                            da: bssid,
-                                            sa: self.sta_mac,
-                                            ethertype: WAI_ETHERTYPE,
-                                        },
-                                        &wai_out[..n],
-                                        bssid,
-                                        seq,
-                                        0,
-                                        None,
-                                    )?;
-                                    sink.send_mpdu(
-                                        &self.tx_buf[..mpdu_len],
-                                        self.rate_ctrl.mgmt_rate(),
-                                        true,
-                                        now_ms,
-                                    )?;
-                                }
-                                WaiAction::KeysInstalled { usk, msk } => {
-                                    self.wapi_usk = Some(usk);
-                                    self.wapi_msk = msk;
-                                    self.state = StaState::Connected;
-                                    self.backoff_ms = 0;
-                                }
-                            }
-                        }
-                    }
-                    return Ok(None);
+                    return Err(StaError::Frame(FrameError::UnencryptedPayloadRejected));
                 }
                 // IEEE 802.1X controlled-port invariant: drop Ethernet data
                 // unless Connected with active PTK and verified CCMP.
@@ -3886,6 +3957,254 @@ impl StaMacCore {
                 Ok(Some(total_eth_len))
             }
         }
+    }
+
+    #[cfg(feature = "wapi")]
+    fn handle_wapi_data_frame(
+        &mut self,
+        raw_mpdu: &[u8],
+        parsed: &crate::frames_80211::ParsedFrame<'_>,
+        bssid: [u8; 6],
+        now_ms: u64,
+        sink: &mut dyn StaTxSink,
+        eth_out: &mut [u8],
+    ) -> Result<Option<usize>, StaError> {
+        if raw_mpdu.len() < 24 {
+            return Err(StaError::Frame(FrameError::MalformedHeader));
+        }
+        let fc = u16::from_le_bytes([raw_mpdu[0], raw_mpdu[1]]);
+        if (fc & 0x0003) != 0 || (fc & 0x0300) != 0x0200 {
+            return Err(StaError::Frame(FrameError::MalformedHeader));
+        }
+        if (fc & 0x0400) != 0 || (raw_mpdu[22] & 0x0F) != 0 {
+            return Err(StaError::Frame(FrameError::UnsupportedSubtype));
+        }
+        let is_qos = parsed.subtype == 0x08;
+        let has_htc = is_qos && (fc & 0x8000) != 0;
+        let hdr_len = 24 + if is_qos { 2 } else { 0 } + if has_htc { 4 } else { 0 };
+        if raw_mpdu.len() < hdr_len {
+            return Err(StaError::Frame(FrameError::MalformedHeader));
+        }
+        let qos_tid = if is_qos {
+            if (raw_mpdu[24] & 0x80) != 0 {
+                return Err(StaError::Frame(FrameError::UnsupportedSubtype));
+            }
+            Some(raw_mpdu[24] & 0x0F)
+        } else {
+            None
+        };
+        let is_group = (parsed.addr1[0] & 0x01) != 0;
+        if !is_group && parsed.addr1 != self.sta_mac {
+            return Err(StaError::Frame(FrameError::MalformedHeader));
+        }
+
+        if !parsed.is_protected {
+            let payload = &raw_mpdu[hdr_len..];
+            let is_wai = payload.len() >= 8
+                && payload[0..6] == [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]
+                && payload[6..8] == WAI_ETHERTYPE;
+            if is_wai && !is_group && parsed.addr1 == self.sta_mac && self.wapi_usk.is_none() {
+                self.handle_rx_wai(parsed.addr1, bssid, &payload[8..], now_ms, sink)?;
+                return Ok(None);
+            }
+            return Err(StaError::Frame(FrameError::UnencryptedPayloadRejected));
+        }
+
+        if self.state != StaState::Connected {
+            return Err(StaError::Frame(FrameError::UnencryptedPayloadRejected));
+        }
+        let key = if is_group {
+            self.wapi_msk.ok_or(StaError::Frame(FrameError::MissingKey))?
+        } else {
+            self.wapi_usk.ok_or(StaError::Frame(FrameError::MissingKey))?
+        };
+        let mut aad = [0u8; 30];
+        aad[..hdr_len].copy_from_slice(&raw_mpdu[..hdr_len]);
+        aad[1] &= !0x08;
+        let decrypt_res = wpi_sms4_decrypt(
+            &key.enc_key,
+            &key.mic_key,
+            &raw_mpdu[hdr_len..],
+            &aad[..hdr_len],
+            &mut self.tx_buf,
+        );
+        let (key_idx, pn, plain_len) = match decrypt_res {
+            Ok(v) => v,
+            Err(_) => {
+                let clear_len = raw_mpdu.len().min(self.tx_buf.len());
+                volatile_zeroize(&mut self.tx_buf[..clear_len]);
+                return Err(StaError::Frame(FrameError::CryptoError));
+            }
+        };
+        if key_idx != (key.key_idx & 0x01) {
+            let clear_len = (plain_len + 16).min(self.tx_buf.len());
+            volatile_zeroize(&mut self.tx_buf[..clear_len]);
+            return Err(StaError::Frame(FrameError::KeyIdMismatch));
+        }
+        let pn64 = u64::from_le_bytes([pn[0], pn[1], pn[2], pn[3], pn[4], pn[5], pn[6], pn[7]]);
+        if pn64 == 0 {
+            let clear_len = (plain_len + 16).min(self.tx_buf.len());
+            volatile_zeroize(&mut self.tx_buf[..clear_len]);
+            return Err(StaError::Frame(FrameError::InvalidPacketNumber));
+        }
+        if is_group {
+            let idx = usize::from(key_idx & 0x03);
+            if pn64 <= self.gtk_rx_pn[idx] {
+                let clear_len = (plain_len + 16).min(self.tx_buf.len());
+                volatile_zeroize(&mut self.tx_buf[..clear_len]);
+                return Err(StaError::ReplayDetected);
+            }
+            self.gtk_rx_pn[idx] = pn64;
+        } else {
+            match qos_tid {
+                Some(tid) => {
+                    let idx = usize::from(tid & 0x0F);
+                    if !self.unicast_rx_replay_qos[idx].check_and_accept(pn64) {
+                        let clear_len = (plain_len + 16).min(self.tx_buf.len());
+                        volatile_zeroize(&mut self.tx_buf[..clear_len]);
+                        return Err(StaError::ReplayDetected);
+                    }
+                    self.unicast_rx_pn_qos[idx] = self.unicast_rx_replay_qos[idx].max_pn();
+                }
+                None => {
+                    if pn64 <= self.unicast_rx_pn_non_qos {
+                        let clear_len = (plain_len + 16).min(self.tx_buf.len());
+                        volatile_zeroize(&mut self.tx_buf[..clear_len]);
+                        return Err(StaError::ReplayDetected);
+                    }
+                    self.unicast_rx_pn_non_qos = pn64;
+                }
+            }
+        }
+        if plain_len < 8 || self.tx_buf[0..6] != [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00] {
+            let clear_len = (plain_len + 16).min(self.tx_buf.len());
+            volatile_zeroize(&mut self.tx_buf[..clear_len]);
+            return Err(StaError::Frame(FrameError::InvalidPayload));
+        }
+        let ethertype = [self.tx_buf[6], self.tx_buf[7]];
+        if ethertype == WAI_ETHERTYPE {
+            if is_group || parsed.addr1 != self.sta_mac {
+                let clear_len = (plain_len + 16).min(self.tx_buf.len());
+                volatile_zeroize(&mut self.tx_buf[..clear_len]);
+                return Err(StaError::Frame(FrameError::MalformedHeader));
+            }
+            let mut wai_buf = [0u8; 512];
+            let wai_len = plain_len - 8;
+            if wai_len > wai_buf.len() {
+                let clear_len = (plain_len + 16).min(self.tx_buf.len());
+                volatile_zeroize(&mut self.tx_buf[..clear_len]);
+                return Err(StaError::BufferTooSmall);
+            }
+            wai_buf[..wai_len].copy_from_slice(&self.tx_buf[8..plain_len]);
+            let clear_len = (plain_len + 16).min(self.tx_buf.len());
+            volatile_zeroize(&mut self.tx_buf[..clear_len]);
+            let res = self.handle_rx_wai(parsed.addr1, bssid, &wai_buf[..wai_len], now_ms, sink);
+            volatile_zeroize(&mut wai_buf[..wai_len]);
+            res?;
+            return Ok(None);
+        }
+
+        let body_len = plain_len - 8;
+        let total_eth_len = 14usize
+            .checked_add(body_len)
+            .ok_or(StaError::Frame(FrameError::BufferTooSmall))?;
+        if eth_out.len() < total_eth_len {
+            let clear_len = (plain_len + 16).min(self.tx_buf.len());
+            volatile_zeroize(&mut self.tx_buf[..clear_len]);
+            return Err(StaError::Frame(FrameError::BufferTooSmall));
+        }
+        eth_out[0..6].copy_from_slice(&raw_mpdu[4..10]);
+        eth_out[6..12].copy_from_slice(&raw_mpdu[16..22]);
+        eth_out[12..14].copy_from_slice(&ethertype);
+        eth_out[14..total_eth_len].copy_from_slice(&self.tx_buf[8..plain_len]);
+        let clear_len = (plain_len + 16).min(self.tx_buf.len());
+        volatile_zeroize(&mut self.tx_buf[..clear_len]);
+
+        self.last_tx_or_rx_ms = now_ms;
+        self.last_beacon_ms = now_ms.max(1);
+        self.consecutive_keepalive_failures = 0;
+        Ok(Some(total_eth_len))
+    }
+
+    #[cfg(feature = "wapi")]
+    fn handle_rx_wai(
+        &mut self,
+        addr1: [u8; 6],
+        bssid: [u8; 6],
+        body: &[u8],
+        now_ms: u64,
+        sink: &mut dyn StaTxSink,
+    ) -> Result<(), StaError> {
+        if (addr1[0] & 0x01) != 0 || addr1 != self.sta_mac || self.active_key_mgmt != WPA_KEY_MGMT_WAPI
+        {
+            return Err(StaError::Frame(FrameError::UnencryptedPayloadRejected));
+        }
+        let Some(ref mut wapi) = self.wapi_sm else {
+            return Err(StaError::Frame(FrameError::UnencryptedPayloadRejected));
+        };
+        let mut sta_nonce = [0u8; 32];
+        for chunk in sta_nonce.as_chunks_mut::<4>().0 {
+            let r = match sink.hw_random_u32() {
+                Ok(v) => v,
+                Err(e) => {
+                    volatile_zeroize(&mut sta_nonce);
+                    return Err(e);
+                }
+            };
+            chunk.copy_from_slice(&r.to_le_bytes());
+        }
+        let mut wai_out = [0u8; 256];
+        let wai_res = wapi.on_rx_wai(body, &sta_nonce, &mut wai_out);
+        volatile_zeroize(&mut sta_nonce);
+        if let Ok(act) = wai_res {
+            match act {
+                WaiAction::Ignore => {}
+                WaiAction::SendWai(n) => {
+                    let seq = self.next_seq();
+                    let mpdu_res = eth_parts_to_80211_data_tid_with_key(
+                        &mut self.tx_buf,
+                        EthTxHeader {
+                            da: bssid,
+                            sa: self.sta_mac,
+                            ethertype: WAI_ETHERTYPE,
+                        },
+                        &wai_out[..n],
+                        bssid,
+                        seq,
+                        0,
+                        None,
+                    );
+                    volatile_zeroize(&mut wai_out);
+                    let mpdu_len = mpdu_res?;
+                    sink.send_mpdu(
+                        &self.tx_buf[..mpdu_len],
+                        self.rate_ctrl.mgmt_rate(),
+                        true,
+                        now_ms,
+                    )?;
+                    return Ok(());
+                }
+                WaiAction::KeysInstalled { usk, msk } => {
+                    if let Some(ref mut old_usk) = self.wapi_usk {
+                        old_usk.zeroize();
+                    }
+                    self.wapi_usk = Some(usk);
+                    if let Some(ref mut old_msk) = self.wapi_msk {
+                        old_msk.zeroize();
+                    }
+                    self.wapi_msk = msk;
+                    if self.wapi_usk.is_some()
+                        && self.active_key_mgmt == WPA_KEY_MGMT_WAPI
+                        && addr1 == self.sta_mac
+                    {
+                        self.state = StaState::Connected;
+                        self.backoff_ms = 0;
+                    }
+                }
+            }
+        }
+        volatile_zeroize(&mut wai_out);
+        Ok(())
     }
 
     /// Processes a received EAPOL handshake frame out-of-line so the fast
@@ -4040,6 +4359,7 @@ impl StaMacCore {
                 let step = match step_res {
                     Ok(s) => s,
                     Err(e) => {
+                        volatile_zeroize(&mut wsc_out);
                         if from_scratch {
                             volatile_zeroize(&mut self.tx_buf[..eapol_start + eapol_len]);
                         }
@@ -4049,6 +4369,9 @@ impl StaMacCore {
                 let tx_len = match step {
                     WpsStep::SendMessage(n) => n,
                     WpsStep::Done { tx_len, credential } => {
+                        if let Some(ref mut old_cred) = self.wps_credential {
+                            old_cred.zeroize();
+                        }
                         self.wps_credential = Some(credential);
                         tx_len
                     }
@@ -4057,6 +4380,7 @@ impl StaMacCore {
                     volatile_zeroize(&mut self.tx_buf[..eapol_start + eapol_len]);
                 }
                 if tx_len > wsc_out.len() {
+                    volatile_zeroize(&mut wsc_out);
                     return Err(StaError::BufferTooSmall);
                 }
                 let eap_total = 14 + tx_len;
@@ -4072,8 +4396,9 @@ impl StaMacCore {
                 eapol_frame[12..16].copy_from_slice(&1u32.to_be_bytes());
                 eapol_frame[16..18].copy_from_slice(&[0x04, 0x00]); // WSC_MSG
                 eapol_frame[18..18 + tx_len].copy_from_slice(&wsc_out[..tx_len]);
+                volatile_zeroize(&mut wsc_out);
                 let seq = self.next_seq();
-                let mpdu_len = eth_parts_to_80211_data_tid_with_key(
+                let mpdu_res = eth_parts_to_80211_data_tid_with_key(
                     &mut self.tx_buf,
                     EthTxHeader {
                         da: bssid,
@@ -4085,7 +4410,9 @@ impl StaMacCore {
                     seq,
                     0,
                     None,
-                )?;
+                );
+                volatile_zeroize(&mut eapol_frame);
+                let mpdu_len = mpdu_res?;
                 sink.send_mpdu(
                     &self.tx_buf[..mpdu_len],
                     self.rate_ctrl.mgmt_rate(),
@@ -4472,6 +4799,31 @@ impl StaMacCore {
                 eap.reset();
             }
         }
+        #[cfg(feature = "wps-dpp")]
+        {
+            self.wps_enrollee = None;
+            if let Some(ref mut cred) = self.wps_credential {
+                cred.zeroize();
+            }
+            self.wps_credential = None;
+            self.dpp_enrollee = None;
+            if let Some(ref mut cfg) = self.dpp_config {
+                cfg.zeroize();
+            }
+            self.dpp_config = None;
+        }
+        #[cfg(feature = "wapi")]
+        {
+            self.wapi_sm = None;
+            if let Some(ref mut usk) = self.wapi_usk {
+                usk.zeroize();
+            }
+            self.wapi_usk = None;
+            if let Some(ref mut msk) = self.wapi_msk {
+                msk.zeroize();
+            }
+            self.wapi_msk = None;
+        }
     }
 
     fn pmf_params_for_akm(&self, akm: u32) -> (u32, u16) {
@@ -4741,6 +5093,7 @@ impl StaMacCore {
                 )
             });
         volatile_zeroize(&mut ptk_bytes);
+        volatile_zeroize(&mut plain);
         let enc_len = enc_res?;
         sink.send_mpdu(
             &self.tx_buf[..enc_len],
@@ -7794,5 +8147,352 @@ mod tests {
         assert!(plen >= 2);
         assert_eq!(plain_out[0], 5);
         assert_eq!(plain_out[1], 4);
+    }
+
+    #[cfg(feature = "wapi")]
+    #[test]
+    fn test_logic_022_wapi_controlled_port_gating_and_wpi_sms4_datapath() {
+        use esp32_wpa2::crypto::hash::{hmac_sha256_vector, sha256_vector};
+        use esp32_wpa2::wapi::{
+            build_wai_packet, wapi_derive_bk_psk, wapi_kd_hmac_sha256, WaiSubtype,
+        };
+
+        struct CaptureSink {
+            last_mpdu: [u8; 512],
+            last_len: usize,
+            tx_count: usize,
+        }
+        impl StaTxSink for CaptureSink {
+            fn send_mpdu(
+                &mut self,
+                mpdu: &[u8],
+                _rate: WifiPhyRate,
+                _is_mgmt: bool,
+                _now_ms: u64,
+            ) -> Result<(), StaError> {
+                self.tx_count += 1;
+                self.last_len = mpdu.len().min(self.last_mpdu.len());
+                self.last_mpdu[..self.last_len].copy_from_slice(&mpdu[..self.last_len]);
+                Ok(())
+            }
+            fn on_channel_switch(&mut self, _channel: u8) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_scan_rx_policy(&mut self) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_associated_bssid(&mut self, _bssid: [u8; 6]) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn hw_random_u32(&mut self) -> Result<u32, StaError> {
+                Ok(0x4242_4242)
+            }
+        }
+
+        fn build_ap_to_sta_data(
+            da: [u8; 6],
+            bssid: [u8; 6],
+            sa: [u8; 6],
+            ethertype: [u8; 2],
+            payload: &[u8],
+            out: &mut [u8],
+        ) -> usize {
+            out[0..2].copy_from_slice(&[0x08, 0x02]); // Data, FromDS=1
+            out[2..4].copy_from_slice(&[0x00, 0x00]);
+            out[4..10].copy_from_slice(&da);
+            out[10..16].copy_from_slice(&bssid);
+            out[16..22].copy_from_slice(&sa);
+            out[22..24].copy_from_slice(&[0x10, 0x00]);
+            out[24..30].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
+            out[30..32].copy_from_slice(&ethertype);
+            out[32..32 + payload.len()].copy_from_slice(payload);
+            32 + payload.len()
+        }
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+        let psk = b"wapi-secret-passphrase";
+        let mut fsm = StaMacCore::new(sta_mac);
+        let mut sink = CaptureSink {
+            last_mpdu: [0u8; 512],
+            last_len: 0,
+            tx_count: 0,
+        };
+        let mut cand = EMPTY_CANDIDATE;
+        cand.bssid = bssid;
+        cand.channel = 1;
+        fsm.selected_candidate = Some(cand);
+
+        let bk = wapi_derive_bk_psk(psk);
+        let bkid_hash = sha256_vector(&[&bk, &bssid, &sta_mac]);
+        let mut req_body = [0u8; 62];
+        req_body[1..17].copy_from_slice(&bkid_hash[..16]);
+        req_body[17] = 0;
+        req_body[18..24].copy_from_slice(&bssid);
+        req_body[24..30].copy_from_slice(&sta_mac);
+        req_body[30..62].copy_from_slice(&[0xAA; 32]);
+        let mut wai_pkt = [0u8; 256];
+        let req_len = build_wai_packet(WaiSubtype::UnicastKeyNegReq, 1, &req_body, &mut wai_pkt)
+            .expect("build req");
+
+        let mut mpdu = [0u8; 512];
+        // 1. WAI frame with non-WAPI AKM (WPA_KEY_MGMT_NONE) must be rejected.
+        fsm.state = StaState::FourWayWait;
+        fsm.active_key_mgmt = WPA_KEY_MGMT_NONE;
+        fsm.wapi_sm = Some(WapiStaStateMachine::from_psk(psk, sta_mac, bssid));
+        let len = build_ap_to_sta_data(
+            sta_mac,
+            bssid,
+            bssid,
+            WAI_ETHERTYPE,
+            &wai_pkt[..req_len],
+            &mut mpdu,
+        );
+        let res = fsm.handle_rx_mpdu(&mpdu[..len], -45, 1_000, &mut sink, |_| {});
+        assert!(res.is_err());
+        assert_eq!(fsm.state(), StaState::FourWayWait);
+        assert!(fsm.wapi_unicast_key().is_none());
+
+        // 2. Broadcast addr1 WAI frame under active WAPI mode must be rejected.
+        fsm.set_wapi_psk(psk, bssid);
+        assert_eq!(fsm.active_key_mgmt, WPA_KEY_MGMT_WAPI);
+        let bcast = [0xFF; 6];
+        let len = build_ap_to_sta_data(
+            bcast,
+            bssid,
+            bssid,
+            WAI_ETHERTYPE,
+            &wai_pkt[..req_len],
+            &mut mpdu,
+        );
+        let res = fsm.handle_rx_mpdu(&mpdu[..len], -45, 1_100, &mut sink, |_| {});
+        assert!(res.is_err());
+        assert_eq!(fsm.state(), StaState::FourWayWait);
+
+        // 3. Valid unicast WAI handshake installs USK and transitions to Connected.
+        let len = build_ap_to_sta_data(
+            sta_mac,
+            bssid,
+            bssid,
+            WAI_ETHERTYPE,
+            &wai_pkt[..req_len],
+            &mut mpdu,
+        );
+        fsm.handle_rx_mpdu(&mpdu[..len], -45, 1_200, &mut sink, |_| {})
+            .expect("wai req");
+        assert_eq!(sink.tx_count, 1);
+
+        // Derive STA nonce matching Mock hw_random_u32 (0x4242_4242 LE = 0x42 repeat).
+        let sta_nonce = [0x42u8; 32];
+        let mut ctx = [0u8; 76];
+        ctx[0..6].copy_from_slice(&bssid);
+        ctx[6..12].copy_from_slice(&sta_mac);
+        ctx[12..44].copy_from_slice(&[0xAA; 32]);
+        ctx[44..76].copy_from_slice(&sta_nonce);
+        let mut derived = [0u8; 96];
+        wapi_kd_hmac_sha256(
+            &bk,
+            b"pairwise key expansion for unicast and additional keys and nonce",
+            &ctx,
+            &mut derived,
+        );
+        let mak = &derived[32..48];
+        let mut conf_body = [0u8; 82];
+        conf_body[1..17].copy_from_slice(&bkid_hash[..16]);
+        conf_body[17] = 0;
+        conf_body[18..24].copy_from_slice(&bssid);
+        conf_body[24..30].copy_from_slice(&sta_mac);
+        conf_body[30..62].copy_from_slice(&sta_nonce);
+        let conf_mic = hmac_sha256_vector(mak, &[&conf_body[..62]]);
+        conf_body[62..82].copy_from_slice(&conf_mic[..20]);
+        let conf_len = build_wai_packet(WaiSubtype::UnicastKeyNegConfirm, 2, &conf_body, &mut wai_pkt)
+            .expect("build conf");
+        let len = build_ap_to_sta_data(
+            sta_mac,
+            bssid,
+            bssid,
+            WAI_ETHERTYPE,
+            &wai_pkt[..conf_len],
+            &mut mpdu,
+        );
+        fsm.handle_rx_mpdu(&mpdu[..len], -45, 1_300, &mut sink, |_| {})
+            .expect("wai confirm");
+        assert_eq!(fsm.state(), StaState::Connected);
+        let usk = fsm.wapi_unicast_key().expect("usk installed");
+
+        // 4. Unencrypted Ethernet data must be rejected under WAPI.
+        let unenc_len = build_ap_to_sta_data(
+            sta_mac,
+            bssid,
+            bssid,
+            [0x08, 0x00],
+            b"plaintext",
+            &mut mpdu,
+        );
+        assert_eq!(
+            fsm.handle_rx_mpdu(&mpdu[..unenc_len], -45, 1_400, &mut sink, |_| {}),
+            Err(StaError::Frame(FrameError::UnencryptedPayloadRejected))
+        );
+
+        // 5. Outgoing Ethernet TX is WPI-SMS4 encrypted and decrypts with USK.
+        let mut eth_tx = [0u8; 24];
+        eth_tx[0..6].copy_from_slice(&bssid);
+        eth_tx[6..12].copy_from_slice(&sta_mac);
+        eth_tx[12..14].copy_from_slice(&[0x08, 0x00]);
+        eth_tx[14..24].copy_from_slice(b"hello-wapi");
+        fsm.transmit_eth(&eth_tx, 1_500, &mut sink)
+            .expect("wapi tx");
+        assert_ne!(sink.last_mpdu[1] & 0x40, 0);
+        let mut plain_dec = [0u8; 128];
+        let tx_hdr_len = if ((sink.last_mpdu[0] >> 4) & 0x0F) == 0x08 {
+            26
+        } else {
+            24
+        };
+        let mut tx_aad = [0u8; 26];
+        tx_aad[..tx_hdr_len].copy_from_slice(&sink.last_mpdu[..tx_hdr_len]);
+        tx_aad[1] &= !0x08;
+        let (kidx, _pn, plen) = wpi_sms4_decrypt(
+            &usk.enc_key,
+            &usk.mic_key,
+            &sink.last_mpdu[tx_hdr_len..sink.last_len],
+            &tx_aad[..tx_hdr_len],
+            &mut plain_dec,
+        )
+        .expect("decrypt wapi tx");
+        assert_eq!(kidx, usk.key_idx & 0x01);
+        assert_eq!(&plain_dec[8..plen], b"hello-wapi");
+
+        // 6. Incoming WPI-SMS4 encrypted data MPDU is decrypted and delivered, and replay is rejected.
+        let mut rx_mpdu = [0u8; 256];
+        rx_mpdu[0..2].copy_from_slice(&[0x08, 0x42]); // Data, FromDS=1, Protected=1
+        rx_mpdu[2..4].copy_from_slice(&[0x00, 0x00]);
+        rx_mpdu[4..10].copy_from_slice(&sta_mac);
+        rx_mpdu[10..16].copy_from_slice(&bssid);
+        rx_mpdu[16..22].copy_from_slice(&bssid);
+        rx_mpdu[22..24].copy_from_slice(&[0x20, 0x00]);
+        let mut rx_plain = [0u8; 18];
+        rx_plain[0..6].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
+        rx_plain[6..8].copy_from_slice(&[0x08, 0x00]);
+        rx_plain[8..18].copy_from_slice(b"wapi-rx-ok");
+        let mut rx_pn = [0u8; 16];
+        rx_pn[0] = 1;
+        let (rx_hdr, rx_body) = rx_mpdu.split_at_mut(24);
+        let enc_len = wpi_sms4_encrypt(
+            &usk.enc_key,
+            &usk.mic_key,
+            usk.key_idx,
+            &rx_pn,
+            rx_hdr,
+            &rx_plain,
+            rx_body,
+        )
+        .expect("encrypt rx");
+        let mut delivered = [0u8; 64];
+        let mut delivered_len = 0usize;
+        fsm.handle_rx_mpdu(&rx_mpdu[..24 + enc_len], -45, 1_600, &mut sink, |eth| {
+            delivered_len = eth.len();
+            delivered[..delivered_len].copy_from_slice(eth);
+        })
+        .expect("wapi rx");
+        assert_eq!(&delivered[14..delivered_len], b"wapi-rx-ok");
+        assert_eq!(
+            fsm.handle_rx_mpdu(&rx_mpdu[..24 + enc_len], -45, 1_610, &mut sink, |_| {}),
+            Err(StaError::ReplayDetected)
+        );
+    }
+
+    #[cfg(all(feature = "wapi", feature = "wps-dpp"))]
+    #[test]
+    fn test_logic_022_wapi_wps_dpp_zeroization_on_reset_and_overwrites() {
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+        let mut fsm = StaMacCore::new(sta_mac);
+
+        // Populate WAPI, WPS, and DPP state.
+        fsm.set_wapi_psk(b"secret-wapi-psk", bssid);
+        fsm.wapi_usk = Some(WapiKeyPair {
+            enc_key: [0x11; 16],
+            mic_key: [0x22; 16],
+            key_idx: 0,
+        });
+        fsm.wapi_msk = Some(WapiKeyPair {
+            enc_key: [0x33; 16],
+            mic_key: [0x44; 16],
+            key_idx: 1,
+        });
+        fsm.start_wps(WpsMode::Pbc, &[0x55; 32]).expect("start wps");
+        fsm.wps_credential = Some(WpsCredential {
+            ssid: [b'A'; 32],
+            ssid_len: 4,
+            network_key: [b'B'; 64],
+            network_key_len: 8,
+            auth_type: 0x0020,
+            enc_type: 0x0008,
+        });
+        fsm.set_dpp_enrollee(DppEnrollee::new(&[0x11; 32], &[0x22; 32]).expect("dpp"));
+        fsm.dpp_config = Some(DppConfigObject {
+            ssid: [b'C'; 32],
+            ssid_len: 5,
+            passphrase: [b'D'; 64],
+            passphrase_len: 10,
+        });
+
+        // 1. Setter overwrites clear previous secrets.
+        fsm.set_wapi_psk(b"new-wapi-psk", bssid);
+        assert!(fsm.wapi_usk.is_none());
+        assert!(fsm.wapi_msk.is_none());
+        fsm.start_wps(WpsMode::Pbc, &[0x66; 32]).expect("restart wps");
+        assert!(fsm.wps_credential.is_none());
+        fsm.set_dpp_enrollee(DppEnrollee::new(&[0x33; 32], &[0x44; 32]).expect("dpp2"));
+        assert!(fsm.dpp_config.is_none());
+
+        // 2. reset_crypto_and_keys() clears all WAPI, WPS, and DPP state.
+        fsm.wapi_usk = Some(WapiKeyPair {
+            enc_key: [0x11; 16],
+            mic_key: [0x22; 16],
+            key_idx: 0,
+        });
+        fsm.wapi_msk = Some(WapiKeyPair {
+            enc_key: [0x33; 16],
+            mic_key: [0x44; 16],
+            key_idx: 1,
+        });
+        fsm.wps_credential = Some(WpsCredential {
+            ssid: [b'A'; 32],
+            ssid_len: 4,
+            network_key: [b'B'; 64],
+            network_key_len: 8,
+            auth_type: 0x0020,
+            enc_type: 0x0008,
+        });
+        fsm.dpp_config = Some(DppConfigObject {
+            ssid: [b'C'; 32],
+            ssid_len: 5,
+            passphrase: [b'D'; 64],
+            passphrase_len: 10,
+        });
+        fsm.reset_crypto_and_keys();
+        assert!(fsm.wapi_sm.is_none());
+        assert!(fsm.wapi_usk.is_none());
+        assert!(fsm.wapi_msk.is_none());
+        assert!(fsm.wps_enrollee.is_none());
+        assert!(fsm.wps_credential.is_none());
+        assert!(fsm.dpp_enrollee.is_none());
+        assert!(fsm.dpp_config.is_none());
+
+        // 3. reset_with_mac() clears all WAPI, WPS, and DPP state and resets active_key_mgmt.
+        fsm.set_wapi_psk(b"secret-wapi-psk", bssid);
+        fsm.start_wps(WpsMode::Pbc, &[0x77; 32]).expect("wps3");
+        fsm.set_dpp_enrollee(DppEnrollee::new(&[0x55; 32], &[0x66; 32]).expect("dpp3"));
+        fsm.reset_with_mac([0x02, 0x99, 0x88, 0x77, 0x66, 0x55]);
+        assert!(fsm.wapi_sm.is_none());
+        assert!(fsm.wapi_usk.is_none());
+        assert!(fsm.wapi_msk.is_none());
+        assert!(fsm.wps_enrollee.is_none());
+        assert!(fsm.wps_credential.is_none());
+        assert!(fsm.dpp_enrollee.is_none());
+        assert!(fsm.dpp_config.is_none());
+        assert_eq!(fsm.active_key_mgmt, WPA_KEY_MGMT_PSK);
     }
 }

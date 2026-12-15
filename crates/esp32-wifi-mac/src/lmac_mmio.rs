@@ -4999,4 +4999,81 @@ mod tests {
             "send_raw_80211_frame must gate MAC clocks via deinit_mac() on TxDrainFailed"
         );
     }
+
+    #[test]
+    fn test_set_sniffer_mode_rmw_preserves_unrelated_bits() {
+        let reg_map = <crate::hal::Esp32Chip as crate::hal::ChipLmacHal>::REG_MAP;
+        let mut bus = MockWifiMmioBus::new();
+        let unrelated_sniffer = 0x0080_0000;
+        let unrelated_pol = 0x0000_00F0;
+        let unrelated_int = 0x0000_0003;
+        bus.set_reg(
+            reg_map.rx_sniffer_ctrl,
+            unrelated_sniffer | regs::SNIFFER_CTRL_CLEAR_MASK,
+        );
+        bus.set_reg(reg_map.rx_policy_base, unrelated_pol);
+        bus.set_reg(reg_map.int_enable, unrelated_int);
+        bus.set_reg(regs::MAC_RX_REG_3104, 0x0000_0100);
+        bus.set_reg(regs::MAC_RX_REG_30F8, 0x0000_0200);
+        bus.set_reg(regs::MAC_RX_REG_30FC, 0x0000_0400);
+
+        let mut hal = LmacHal::new(bus);
+        hal.set_sniffer_mode(true, true, 0x000C);
+
+        assert_eq!(
+            hal.bus().reg(reg_map.rx_sniffer_ctrl),
+            unrelated_sniffer | regs::SNIFFER_CTRL_ENABLE_BIT | regs::SNIFFER_CTRL_SET_MASK
+        );
+        assert_eq!(
+            hal.bus().reg(reg_map.rx_policy_base),
+            unrelated_pol | regs::RX_POLICY_PROMISC_BYPASS
+        );
+        assert_eq!(
+            hal.bus().reg(reg_map.int_enable),
+            unrelated_int | regs::SNIFFER_FCS_ERR_ENABLE_BIT
+        );
+        assert_eq!(hal.bus().reg(regs::MAC_RX_REG_3104), 0x0000_010C);
+        assert_eq!(hal.bus().reg(regs::MAC_RX_REG_30F8), 0x0000_020C);
+        assert_eq!(hal.bus().reg(regs::MAC_RX_REG_30FC), 0x0000_040C);
+
+        hal.set_sniffer_mode(false, false, 0x000C);
+        assert_eq!(hal.bus().reg(reg_map.int_enable), unrelated_int);
+        assert_eq!(hal.bus().reg(regs::MAC_RX_REG_30F8), 0x0500_0200);
+        assert_eq!(hal.bus().reg(regs::MAC_RX_REG_30FC), 0x0500_0400);
+    }
+
+    #[cfg(feature = "csi-ftm")]
+    #[test]
+    fn test_set_csi_enabled_and_latch_ftm_timestamp_ps_rmw() {
+        let reg_map = <crate::hal::Esp32Chip as crate::hal::ChipLmacHal>::REG_MAP;
+        let mut bus = MockWifiMmioBus::new();
+        bus.set_reg(regs::MAC_RX_REG_309C, 0x0000_0055);
+        bus.set_reg(regs::MAC_RX_REG_30F8, 0x0000_00AA);
+        bus.set_reg(regs::MAC_RX_REG_30FC, 0x0000_00CC);
+        bus.set_reg(reg_map.tsf_ctrl, 0x0000_0001);
+        bus.set_reg(reg_map.tsf_lo, 42);
+        bus.set_reg(reg_map.tsf_hi, 0);
+
+        let mut hal = LmacHal::new(bus);
+        hal.set_csi_enabled(true, true);
+        assert_eq!(
+            hal.bus().reg(regs::MAC_RX_REG_309C),
+            0x0000_0055 | regs::MAC_RX_CSI_ENABLE_BIT
+        );
+        assert_eq!(
+            hal.bus().reg(regs::MAC_RX_REG_30F8),
+            0x0000_00AA | regs::MAC_RX_CSI_DUMP_ACK_BIT
+        );
+        assert_eq!(
+            hal.bus().reg(regs::MAC_RX_REG_30FC),
+            0x0000_00CC | regs::MAC_RX_CSI_DUMP_ACK_BIT
+        );
+
+        let ts_ps = hal.latch_ftm_timestamp_ps();
+        assert_eq!(ts_ps, 42_000_000);
+        assert_eq!(
+            hal.bus().reg(reg_map.tsf_ctrl),
+            0x0000_0001 | regs::TSF_CTRL_LATCH_STA
+        );
+    }
 }

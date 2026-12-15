@@ -1605,6 +1605,34 @@ pub fn set_bandwidth(bw: WifiBandwidth) {
     let _ = set_bandwidth_inner(bw, false);
 }
 
+#[cfg(any(
+    test,
+    all(target_arch = "xtensa", any(feature = "esp32", feature = "esp32s3"))
+))]
+fn apply_bandwidth_retune<F>(
+    bw_slot: &AtomicU8,
+    chan: u8,
+    bw: WifiBandwidth,
+    retune_hw: F,
+) -> Result<(), PhyBridgeError>
+where
+    F: FnOnce(u16, i8) -> i32,
+{
+    let sec_offset = match bw {
+        WifiBandwidth::Ht20 => HtSecondaryOffset::None,
+        WifiBandwidth::Ht40 if chan <= 9 => HtSecondaryOffset::Above,
+        WifiBandwidth::Ht40 if chan <= 13 => HtSecondaryOffset::Below,
+        WifiBandwidth::Ht40 => HtSecondaryOffset::None,
+    };
+    let (freq_mhz, sec_chan) = channel_to_libphy_freq_and_ext(chan, sec_offset, 14)?;
+    let rc = retune_hw(freq_mhz, sec_chan);
+    if rc != 0 {
+        return Err(PhyBridgeError::ChannelSwitchFailed(rc));
+    }
+    bw_slot.store(bw as u8, Ordering::SeqCst);
+    Ok(())
+}
+
 fn set_bandwidth_inner(bw: WifiBandwidth, require_session: bool) -> Result<(), PhyBridgeError> {
     // DEVIATION R8-8: Target-conditional host mock bandwidth state update. Approved by Jose Molina on 2026-12-14.
     #[cfg(not(target_os = "none"))]
@@ -1633,20 +1661,12 @@ fn set_bandwidth_inner(bw: WifiBandwidth, require_session: bool) -> Result<(), P
     #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
     {
         let _ = require_session;
-        let bw_val = bw as u8;
         with_mmio_rmw_lock(|| {
             if !is_phy_session_active() {
                 return Err(PhyBridgeError::PhySessionInactive);
             }
-            XTENSA_BANDWIDTH.store(bw_val, Ordering::SeqCst);
             let chan = XTENSA_CHANNEL.load(Ordering::SeqCst).clamp(1, 14);
-            let sec_offset = match bw {
-                WifiBandwidth::Ht20 => HtSecondaryOffset::None,
-                WifiBandwidth::Ht40 if chan <= 9 => HtSecondaryOffset::Above,
-                WifiBandwidth::Ht40 if chan <= 13 => HtSecondaryOffset::Below,
-                WifiBandwidth::Ht40 => HtSecondaryOffset::None,
-            };
-            if let Ok((freq_mhz, sec_chan)) = channel_to_libphy_freq_and_ext(chan, sec_offset, 14) {
+            apply_bandwidth_retune(&XTENSA_BANDWIDTH, chan, bw, |freq_mhz, sec_chan| {
                 // JUSTIFICATION: Retunes ESP32 CBW20/CBW40 via `phy_change_channel_nomac`
                 // (`bb_bss_cbw40`) without corrupting `0x3FF5_CC0C` via CSI `phy_chan_filt_set`.
                 // SAFETY: `freq_mhz` (`2412..=2484`) and `sec_chan` (`0/2/3`) are validated,
@@ -1657,39 +1677,30 @@ fn set_bandwidth_inner(bw: WifiBandwidth, require_session: bool) -> Result<(), P
                     phy_change_channel_nomac(freq_mhz, 1, 0, sec_chan);
                     enable_wifi_agc();
                 }
-            }
-            Ok(())
+                0
+            })
         })
     }
     // DEVIATION R8-8: Target-conditional ESP32-S3 hardware bandwidth retune. Approved by Jose Molina on 2026-12-14.
     #[cfg(all(target_arch = "xtensa", feature = "esp32s3", not(feature = "esp32")))]
     {
         let _ = require_session;
-        let bw_val = bw as u8;
         with_mmio_rmw_lock(|| {
             if !is_phy_session_active() {
                 return Err(PhyBridgeError::PhySessionInactive);
             }
-            XTENSA_BANDWIDTH.store(bw_val, Ordering::SeqCst);
             let chan = XTENSA_CHANNEL.load(Ordering::SeqCst).clamp(1, 14);
-            let sec_offset = match bw {
-                WifiBandwidth::Ht20 => HtSecondaryOffset::None,
-                WifiBandwidth::Ht40 if chan <= 9 => HtSecondaryOffset::Above,
-                WifiBandwidth::Ht40 if chan <= 13 => HtSecondaryOffset::Below,
-                WifiBandwidth::Ht40 => HtSecondaryOffset::None,
-            };
-            if let Ok((freq_mhz, sec_chan)) = channel_to_libphy_freq_and_ext(chan, sec_offset, 14) {
+            apply_bandwidth_retune(&XTENSA_BANDWIDTH, chan, bw, |freq_mhz, sec_chan| {
                 // JUSTIFICATION: Retunes ESP32-S3 CBW20/CBW40 via `phy_change_channel`.
                 // SAFETY: `freq_mhz` and `sec_chan` are validated under `with_mmio_rmw_lock`.
                 // DEVIATION R9-1: Calling ESP32-S3 `libphy.a` extern C bandwidth/channel setup requires unsafe. Approved by Jose Molina on 2026-12-14.
                 unsafe {
                     ram_disable_wifi_agc();
-                    // Validated MHz channel switch return code does not alter AGC restore.
-                    let _ = phy_change_channel(freq_mhz, 1, 0, sec_chan);
+                    let rc = phy_change_channel(freq_mhz, 1, 0, sec_chan);
                     ram_enable_wifi_agc();
+                    rc
                 }
-            }
-            Ok(())
+            })
         })
     }
 }
@@ -2582,5 +2593,47 @@ mod tests {
         assert!(!host_mock_snapshot().phy_enabled);
 
         host_mock_reset();
+    }
+
+    #[test]
+    fn test_apply_bandwidth_retune_updates_state_only_after_validation_and_hw_success() {
+        let bw_slot = AtomicU8::new(WifiBandwidth::Ht20 as u8);
+
+        // Invalid channel fails validation before invoking hardware retune and leaves state untouched.
+        let mut called = false;
+        let err = apply_bandwidth_retune(&bw_slot, 0, WifiBandwidth::Ht40, |_, _| {
+            called = true;
+            0
+        });
+        assert_eq!(err, Err(PhyBridgeError::InvalidChannel(0)));
+        assert!(!called);
+        assert_eq!(bw_slot.load(Ordering::SeqCst), WifiBandwidth::Ht20 as u8);
+
+        // Non-zero hardware return code propagates ChannelSwitchFailed and leaves state untouched.
+        let err = apply_bandwidth_retune(&bw_slot, 6, WifiBandwidth::Ht40, |freq, sec| {
+            assert_eq!(freq, 2447);
+            assert_eq!(sec, 2);
+            -5
+        });
+        assert_eq!(err, Err(PhyBridgeError::ChannelSwitchFailed(-5)));
+        assert_eq!(bw_slot.load(Ordering::SeqCst), WifiBandwidth::Ht20 as u8);
+
+        // Zero hardware return code updates bandwidth slot and succeeds.
+        let ok = apply_bandwidth_retune(&bw_slot, 11, WifiBandwidth::Ht40, |freq, sec| {
+            assert_eq!(freq, 2452);
+            assert_eq!(sec, 3);
+            0
+        });
+        assert_eq!(ok, Ok(()));
+        assert_eq!(bw_slot.load(Ordering::SeqCst), WifiBandwidth::Ht40 as u8);
+
+        // Switching back to Ht20 updates bandwidth slot on success.
+        let ok = apply_bandwidth_retune(&bw_slot, 11, WifiBandwidth::Ht20, |freq, sec| {
+            assert_eq!(freq, 2462);
+            assert_eq!(sec, 0);
+            0
+        });
+        assert_eq!(ok, Ok(()));
+        assert_eq!(bw_slot.load(Ordering::SeqCst), WifiBandwidth::Ht20 as u8);
     }
 }

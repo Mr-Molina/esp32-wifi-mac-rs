@@ -1261,6 +1261,7 @@ mod tests {
     impl Drop for FlashCacheTestGuard {
         fn drop(&mut self) {
             set_flash_cache_disabled(false);
+            WIFI_IRQ_NOTIFY.reset();
             FLASH_CACHE_TEST_LOCK.store(false, Ordering::Release);
         }
     }
@@ -1663,6 +1664,7 @@ mod tests {
 
     #[test]
     fn test_hard_isr_drops_nonzero_rx_state_and_bounds_reload_timeout() {
+        let _guard = FlashCacheTestGuard::acquire();
         WIFI_IRQ_NOTIFY.reset();
         let mut ring = WifiRxRing::<8, 1600>::new();
         // SAFETY: `ring` stays pinned on stack for the test lifetime.
@@ -1735,6 +1737,7 @@ mod tests {
 
     #[test]
     fn test_hard_isr_preserves_tx_done_status_and_latches_timeout() {
+        let _guard = FlashCacheTestGuard::acquire();
         WIFI_IRQ_NOTIFY.reset();
         let mut ring = WifiRxRing::<8, 1600>::new();
         let expected_done = regs::tx_done_slot_mask(regs::HwTxSlot::AcVo)

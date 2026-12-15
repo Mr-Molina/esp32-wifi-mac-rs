@@ -787,6 +787,35 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         Ok(())
     }
 
+    fn activate_ap_core(tx: &mut DriverTxState<C, B, D>, cfg: ApConfig) -> Result<(), DriverError> {
+        let channel = cfg.channel;
+        if !tx.ap_active {
+            // Initialize `ApMacCore` before mutating the PHY channel so any
+            // initialization error leaves the PHY channel and TX queue untouched.
+            ApMacCore::init_in_place(&mut tx.ap, cfg)?;
+            if let Err(err) = crate::phy_bridge::phy_switch_channel_20mhz(channel) {
+                // JUSTIFICATION: Roll back the newly initialized `ApMacCore` so
+                // `tx.ap` does not leak while `tx.ap_active` remains `false`.
+                // SAFETY: `ApMacCore::init_in_place` just initialized `tx.ap`,
+                // and `tx.ap_active` is still `false`.
+                unsafe {
+                    core::ptr::drop_in_place(tx.ap.as_mut_ptr());
+                }
+                return Err(err.into());
+            }
+            tx.cancel_pending_tx();
+        } else {
+            // When an AP is already active in `tx.ap`, switch the PHY channel
+            // before tearing down the previous AP state so failures preserve it.
+            crate::phy_bridge::phy_switch_channel_20mhz(channel)?;
+            tx.cancel_pending_tx();
+            tx.clear_ap();
+            ApMacCore::init_in_place(&mut tx.ap, cfg)?;
+        }
+        tx.ap_active = true;
+        Ok(())
+    }
+
     /// Switches the shared-DMA controller into pure-Rust Open SoftAP mode.
     // DEVIATION R5-1: File-wide assertion ratio in controller.rs is below 2.0 under S-5; enter_ap_mode enforces two ensure_ctrl checks. Approved by Jose Molina on 2026-12-14.
     // DEVIATION R6-4: Public visibility retained to preserve esp32-wifi-mac public crate API. Approved by Jose Molina on 2026-12-14.
@@ -799,11 +828,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
             (1..=14).contains(&cfg.channel),
             DriverError::Ap(crate::ap_fsm::ApError::InvalidConfig),
         )?;
-        tx.cancel_pending_tx();
-        crate::phy_bridge::phy_switch_channel_20mhz(cfg.channel)?;
-        tx.clear_ap();
-        ApMacCore::init_in_place(&mut tx.ap, cfg)?;
-        tx.ap_active = true;
+        Self::activate_ap_core(tx, cfg)?;
         tx.lmac.set_scan_rx_policy();
         tx.lmac.set_vif_bssid(VifId::Ap, Some(ap_mac));
         self.coex
@@ -834,11 +859,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
             (1..=14).contains(&config.channel),
             DriverError::Ap(crate::ap_fsm::ApError::InvalidConfig),
         )?;
-        tx.cancel_pending_tx();
-        crate::phy_bridge::phy_switch_channel_20mhz(config.channel)?;
-        tx.clear_ap();
-        ApMacCore::init_in_place(&mut tx.ap, config)?;
-        tx.ap_active = true;
+        Self::activate_ap_core(tx, config)?;
         if tx.sta.bssid().is_none() {
             tx.lmac.set_scan_rx_policy();
         }
@@ -4548,6 +4569,105 @@ mod tests {
             .as_mut()
             .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
             .expect("retry init after post-arm_ring failure must succeed without RingBusy");
+
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    #[test]
+    fn enter_ap_modes_preserve_phy_and_ap_state_on_validation_or_phy_failure() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let ap_mac_1 = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+        let ap_mac_2 = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02];
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+
+        let mut ctrl = Box::pin(WifiController::new(bus));
+        // 1. Uninitialized controller must fail before touching PHY channel or AP state.
+        {
+            // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+            let uninit_ref = unsafe { ctrl.as_mut().get_unchecked_mut() };
+            let err = uninit_ref
+                .enter_ap_mode(crate::ap_fsm::ApConfig::new(ap_mac_1, b"ap-one", 6))
+                .expect_err("uninitialized enter_ap_mode must fail");
+            assert!(matches!(err, DriverError::NotInitialized));
+            assert_eq!(crate::phy_bridge::host_mock_snapshot().channel, 1);
+            assert!(!uninit_ref.tx.get_mut().ap_active);
+        }
+
+        ctrl.as_mut()
+            .init_pinned(Some(sta_mac))
+            .expect("init_pinned");
+        // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+        let ctrl_ref = unsafe { ctrl.as_mut().get_unchecked_mut() };
+
+        // 2. Invalid config when no AP is active must not mutate PHY channel.
+        let invalid_cfg = crate::ap_fsm::ApConfig::new(ap_mac_2, b"", 11);
+        let err = ctrl_ref
+            .enter_ap_mode(invalid_cfg)
+            .expect_err("empty SSID must fail");
+        assert!(matches!(err, DriverError::Ap(_)));
+        assert_eq!(crate::phy_bridge::host_mock_snapshot().channel, 1);
+        assert!(!ctrl_ref.tx.get_mut().ap_active);
+
+        let err = ctrl_ref
+            .enter_ap_sta_mode(invalid_cfg, 10)
+            .expect_err("empty SSID must fail in AP+STA");
+        assert!(matches!(err, DriverError::Ap(_)));
+        assert_eq!(crate::phy_bridge::host_mock_snapshot().channel, 1);
+        assert!(!ctrl_ref.tx.get_mut().ap_active);
+
+        // 3. Activate AP on channel 6.
+        ctrl_ref
+            .enter_ap_mode(crate::ap_fsm::ApConfig::new(ap_mac_1, b"ap-one", 6))
+            .expect("initial enter_ap_mode");
+        assert_eq!(crate::phy_bridge::host_mock_snapshot().channel, 6);
+        assert!(ctrl_ref.tx.get_mut().ap_active);
+        assert_eq!(
+            ctrl_ref.lmac().bus().multicast_filter_slot(0),
+            Some(ap_mac_1)
+        );
+
+        // 4. Invalid config while AP is active must not change PHY channel or tear down active AP.
+        let err = ctrl_ref
+            .enter_ap_mode(invalid_cfg)
+            .expect_err("empty SSID must fail");
+        assert!(matches!(err, DriverError::Ap(_)));
+        assert_eq!(crate::phy_bridge::host_mock_snapshot().channel, 6);
+        assert!(ctrl_ref.tx.get_mut().ap_active);
+        assert!(ctrl_ref.tx.get_mut().ap_sink_and_core().2.is_some());
+        assert_eq!(
+            ctrl_ref.lmac().bus().multicast_filter_slot(0),
+            Some(ap_mac_1)
+        );
+
+        let err = ctrl_ref
+            .enter_ap_sta_mode(invalid_cfg, 20)
+            .expect_err("empty SSID must fail in AP+STA");
+        assert!(matches!(err, DriverError::Ap(_)));
+        assert_eq!(crate::phy_bridge::host_mock_snapshot().channel, 6);
+        assert!(ctrl_ref.tx.get_mut().ap_active);
+        assert!(ctrl_ref.tx.get_mut().ap_sink_and_core().2.is_some());
+        assert_eq!(
+            ctrl_ref.lmac().bus().multicast_filter_slot(0),
+            Some(ap_mac_1)
+        );
+
+        // 5. Valid reconfiguration via enter_ap_sta_mode switches channel and replaces AP state.
+        ctrl_ref
+            .enter_ap_sta_mode(crate::ap_fsm::ApConfig::new(ap_mac_2, b"ap-two", 11), 30)
+            .expect("reconfigure via enter_ap_sta_mode");
+        assert_eq!(crate::phy_bridge::host_mock_snapshot().channel, 11);
+        assert!(ctrl_ref.tx.get_mut().ap_active);
+        assert!(ctrl_ref.tx.get_mut().ap_sink_and_core().2.is_some());
+        assert_eq!(
+            ctrl_ref.lmac().bus().multicast_filter_slot(0),
+            Some(ap_mac_2)
+        );
 
         crate::phy_bridge::host_mock_reset();
     }
