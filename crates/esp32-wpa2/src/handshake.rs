@@ -609,7 +609,18 @@ impl WpaStaStateMachine {
         tk: &[u8; 16],
         gtk: Option<(u8, &[u8])>,
         igtk: Option<(u16, &[u8])>,
-    ) {
+    ) -> Result<(), HandshakeError> {
+        let parsed_rsn = match target_rsn_ie {
+            Some(rie) => {
+                if rie.len() > self.ap_ie.len() {
+                    return Err(HandshakeError::BadParam);
+                }
+                let parsed = parse_wpa_or_rsn_ie(rie).map_err(|_| HandshakeError::BadParam)?;
+                Some((rie, parsed))
+            }
+            None => None,
+        };
+
         self.clear_ephemeral_secrets();
         self.bssid = target_bssid;
         self.proto = WPA_PROTO_RSN;
@@ -619,21 +630,18 @@ impl WpaStaStateMachine {
         }
         self.key_mgmt = key_mgmt;
         self.rsn_caps = rsn_caps;
+        self.ap_ie.fill(0);
         self.ap_ie_len = 0;
-        self.ap_rsn_caps = rsn_caps;
-        if let Some(rie) = target_rsn_ie {
-            if rie.len() <= self.ap_ie.len() {
-                self.ap_ie[..rie.len()].copy_from_slice(rie);
-                self.ap_ie_len = rie.len();
+        self.ap_rsn_caps = 0;
+        if let Some((rie, parsed)) = parsed_rsn {
+            self.ap_ie[..rie.len()].copy_from_slice(rie);
+            self.ap_ie_len = rie.len();
+            self.ap_rsn_caps = parsed.capabilities;
+            if parsed.group_cipher != 0 {
+                self.group_supp = parsed.group_cipher;
             }
-            if let Ok(parsed) = parse_wpa_or_rsn_ie(rie) {
-                self.ap_rsn_caps = parsed.capabilities;
-                if parsed.group_cipher != 0 {
-                    self.group_supp = parsed.group_cipher;
-                }
-                if parsed.mgmt_group_cipher != 0 {
-                    self.mgmt_group_supp = parsed.mgmt_group_cipher;
-                }
+            if parsed.mgmt_group_cipher != 0 {
+                self.mgmt_group_supp = parsed.mgmt_group_cipher;
             }
         }
         self.ptk.kck[..16].copy_from_slice(kck);
@@ -664,6 +672,7 @@ impl WpaStaStateMachine {
         }
         self.snonce_renew = true;
         self.state = HandshakeState::Completed;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2975,7 +2984,8 @@ mod tests {
             &[0x33; 16],
             Some((1, &gtk)),
             Some((4, &igtk)),
-        );
+        )
+        .expect("ft roam with valid params");
         assert!(sm.gtk_installed);
         assert_eq!(sm.installed_gtk_idx, 1);
         assert_eq!(&sm.installed_gtk[..16], &gtk);
@@ -3285,5 +3295,121 @@ mod tests {
         assert!(pi.has_igtk);
         assert_eq!(pi.igtk_len, 32);
         assert_eq!(pi.igtk, igtk32);
+    }
+
+    #[test]
+    fn test_logic_145_on_ft_roam_completed_zero_fills_ap_ie_and_resets_caps() {
+        let mut sm = WpaStaStateMachine::new();
+        sm.ap_ie.fill(0xAA);
+        sm.ap_ie_len = sm.ap_ie.len();
+
+        let mut rsn_buf = [0u8; 64];
+        let rsn_len = gen_wpa_ie(
+            WPA_PROTO_RSN,
+            WPA_CIPHER_CCMP,
+            WPA_CIPHER_CCMP,
+            WPA_KEY_MGMT_FT_PSK,
+            0x0080,
+            WPA_CIPHER_AES_128_CMAC,
+            &mut rsn_buf,
+        )
+        .expect("generate FT RSN IE");
+        let rsn_ie = &rsn_buf[..rsn_len];
+
+        sm.on_ft_roam_completed(
+            [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02],
+            WPA_KEY_MGMT_FT_PSK,
+            Some(rsn_ie),
+            0x00C0,
+            &[0x11; 16],
+            &[0x22; 16],
+            &[0x33; 16],
+            None,
+            None,
+        )
+        .expect("FT roam with valid RSN IE must succeed");
+
+        assert_eq!(sm.ap_ie_len, rsn_len);
+        assert_eq!(&sm.ap_ie[..rsn_len], rsn_ie);
+        assert!(
+            sm.ap_ie[rsn_len..].iter().all(|&b| b == 0),
+            "ap_ie tail must be zero-filled"
+        );
+        assert_eq!(sm.ap_rsn_caps, 0x0080);
+
+        sm.on_ft_roam_completed(
+            [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x03],
+            WPA_KEY_MGMT_FT_PSK,
+            None,
+            0x00C0,
+            &[0x11; 16],
+            &[0x22; 16],
+            &[0x33; 16],
+            None,
+            None,
+        )
+        .expect("FT roam without RSN IE must succeed");
+
+        assert_eq!(sm.ap_ie_len, 0);
+        assert!(
+            sm.ap_ie.iter().all(|&b| b == 0),
+            "ap_ie must be zeroed when target_rsn_ie is None"
+        );
+        assert_eq!(
+            sm.ap_rsn_caps, 0,
+            "ap_rsn_caps must initialize to 0 when target_rsn_ie is None"
+        );
+    }
+
+    #[test]
+    fn test_logic_145_on_ft_roam_completed_rejects_oversized_and_unparseable_rsn_ie() {
+        let mut sm = WpaStaStateMachine::new();
+        let initial_bssid = [0x02, 0x01, 0x02, 0x03, 0x04, 0x05];
+        sm.bssid = initial_bssid;
+        sm.state = HandshakeState::Completed;
+
+        let oversized = [0x30u8; 256];
+        let err_oversized = sm.on_ft_roam_completed(
+            [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x04],
+            WPA_KEY_MGMT_FT_PSK,
+            Some(&oversized),
+            0x0080,
+            &[0x11; 16],
+            &[0x22; 16],
+            &[0x33; 16],
+            None,
+            None,
+        );
+        assert_eq!(err_oversized, Err(HandshakeError::BadParam));
+        assert_eq!(sm.bssid, initial_bssid);
+
+        let unparseable = [0x30u8, 0x01, 0x00];
+        let err_unparseable = sm.on_ft_roam_completed(
+            [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x05],
+            WPA_KEY_MGMT_FT_PSK,
+            Some(&unparseable),
+            0x0080,
+            &[0x11; 16],
+            &[0x22; 16],
+            &[0x33; 16],
+            None,
+            None,
+        );
+        assert_eq!(err_unparseable, Err(HandshakeError::BadParam));
+        assert_eq!(sm.bssid, initial_bssid);
+
+        let err_empty = sm.on_ft_roam_completed(
+            [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x06],
+            WPA_KEY_MGMT_FT_PSK,
+            Some(&[]),
+            0x0080,
+            &[0x11; 16],
+            &[0x22; 16],
+            &[0x33; 16],
+            None,
+            None,
+        );
+        assert_eq!(err_empty, Err(HandshakeError::BadParam));
+        assert_eq!(sm.bssid, initial_bssid);
     }
 }

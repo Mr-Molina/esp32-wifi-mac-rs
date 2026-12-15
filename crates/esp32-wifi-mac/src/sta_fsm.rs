@@ -3491,17 +3491,28 @@ impl StaMacCore {
                                     verified.gtk.as_ref().map(|(id, _, k)| (*id & 0x03, &k[..]));
                                 let ft_igtk =
                                     verified.igtk.as_ref().map(|(id, _, k)| (*id, &k[..]));
-                                self.wpa.on_ft_roam_completed(
-                                    target,
-                                    self.active_key_mgmt,
-                                    target_rsne,
-                                    rsn_caps,
-                                    &ptk_ft.kck,
-                                    &ptk_ft.kek,
-                                    &ptk_ft.tk,
-                                    ft_gtk,
-                                    ft_igtk,
-                                );
+                                if self
+                                    .wpa
+                                    .on_ft_roam_completed(
+                                        target,
+                                        self.active_key_mgmt,
+                                        target_rsne,
+                                        rsn_caps,
+                                        &ptk_ft.kck,
+                                        &ptk_ft.kek,
+                                        &ptk_ft.tk,
+                                        ft_gtk,
+                                        ft_igtk,
+                                    )
+                                    .is_err()
+                                {
+                                    verified.zeroize();
+                                    ptk_ft.zeroize();
+                                    volatile_zeroize(&mut self.ft_anonce);
+                                    volatile_zeroize(&mut self.ft_snonce);
+                                    self.handle_disconnection(now_ms, sink)?;
+                                    return Ok(());
+                                }
                                 verified.zeroize();
                                 ptk_ft.zeroize();
                                 volatile_zeroize(&mut self.ft_anonce);
@@ -8546,17 +8557,19 @@ mod tests {
             ..EMPTY_CANDIDATE
         });
         fsm.active_key_mgmt = WPA_KEY_MGMT_PSK_SHA256;
-        fsm.wpa.on_ft_roam_completed(
-            bssid,
-            WPA_KEY_MGMT_PSK_SHA256,
-            None,
-            PmfConfig::Required.rsn_caps(),
-            &[0u8; 16],
-            &[0u8; 16],
-            &ptk_bytes,
-            None,
-            None,
-        );
+        fsm.wpa
+            .on_ft_roam_completed(
+                bssid,
+                WPA_KEY_MGMT_PSK_SHA256,
+                None,
+                PmfConfig::Required.rsn_caps(),
+                &[0u8; 16],
+                &[0u8; 16],
+                &ptk_bytes,
+                None,
+                None,
+            )
+            .expect("ft roam test setup");
         fsm.ptk = Some(InstalledCipherKey::new(&ptk_bytes));
         assert!(fsm.pmf_active());
         fsm
