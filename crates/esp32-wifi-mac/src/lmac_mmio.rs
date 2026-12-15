@@ -2577,6 +2577,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
                     self.bus.write_reg(C::REG_MAP.rx_base_dscr, restart);
                     self.bus.mem_barrier();
                 });
+                self.reload_rx_dma();
             }
         }
     }
@@ -4946,6 +4947,11 @@ mod tests {
             0,
             "Current null-terminated tail must not trigger spurious RX_BASE_DSCR_REG restart"
         );
+        assert_eq!(
+            hal.bus().rx_ctrl_reload_count,
+            1,
+            "Non-halted reload must pulse RX_CTRL_BIT_RELOAD once"
+        );
 
         hal.bus_mut().set_reg(regs::RX_LAST_DSCR_REG, desc0_addr);
         hal.reload_rx_dma_ring(&ring);
@@ -4953,6 +4959,11 @@ mod tests {
             hal.bus().reg(regs::RX_BASE_DSCR_REG),
             desc1_addr,
             "0x3FF0_0000 sentinel at former tail must restart RX_BASE_DSCR_REG at next linked descriptor"
+        );
+        assert_eq!(
+            hal.bus().rx_ctrl_reload_count,
+            3,
+            "Halted-tail RX_BASE_DSCR_REG restart must pulse a follow-up RX_CTRL_BIT_RELOAD"
         );
     }
 

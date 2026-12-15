@@ -1539,11 +1539,12 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                             .as_rx_ring()
                             .has_downstream_eof_behind_empty_head()
                         {
-                            let hw_rx_next = tx.lmac.bus_mut().read_reg(C::REG_MAP.rx_next_dscr);
+                            let rx_next_reg = C::REG_MAP.rx_next_dscr;
+                            let bus = tx.lmac.bus();
                             if self
                                 .rx_ring
                                 .as_rx_ring_mut()
-                                .recycle_skipped_non_eof_head(hw_rx_next)
+                                .recycle_skipped_non_eof_head(|| bus.read_reg(rx_next_reg))
                                 .unwrap_or(false)
                             {
                                 recycled += 1;

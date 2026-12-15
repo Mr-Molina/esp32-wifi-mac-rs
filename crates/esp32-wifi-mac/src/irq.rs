@@ -1037,26 +1037,32 @@ fn isr_mmio_barrier() {
 // DEVIATION R8-8: Conditional compilation selects direct volatile MCU MMIO in IRAM versus `&dyn IsrMmioBus` on host targets. Approved by Jose Molina on 2026-12-14.
 #[cfg(target_os = "none")]
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+fn pulse_rx_reload_iram(rx_ctrl_reg: usize) -> bool {
+    let r = isr_mmio_read(rx_ctrl_reg);
+    isr_mmio_write(rx_ctrl_reg, r | regs::RX_CTRL_BIT_RELOAD);
+    isr_mmio_barrier();
+    for _ in 0..ISR_MAX_RX_RELOAD_POLLS {
+        if (isr_mmio_read(rx_ctrl_reg) & regs::RX_CTRL_BIT_RELOAD) == 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+#[cfg(target_os = "none")]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 fn reload_rx_dma_iram(ring: &WifiRxRing<8, 1600>) -> bool {
     let map = isr_reg_map();
     crate::phy_bridge::with_mmio_rmw_lock(|| {
-        let r = isr_mmio_read(map.rx_ctrl);
-        isr_mmio_write(map.rx_ctrl, r | regs::RX_CTRL_BIT_RELOAD);
-        isr_mmio_barrier();
-        let mut reloaded = false;
-        for _ in 0..ISR_MAX_RX_RELOAD_POLLS {
-            if (isr_mmio_read(map.rx_ctrl) & regs::RX_CTRL_BIT_RELOAD) == 0 {
-                reloaded = true;
-                break;
-            }
-            core::hint::spin_loop();
-        }
+        let mut reloaded = pulse_rx_reload_iram(map.rx_ctrl);
         if isr_mmio_read(map.rx_next_dscr) == 0x3FF0_0000 {
             let last = isr_mmio_read(map.rx_last_dscr);
             if let Some(restart) = ring.restart_addr_after_last_dscr(last) {
                 isr_mmio_barrier();
                 isr_mmio_write(map.rx_base_dscr, restart);
                 isr_mmio_barrier();
+                reloaded = pulse_rx_reload_iram(map.rx_ctrl);
             }
         }
         reloaded
@@ -1070,25 +1076,30 @@ fn reload_rx_dma_iram(ring: &WifiRxRing<8, 1600>) -> bool {
 // DEVIATION R5-1: File-wide assertion ratio in irq.rs is below 2.0 under S-5, and ISR bool helper cannot return Result. Approved by Jose Molina on 2026-12-14.
 // DEVIATION R8-8: Conditional compilation selects `&dyn IsrMmioBus` on host targets and direct volatile MMIO on MCU targets. Approved by Jose Molina on 2026-12-14.
 #[cfg(not(target_os = "none"))]
+fn pulse_rx_reload_bus(bus: &dyn IsrMmioBus) -> bool {
+    let r = bus.isr_read_reg(regs::RX_CTRL_REG);
+    bus.isr_write_reg(regs::RX_CTRL_REG, r | regs::RX_CTRL_BIT_RELOAD);
+    bus.isr_mem_barrier();
+    for _ in 0..ISR_MAX_RX_RELOAD_POLLS {
+        if (bus.isr_read_reg(regs::RX_CTRL_REG) & regs::RX_CTRL_BIT_RELOAD) == 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+#[cfg(not(target_os = "none"))]
 fn reload_rx_dma_iram(bus: &dyn IsrMmioBus, ring: &WifiRxRing<8, 1600>) -> bool {
     crate::phy_bridge::with_mmio_rmw_lock(|| {
-        let r = bus.isr_read_reg(regs::RX_CTRL_REG);
-        bus.isr_write_reg(regs::RX_CTRL_REG, r | regs::RX_CTRL_BIT_RELOAD);
-        bus.isr_mem_barrier();
-        let mut reloaded = false;
-        for _ in 0..ISR_MAX_RX_RELOAD_POLLS {
-            if (bus.isr_read_reg(regs::RX_CTRL_REG) & regs::RX_CTRL_BIT_RELOAD) == 0 {
-                reloaded = true;
-                break;
-            }
-            core::hint::spin_loop();
-        }
+        let mut reloaded = pulse_rx_reload_bus(bus);
         if bus.isr_read_reg(regs::RX_NEXT_DSCR_REG) == 0x3FF0_0000 {
             let last = bus.isr_read_reg(regs::RX_LAST_DSCR_REG);
             if let Some(restart) = ring.restart_addr_after_last_dscr(last) {
                 bus.isr_mem_barrier();
                 bus.isr_write_reg(regs::RX_BASE_DSCR_REG, restart);
                 bus.isr_mem_barrier();
+                reloaded = pulse_rx_reload_bus(bus);
             }
         }
         reloaded
@@ -1900,5 +1911,58 @@ mod tests {
         assert_eq!(&out[..len], &mpdu);
         assert_eq!(WIFI_IRQ_NOTIFY.rx_reload_timeouts(), 0);
         WIFI_IRQ_NOTIFY.reset();
+    }
+
+    struct HaltedRestartBus {
+        rx_next_dscr: u32,
+        rx_last_dscr: u32,
+        rx_base_dscr: core::sync::atomic::AtomicU32,
+        reload_pulses: core::sync::atomic::AtomicU32,
+    }
+
+    impl IsrMmioBus for HaltedRestartBus {
+        fn isr_read_reg(&self, addr: u32) -> u32 {
+            match addr {
+                regs::RX_NEXT_DSCR_REG => self.rx_next_dscr,
+                regs::RX_LAST_DSCR_REG => self.rx_last_dscr,
+                regs::RX_BASE_DSCR_REG => self.rx_base_dscr.load(Ordering::Acquire),
+                _ => 0,
+            }
+        }
+
+        fn isr_write_reg(&self, addr: u32, val: u32) {
+            if addr == regs::RX_CTRL_REG && (val & regs::RX_CTRL_BIT_RELOAD) != 0 {
+                self.reload_pulses.fetch_add(1, Ordering::Relaxed);
+            } else if addr == regs::RX_BASE_DSCR_REG {
+                self.rx_base_dscr.store(val, Ordering::Release);
+            }
+        }
+
+        fn isr_mem_barrier(&self) {}
+    }
+
+    #[test]
+    fn test_reload_rx_dma_iram_pulses_reload_after_rx_base_dscr_restart() {
+        let mut ring = WifiRxRing::<8, 1600>::new();
+        // SAFETY: `ring` stays pinned on stack for the test lifetime.
+        assert_eq!(unsafe { ring.arm_ring() }, Ok(()));
+
+        let stride = core::mem::size_of::<crate::dma_ring::WifiRxDmaDesc>() as u32;
+        let desc0_addr = ring.base_desc_addr();
+        let desc1_addr = desc0_addr + stride;
+        let bus = HaltedRestartBus {
+            rx_next_dscr: 0x3FF0_0000,
+            rx_last_dscr: desc0_addr,
+            rx_base_dscr: core::sync::atomic::AtomicU32::new(0),
+            reload_pulses: core::sync::atomic::AtomicU32::new(0),
+        };
+
+        assert!(reload_rx_dma_iram(&bus, &ring));
+        assert_eq!(bus.rx_base_dscr.load(Ordering::Acquire), desc1_addr);
+        assert_eq!(
+            bus.reload_pulses.load(Ordering::Relaxed),
+            2,
+            "Halted-tail RX_BASE_DSCR_REG restart in ISR must pulse a follow-up RX_CTRL_BIT_RELOAD"
+        );
     }
 }

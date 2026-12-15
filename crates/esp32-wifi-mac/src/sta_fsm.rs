@@ -1536,6 +1536,7 @@ impl StaMacCore {
             self.pmk_cache_ssid.fill(0);
             self.pmk_cache_ssid_len = 0;
             self.pmk_cached = false;
+            self.wpa.clear_pmk();
             self.ft_ctx.zeroize();
             self.ft_ctx = FtKeyContext::empty();
             self.ft_mdid = None;
@@ -4893,6 +4894,7 @@ impl StaMacCore {
         self.sae = None;
         self.owe = None;
         self.sae_commit_cached = None;
+        self.wpa.clear_pmk();
         if let Some(ref mut pending_ptk) = self.ft_pending_ptk {
             pending_ptk.zeroize();
         }
@@ -8806,5 +8808,44 @@ mod tests {
         let (bcn, len) = build_beacon(WPA_KEY_MGMT_FT_SAE, 0x00C0, WPA_CIPHER_AES_128_CMAC);
         fsm.record_scan_beacon(&bcn[..len], -45);
         assert_eq!(fsm.candidate_count, 1);
+    }
+
+    #[test]
+    fn test_logic_024_pmk_cleared_and_zeroized_on_disconnect_cred_change_and_reset() {
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let ap1 = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+        let mut fsm = StaMacCore::new(sta_mac);
+        let mut sink = MockSink::new();
+        let cfg = StaConnectConfig::from_slices(b"NetA", b"passphrase1", None, -128).expect("cfg");
+        fsm.apply_connect_config(cfg.clone()).expect("apply cfg");
+
+        let pmk = [0x3Cu8; 32];
+
+        // 1. disconnect() clears active WPA PMK.
+        fsm.force_open_connected_for_test(ap1);
+        fsm.wpa.set_pmk(&pmk);
+        assert_eq!(fsm.wpa.pmk(), Some(&pmk));
+        fsm.disconnect(3, 1_000, &mut sink).expect("disconnect");
+        assert!(fsm.wpa.pmk().is_none());
+
+        // 2. apply_connect_config() preserves PMK if credentials are unchanged,
+        //    and clears it when credentials change.
+        fsm.wpa.set_pmk(&pmk);
+        fsm.apply_connect_config(cfg).expect("same cfg");
+        assert_eq!(fsm.wpa.pmk(), Some(&pmk));
+        let new_cfg =
+            StaConnectConfig::from_slices(b"NetA", b"passphrase2", None, -128).expect("new cfg");
+        fsm.apply_connect_config(new_cfg).expect("apply new cfg");
+        assert!(fsm.wpa.pmk().is_none());
+
+        // 3. reset_crypto_and_keys() clears active WPA PMK.
+        fsm.wpa.set_pmk(&pmk);
+        fsm.reset_crypto_and_keys();
+        assert!(fsm.wpa.pmk().is_none());
+
+        // 4. reset_with_mac() clears active WPA PMK.
+        fsm.wpa.set_pmk(&pmk);
+        fsm.reset_with_mac([0x02, 0x66, 0x55, 0x44, 0x33, 0x22]);
+        assert!(fsm.wpa.pmk().is_none());
     }
 }

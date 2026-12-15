@@ -359,6 +359,7 @@ impl WpaStaStateMachine {
         self.ap_rsn_caps = 0;
         self.snonce_renew = true;
         self.clear_ephemeral_secrets();
+        self.clear_pmk();
     }
 
     /// Returns the active 32-byte PMK if one is installed.
@@ -2573,5 +2574,25 @@ mod tests {
                 0x00C0,
             )
             .is_ok());
+    }
+
+    #[test]
+    fn test_logic_024_reset_clears_and_zeroizes_pmk() {
+        let mut sm = WpaStaStateMachine::new();
+        let pmk = [0x5Au8; 32];
+        sm.set_pmk(&pmk);
+        assert_eq!(sm.pmk(), Some(&pmk));
+
+        sm.reset();
+        assert!(sm.pmk().is_none());
+        assert!(!sm.has_pmk);
+        assert_eq!(sm.pmk, [0u8; 32]);
+
+        sm.set_cached_pmk(&pmk);
+        assert_eq!(sm.pmk(), Some(&pmk));
+        sm.on_disconnected();
+        assert!(sm.pmk().is_none());
+        assert!(!sm.has_pmk);
+        assert_eq!(sm.pmk, [0u8; 32]);
     }
 }

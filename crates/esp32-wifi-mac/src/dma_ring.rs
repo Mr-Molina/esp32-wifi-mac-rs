@@ -1331,10 +1331,13 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
     /// null-terminated tail when hardware RX DMA (`hw_rx_next_addr`) is no
     /// longer parked at `self.head` and a downstream slot holds `EOF_BIT == 1`.
     // DEVIATION R5-1: File-wide assertion ratio in dma_ring.rs is below 2.0 because S-5 forbids modifying untouched functions. Approved by Jose Molina on 2026-12-14.
-    pub(crate) fn recycle_skipped_non_eof_head(
+    pub(crate) fn recycle_skipped_non_eof_head<F>(
         &mut self,
-        hw_rx_next_addr: u32,
-    ) -> Result<bool, DmaRingError> {
+        mut read_rx_next_dscr: F,
+    ) -> Result<bool, DmaRingError>
+    where
+        F: FnMut() -> u32,
+    {
         ensure_dma(
             self.armed && N > 1 && self.head < N && self.tail < N,
             DmaRingError::NotArmed,
@@ -1343,8 +1346,7 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
             (RX_CTRL_LEN..=MAX_DMA_BUF_LEN).contains(&BUF_LEN) && (BUF_LEN & 0x3) == 0,
             DmaRingError::InvalidAlignment,
         )?;
-        if hw_rx_next_addr == self.head_desc_addr() || !self.has_downstream_eof_behind_empty_head()
-        {
+        if !self.has_downstream_eof_behind_empty_head() {
             return Ok(false);
         }
 
@@ -1354,18 +1356,50 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
         // DEVIATION R9-2: UnsafeCell DMA descriptor slot lookup returns a 4-byte-aligned raw pointer. Approved by Jose Molina on 2026-12-14.
         let dptr = self.desc_ptr(curr);
         let curr_addr = dptr as usize as u32;
-        // JUSTIFICATION: Null-terminate `curr` and preserve clean `OWNER_HW`
-        // capacity word before linking `curr` onto the former null tail.
-        // SAFETY: `curr < N`, `hw_rx_next_addr != curr_addr`, and `dptr` is 4-byte aligned.
-        // DEVIATION R9-1: Volatile DMA descriptor writes require unsafe. Approved by Jose Molina on 2026-12-14.
-        unsafe {
-            ptr::write_volatile(ptr::addr_of_mut!((*dptr).next_desc), 0);
-            dma_release_barrier();
-            ptr::write_volatile(ptr::addr_of_mut!((*dptr).word0), armed_word0);
+        if read_rx_next_dscr() == self.head_desc_addr() {
+            return Ok(false);
         }
-        dma_release_barrier();
 
-        crate::phy_bridge::with_mmio_rmw_lock(|| {
+        let recycled = crate::phy_bridge::with_mmio_rmw_lock(|| {
+            let live_rx_next = read_rx_next_dscr();
+            let live_word0 = self.read_desc_word0(curr);
+            if live_rx_next == curr_addr || (live_word0 & WifiRxDmaDesc::EOF_BIT) != 0 {
+                return false;
+            }
+
+            // Scrub `RX_CTRL_LEN` bytes of `buffers[curr]` so stale `rx_ctrl`
+            // metadata cannot leak into a recycled descriptor.
+            const CTRL_WORDS: usize = RX_CTRL_LEN / 4;
+            // JUSTIFICATION: Volatile 32-bit word scrubbing prevents dead-store
+            // elimination of `rx_ctrl` sanitization before re-arming `curr`.
+            // SAFETY: `curr < N`, `DmaBuffer<BUF_LEN>` is `#[repr(C, align(4))]`,
+            // `RX_CTRL_LEN <= BUF_LEN` is verified above, and `live_rx_next != curr_addr`
+            // with `EOF_BIT == 0` was just re-verified under `with_mmio_rmw_lock`.
+            // DEVIATION R9-1: Volatile DMA buffer writes require unsafe. Approved by Jose Molina on 2026-12-14.
+            unsafe {
+                let wptr = self
+                    .buffers
+                    .get()
+                    .cast::<DmaBuffer<BUF_LEN>>()
+                    .add(curr)
+                    .cast::<u32>();
+                for w in 0..CTRL_WORDS {
+                    ptr::write_volatile(wptr.add(w), 0u32);
+                }
+            }
+            dma_release_barrier();
+
+            // JUSTIFICATION: Null-terminate `curr` and preserve clean `OWNER_HW`
+            // capacity word before linking `curr` onto the former null tail.
+            // SAFETY: `curr < N`, `live_rx_next != curr_addr`, and `dptr` is 4-byte aligned.
+            // DEVIATION R9-1: Volatile DMA descriptor writes require unsafe. Approved by Jose Molina on 2026-12-14.
+            unsafe {
+                ptr::write_volatile(ptr::addr_of_mut!((*dptr).next_desc), 0);
+                dma_release_barrier();
+                ptr::write_volatile(ptr::addr_of_mut!((*dptr).word0), armed_word0);
+            }
+            dma_release_barrier();
+
             if self.tail != curr {
                 // DEVIATION R9-2: UnsafeCell tail DMA descriptor lookup returns a 4-byte-aligned raw pointer. Approved by Jose Molina on 2026-12-14.
                 let tail_ptr = self.desc_ptr(self.tail);
@@ -1379,8 +1413,9 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
                 self.tail = curr;
             }
             self.head = (curr + 1) % N;
+            true
         });
-        Ok(true)
+        Ok(recycled)
     }
 
     /// Simulates hardware DMA writing a completed RX frame into descriptor `idx`.
@@ -3243,5 +3278,55 @@ mod tests {
         }
         assert!(ring.is_armed());
         assert!(ring.desc(0).expect("desc 0").is_owner_hw());
+    }
+
+    #[test]
+    fn test_recycle_skipped_non_eof_head_scrubs_ctrl_and_rechecks_toctou() {
+        let mut ring = WifiRxRing::<8, 1600>::new();
+        if let Some(buf0) = ring.raw_buffer_mut(0) {
+            buf0[..RX_CTRL_LEN].fill(0xA5);
+        }
+        // SAFETY: `ring` stays pinned on stack for the test lifetime.
+        assert_eq!(unsafe { ring.arm_ring() }, Ok(()));
+
+        // Leave slot 0 empty (`EOF_BIT == 0`) with dirty `rx_ctrl` bytes while slot 1 has `EOF_BIT == 1`.
+        ring.test_inject_hw_rx_frame(1, 32, &[0x08u8; 32]);
+
+        let head_addr = ring.head_desc_addr();
+        let mut calls = 0usize;
+        // Simulate TOCTOU race: first read is downstream, second read (under lock) catches up to `head_addr`.
+        let raced = ring
+            .recycle_skipped_non_eof_head(|| {
+                calls += 1;
+                if calls == 1 {
+                    0x3FF0_0000
+                } else {
+                    head_addr
+                }
+            })
+            .expect("recheck should succeed");
+        assert!(
+            !raced,
+            "Recycling must abort when rx_next_dscr equals curr_addr on lock re-check"
+        );
+        assert_eq!(ring.head_index(), 0);
+        assert_ne!(ring.desc(0).expect("desc 0").next_desc, 0);
+
+        // Now allow recycling to proceed with `rx_next_dscr != curr_addr` and verify `RX_CTRL_LEN` scrub.
+        let recycled = ring
+            .recycle_skipped_non_eof_head(|| 0x3FF0_0000)
+            .expect("recycle should succeed");
+        assert!(recycled);
+        assert_eq!(ring.head_index(), 1);
+        assert_eq!(ring.desc(0).expect("desc 0").next_desc, 0);
+        // SAFETY: Test owns `ring` exclusively with no concurrent DMA access.
+        unsafe {
+            ring.disarm();
+        }
+        let buf0 = ring.raw_buffer_mut(0).expect("buf0");
+        assert!(
+            buf0[..RX_CTRL_LEN].iter().all(|&b| b == 0),
+            "RX_CTRL_LEN bytes of recycled skipped head must be scrubbed to zero"
+        );
     }
 }

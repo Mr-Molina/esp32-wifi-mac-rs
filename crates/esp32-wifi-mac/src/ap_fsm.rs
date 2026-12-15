@@ -1076,30 +1076,33 @@ impl ApMacCore {
                     return None;
                 }
                 let pn = client.next_tx_pn()?;
-                client.replay_counter = client.replay_counter.saturating_add(1);
-                client.state = ApClientState::GroupRekeySent;
+                let next_replay = client.replay_counter.saturating_add(1);
                 Some((
                     client.mac,
-                    client.replay_counter,
+                    next_replay,
                     client.key_mgmt,
                     client.ptk.kck,
                     client.ptk.kek,
                     pn,
                 ))
             });
-            if let Some((sta_mac, replay, key_mgmt, mut kck, mut kek, pn)) = req {
+            if let Some((sta_mac, next_replay, key_mgmt, mut kck, mut kek, pn)) = req {
                 let kver = self.eapol_kver(key_mgmt);
                 let mut eapol = [0u8; 160];
                 if let Ok(len) = build_group_m1_for_akm(
                     kver,
                     key_mgmt,
-                    replay,
+                    next_replay,
                     self.gtk_key_id,
                     &self.gtk,
                     &kck,
                     &kek,
                     &mut eapol,
                 ) {
+                    if let Some(client) = self.clients[idx].as_mut() {
+                        client.replay_counter = next_replay;
+                        client.state = ApClientState::GroupRekeySent;
+                    }
                     self.send_encrypted_eapol_frame(idx, &sta_mac, pn, &eapol[..len], sink);
                 }
                 zeroize_bytes(&mut kck);
@@ -5683,5 +5686,39 @@ mod tests {
                 core::slice::from_raw_parts(frames_ptr, AP_PS_QUEUE_CAP * AP_PS_FRAME_MAX);
             assert!(frames_bytes.iter().all(|&b| b == 0));
         }
+    }
+
+    #[test]
+    fn rotate_gtk_commits_rekey_state_after_gm1_build() {
+        let mut ap = ApMacCore::new(ApConfig::new_wpa2(AP_MAC, b"test-ssid", b"test-passphrase", 1))
+            .expect("ap");
+        let mut sink = RecordingSink::new();
+        let sta_auth = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x61];
+        let sta_unauth = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x62];
+
+        let _ = ap.install_authorized_client_for_test(sta_auth, [0x11u8; 16], &mut sink);
+        let auth_slot = ap.find_client_slot(&sta_auth).expect("auth slot");
+        let initial_replay = ap.clients[auth_slot]
+            .as_ref()
+            .expect("auth client")
+            .replay_counter;
+
+        ap.clients[auth_slot + 1] = Some(ApClient::new_authenticated(sta_unauth, 1_000));
+        let unauth_replay = ap.clients[auth_slot + 1]
+            .as_ref()
+            .expect("unauth client")
+            .replay_counter;
+
+        sink.clear();
+        ap.rotate_gtk(2_000, &mut sink);
+
+        let auth_client = ap.clients[auth_slot].as_ref().expect("auth client");
+        assert_eq!(auth_client.replay_counter, initial_replay + 1);
+        assert_eq!(auth_client.state, ApClientState::GroupRekeySent);
+        assert_eq!(sink.count, 1);
+
+        let unauth_client = ap.clients[auth_slot + 1].as_ref().expect("unauth client");
+        assert_eq!(unauth_client.replay_counter, unauth_replay);
+        assert_eq!(unauth_client.state, ApClientState::Authenticated);
     }
 }
