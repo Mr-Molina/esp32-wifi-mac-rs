@@ -5002,6 +5002,7 @@ mod tests {
 
     #[test]
     fn test_set_sniffer_mode_rmw_preserves_unrelated_bits() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
         let reg_map = <crate::hal::Esp32Chip as crate::hal::ChipLmacHal>::REG_MAP;
         let mut bus = MockWifiMmioBus::new();
         let unrelated_sniffer = 0x0080_0000;
@@ -5045,6 +5046,7 @@ mod tests {
     #[cfg(feature = "csi-ftm")]
     #[test]
     fn test_set_csi_enabled_and_latch_ftm_timestamp_ps_rmw() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
         let reg_map = <crate::hal::Esp32Chip as crate::hal::ChipLmacHal>::REG_MAP;
         let mut bus = MockWifiMmioBus::new();
         bus.set_reg(regs::MAC_RX_REG_309C, 0x0000_0055);
