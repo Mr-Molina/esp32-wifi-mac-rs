@@ -1244,8 +1244,13 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         } else {
             0
         };
+        let tx_err_status = if C::is_esp32_classic() {
+            self.bus.read_reg(regs::TX_ERR_STATUS_REG)
+        } else {
+            0
+        };
         [
-            self.bus.read_reg(regs::TX_ERR_STATUS_REG),
+            tx_err_status,
             self.bus.read_reg(C::REG_MAP.tx_pmd_slots[slot.index()]),
             self.bus.read_reg(C::REG_MAP.tx_plcp0_trig_slots[slot.index()]),
             self.bus.read_reg(C::REG_MAP.tx_plcp1_slots[slot.index()]),
@@ -2709,7 +2714,9 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             self.bus.write_reg(C::REG_MAP.tx_plcp1_slots[slot.index()], plcp1);
 
             // 3. Program PLCP2 antenna word directly matching `libpp.a::mac_tx_set_plcp2`.
-            self.bus.write_reg(C::REG_MAP.tx_plcp2, 0x20);
+            let plcp2_reg = C::REG_MAP.tx_plcp1_slots[slot.index()]
+                + (C::REG_MAP.tx_plcp2 - C::REG_MAP.tx_plcp1_slots[0]);
+            self.bus.write_reg(plcp2_reg, 0x20);
 
             // 4. Program transmission duration.
             self.bus.write_reg(
@@ -3050,6 +3057,9 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
     /// `MAC_RX_REG_30FC` bit 29 from `ic_csi_set_config`).
     #[cfg(feature = "csi-ftm")]
     pub fn set_csi_enabled(&mut self, enable: bool, dump_ack: bool) {
+        if !C::is_esp32_classic() {
+            return;
+        }
         let r309c = self.bus.read_reg(regs::MAC_RX_REG_309C);
         let next_309c = if enable {
             r309c | regs::MAC_RX_CSI_ENABLE_BIT
@@ -3080,12 +3090,12 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
     /// timestamp scaled to picoseconds for FTM timing.
     #[cfg(feature = "csi-ftm")]
     pub fn latch_ftm_timestamp_ps(&mut self) -> u64 {
-        let ctrl = self.bus.read_reg(regs::TSF_CTRL_REG);
+        let ctrl = self.bus.read_reg(C::REG_MAP.tsf_ctrl);
         self.bus
-            .write_reg(regs::TSF_CTRL_REG, ctrl | regs::TSF_CTRL_LATCH_STA);
+            .write_reg(C::REG_MAP.tsf_ctrl, ctrl | regs::TSF_CTRL_LATCH_STA);
         self.bus.mem_barrier();
-        let lo = u64::from(self.bus.read_reg(regs::TSF_LO_REG));
-        let hi = u64::from(self.bus.read_reg(regs::TSF_HI_REG));
+        let lo = u64::from(self.bus.read_reg(C::REG_MAP.tsf_lo));
+        let hi = u64::from(self.bus.read_reg(C::REG_MAP.tsf_hi));
         ((hi << 32) | lo).saturating_mul(1_000_000)
     }
 }

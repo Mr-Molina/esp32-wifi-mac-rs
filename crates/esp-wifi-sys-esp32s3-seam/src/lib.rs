@@ -46,15 +46,20 @@ pub mod coexist_ffi {
     /// `g_coa_funcs_p` is non-null.
     ///
     /// # Safety
-    /// - `funcs` must contain valid function pointers and magic/version fields
-    ///   expected by `libcoexist.a` and remain valid for `'static`.
+    /// - `funcs` must be non-null (or `Err(-1)` is returned), point to a valid
+    ///   `coex_adapter_funcs_t` table with valid function pointers and
+    ///   magic/version fields expected by `libcoexist.a`, and remain valid for
+    ///   the lifetime of coexistence usage.
     /// - Must be called once during single-threaded radio initialization.
     pub unsafe fn coex_init_checked(
-        funcs: &'static mut crate::include::coex_adapter_funcs_t,
+        funcs: *mut crate::include::coex_adapter_funcs_t,
     ) -> Result<(), crate::include::esp_err_t> {
+        if funcs.is_null() {
+            return Err(-1);
+        }
         // JUSTIFICATION: Delegates to ESP-IDF coexistence initialization C FFI in required order.
-        // SAFETY: `funcs` is `'static` and caller guarantees its callback table is valid.
-        let reg = unsafe { esp_coex_adapter_register(&raw mut *funcs) };
+        // SAFETY: `funcs` is non-null and caller guarantees its callback table is valid.
+        let reg = unsafe { esp_coex_adapter_register(funcs) };
         if reg != 0 {
             return Err(reg);
         }
