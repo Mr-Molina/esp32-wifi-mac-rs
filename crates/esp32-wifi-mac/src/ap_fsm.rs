@@ -2120,6 +2120,12 @@ impl ApMacCore {
         if parsed.addr1 != self.config.ap_mac || parsed.addr3 != self.config.ap_mac {
             return;
         }
+        if (parsed.addr2[0] & 0x01) != 0
+            || parsed.addr2 == [0u8; 6]
+            || parsed.addr2 == self.config.ap_mac
+        {
+            return;
+        }
         if parsed.payload.len() < 6 {
             return;
         }
@@ -2510,6 +2516,12 @@ impl ApMacCore {
         if parsed.addr1 != self.config.ap_mac || parsed.addr3 != self.config.ap_mac {
             return;
         }
+        if (parsed.addr2[0] & 0x01) != 0
+            || parsed.addr2 == [0u8; 6]
+            || parsed.addr2 == self.config.ap_mac
+        {
+            return;
+        }
 
         let Ok(info) = (if is_reassoc {
             parse_reassoc_req(parsed.payload)
@@ -2706,6 +2718,12 @@ impl ApMacCore {
         sink: &mut impl ApTxSink,
     ) {
         if parsed.addr1 != self.config.ap_mac || parsed.addr3 != self.config.ap_mac {
+            return;
+        }
+        if (parsed.addr2[0] & 0x01) != 0
+            || parsed.addr2 == [0u8; 6]
+            || parsed.addr2 == self.config.ap_mac
+        {
             return;
         }
         if let Some(idx) = self.find_client_slot(&parsed.addr2) {
@@ -5993,5 +6011,71 @@ mod tests {
         ap.poll_sa_queries(1_100, &mut sink);
         assert!(!ap.is_authorized(&sta));
         assert!(ap.clients[slot_idx].is_none());
+    }
+
+    #[test]
+    fn test_logic166_handle_auth_req_rejects_invalid_source_mac() {
+        use crate::frames_80211::parse_auth_frame;
+
+        let mut cfg = ApConfig::new(AP_MAC, b"WPA3-Logic166", 6);
+        cfg.security = ApSecurity::Wpa3Sae;
+        cfg.set_passphrase(b"correcthorsebattery");
+        let mut ap = ApMacCore::new(cfg).expect("wpa3 ap");
+        ap.set_sae_anticlog_enabled(true);
+        let mut sink = RecordingSink::new();
+        let mut eth_out = [0u8; 1536];
+
+        let valid_sta = [0x02, 0x44, 0x00, 0x00, 0x00, 0x01];
+        let pwe = derive_pwe_hp(&AP_MAC, &valid_sta, b"correcthorsebattery").expect("pwe");
+        let mut sae = SaeState::new(pwe);
+        let commit = sae
+            .build_commit(&[0x11u8; 32], &[0x22u8; 32])
+            .expect("commit");
+
+        let invalid_macs = [
+            [0x01, 0x11, 0x22, 0x33, 0x44, 0x55], // multicast
+            [0xFF; 6],                             // broadcast (multicast bit set)
+            [0x00; 6],                             // all-zero
+            AP_MAC,                                // AP's own MAC
+        ];
+
+        let mut frame = [0u8; 200];
+        for (idx, &bad_src) in invalid_macs.iter().enumerate() {
+            let len = build_sae_commit_frame(
+                &mut frame,
+                AP_MAC,
+                bad_src,
+                AP_MAC,
+                (10 + idx) as u16,
+                0,
+                None,
+                &commit,
+            )
+            .expect("build sae commit");
+            sink.clear();
+            ap.handle_rx_mpdu(&frame[..len], 100 + idx as u64, &mut sink, &mut eth_out);
+            assert_eq!(
+                sink.count, 0,
+                "LOGIC-166: invalid source MAC {bad_src:02x?} must not trigger SAE anti-clogging response"
+            );
+        }
+
+        // Valid unicast STA MAC still triggers the SAE anti-clogging challenge when enabled.
+        let valid_len = build_sae_commit_frame(
+            &mut frame,
+            AP_MAC,
+            valid_sta,
+            AP_MAC,
+            20,
+            0,
+            None,
+            &commit,
+        )
+        .expect("build valid sae commit");
+        sink.clear();
+        ap.handle_rx_mpdu(&frame[..valid_len], 200, &mut sink, &mut eth_out);
+        assert_eq!(sink.count, 1);
+        let (alg, seq, status, _) = parse_auth_frame(sink.last_frame()).expect("anticlog resp");
+        assert_eq!((alg, seq, status), (3, 1, 76));
     }
 }
