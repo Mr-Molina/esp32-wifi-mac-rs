@@ -786,14 +786,24 @@ impl<const N: usize, const BUF_LEN: usize> WifiRxRing<N, BUF_LEN> {
 
     /// Arms a pinned circular descriptor ring in-place, linking descriptor
     /// addresses and assigning buffer pointers.
-    pub fn arm_ring_pinned(self: Pin<&mut Self>) -> Result<(), DmaRingError> {
+    ///
+    /// # Safety
+    ///
+    /// Pinning guarantees address stability until `self` is dropped, but
+    /// `WifiRxRing` does not own the MAC MMIO peripheral and cannot halt RX DMA
+    /// on drop. The caller MUST guarantee that hardware RX DMA is halted and
+    /// quiescent before `self` is dropped, or that `self` has `'static`
+    /// lifetime.
+    // JUSTIFICATION: Hardware RX DMA requires self-referential physical ring
+    // addresses that remain live until hardware RX DMA is explicitly halted.
+    pub unsafe fn arm_ring_pinned(self: Pin<&mut Self>) -> Result<(), DmaRingError> {
         // JUSTIFICATION: `arm_ring` initializes internal self-referential DMA
         // pointers in-place; `self: Pin<&mut Self>` enforces address stability.
         // SAFETY: `arm_ring` never moves `self` out of its pinned location.
         let this = unsafe { self.get_unchecked_mut() };
-        // JUSTIFICATION: Pinning guarantees `this` will not be relocated while
-        // hardware DMA holds pointers to its descriptors and buffers.
-        // SAFETY: Caller pinned `self` via `Pin<&mut Self>`.
+        // JUSTIFICATION: Caller guarantees both pinned address stability and
+        // that hardware RX DMA will be halted before `self` is dropped.
+        // SAFETY: Caller upheld `arm_ring_pinned` safety contract.
         unsafe { this.arm_ring() }
     }
 
@@ -1470,14 +1480,24 @@ impl<const BUF_LEN: usize> WifiTxSlot<BUF_LEN> {
     }
 
     /// Prepares a pinned TX slot for transmission.
-    pub fn tx_prepare_pinned(self: Pin<&mut Self>, mpdu: &[u8]) -> Result<u32, DmaRingError> {
+    ///
+    /// # Safety
+    ///
+    /// Pinning guarantees address stability until `self` is dropped, but
+    /// `WifiTxSlot` does not own the MAC MMIO peripheral and cannot halt TX DMA
+    /// on drop. The caller MUST guarantee that `self` is not dropped while
+    /// hardware TX DMA is in flight (e.g. by halting/draining TX DMA first or
+    /// keeping `self` `'static`).
+    // JUSTIFICATION: Hardware TX DMA requires stable physical descriptor and
+    // buffer addresses until hardware TX DMA completes or is halted.
+    pub unsafe fn tx_prepare_pinned(self: Pin<&mut Self>, mpdu: &[u8]) -> Result<u32, DmaRingError> {
         // JUSTIFICATION: `tx_prepare` writes payload and arms descriptor
         // in-place; `self: Pin<&mut Self>` enforces address stability.
         // SAFETY: `tx_prepare` never relocates `self`.
         let this = unsafe { self.get_unchecked_mut() };
-        // JUSTIFICATION: Pinning guarantees `this` stays at a stable physical
-        // address while the armed TX descriptor is owned by DMA.
-        // SAFETY: Caller pinned `self` via `Pin<&mut Self>`.
+        // JUSTIFICATION: Caller guarantees pinned address stability and that
+        // `self` will not be dropped while TX DMA is in flight.
+        // SAFETY: Caller upheld `tx_prepare_pinned` safety contract.
         unsafe { this.tx_prepare(mpdu) }
     }
 
@@ -2805,13 +2825,15 @@ mod tests {
         // JUSTIFICATION: Stack-pinned local test value never moved after Pin.
         // SAFETY: `ring` is shadowed and never moved before drop.
         let pinned_ring = unsafe { Pin::new_unchecked(&mut ring) };
-        assert_eq!(pinned_ring.arm_ring_pinned(), Ok(()));
+        // SAFETY: Test-only pinned ring; no hardware DMA is active before drop.
+        assert_eq!(unsafe { pinned_ring.arm_ring_pinned() }, Ok(()));
 
         let mut slot = WifiTxSlot::<256>::new();
         // JUSTIFICATION: Stack-pinned local test value never moved after Pin.
         // SAFETY: `slot` is shadowed and never moved before drop.
         let pinned_slot = unsafe { Pin::new_unchecked(&mut slot) };
-        assert!(pinned_slot.tx_prepare_pinned(&[1, 2, 3, 4]).is_ok());
+        // SAFETY: Test-only pinned slot; no hardware DMA is active before drop.
+        assert!(unsafe { pinned_slot.tx_prepare_pinned(&[1, 2, 3, 4]) }.is_ok());
     }
 
     #[test]

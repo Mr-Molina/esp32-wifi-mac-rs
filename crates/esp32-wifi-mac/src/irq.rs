@@ -32,8 +32,9 @@ const STATE_WAKING: u8 = 1 << 1;
 /// the active `STATE_REGISTERING` or `STATE_WAKING` holder releases.
 const STATE_RESET_PENDING: u8 = 1 << 2;
 
-/// Bounded spin limit for [`AtomicWakerSlot::register`] and [`AtomicWakerSlot::reset`]
-/// to prevent priority-inversion livelock on single-core preemptive systems.
+/// Bounded spin limit for [`AtomicWakerSlot::register`] and
+/// [`AtomicWakerSlot::restore_deferred_waker`] to prevent priority-inversion
+/// livelock on single-core preemptive systems.
 const MAX_WAKER_SPIN: u32 = 64;
 
 /// Set to `true` while SPI flash cache is disabled on Xtensa so IRAM-resident
@@ -276,10 +277,9 @@ impl AtomicWakerSlot {
     pub fn reset(&self) {
         self.deferred_wake.store(false, Ordering::Release);
         let mut cur = self.state.load(Ordering::Acquire);
-        let mut spins = 0u32;
-        while spins < MAX_WAKER_SPIN {
+        loop {
             if cur == STATE_WAITING {
-                match self.state.compare_exchange_weak(
+                match self.state.compare_exchange(
                     STATE_WAITING,
                     STATE_REGISTERING,
                     Ordering::Acquire,
@@ -300,7 +300,7 @@ impl AtomicWakerSlot {
                 if (cur & STATE_RESET_PENDING) != 0 {
                     return;
                 }
-                match self.state.compare_exchange_weak(
+                match self.state.compare_exchange(
                     cur,
                     cur | STATE_RESET_PENDING,
                     Ordering::AcqRel,
@@ -310,8 +310,6 @@ impl AtomicWakerSlot {
                     Err(next) => cur = next,
                 }
             }
-            core::hint::spin_loop();
-            spins += 1;
         }
     }
 }
@@ -1412,6 +1410,49 @@ mod tests {
         // Concurrent reset() while STATE_REGISTERING is held sets STATE_RESET_PENDING.
         slot.reset();
         assert_ne!(slot.state.load(Ordering::Acquire) & STATE_RESET_PENDING, 0);
+        slot.state.store(STATE_WAITING, Ordering::Release);
+    }
+
+    #[test]
+    fn test_atomic_waker_slot_reset_sets_pending_on_waking_and_survives_contention() {
+        let _guard = FlashCacheTestGuard::acquire();
+        let slot = AtomicWakerSlot::new();
+        let wakes = AtomicUsize::new(0);
+        let waker = make_test_waker(&wakes);
+
+        // Reset when idle clears stored waker and deferred_wake without waking.
+        slot.register(&waker);
+        slot.deferred_wake.store(true, Ordering::Release);
+        slot.reset();
+        assert_eq!(slot.state.load(Ordering::Acquire), STATE_WAITING);
+        assert!(!slot.deferred_wake.load(Ordering::Acquire));
+        slot.wake();
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+        // Reset while STATE_WAKING is held sets STATE_RESET_PENDING.
+        slot.state.store(STATE_WAKING, Ordering::Release);
+        slot.reset();
+        assert_eq!(
+            slot.state.load(Ordering::Acquire),
+            STATE_WAKING | STATE_RESET_PENDING
+        );
+        slot.state.store(STATE_WAITING, Ordering::Release);
+
+        // Reset while STATE_REGISTERING | STATE_WAKING is held sets STATE_RESET_PENDING.
+        slot.state
+            .store(STATE_REGISTERING | STATE_WAKING, Ordering::Release);
+        slot.reset();
+        assert_eq!(
+            slot.state.load(Ordering::Acquire),
+            STATE_REGISTERING | STATE_WAKING | STATE_RESET_PENDING
+        );
+
+        // Reset when STATE_RESET_PENDING is already set is an idempotent no-op.
+        slot.reset();
+        assert_eq!(
+            slot.state.load(Ordering::Acquire),
+            STATE_REGISTERING | STATE_WAKING | STATE_RESET_PENDING
+        );
         slot.state.store(STATE_WAITING, Ordering::Release);
     }
 

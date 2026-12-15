@@ -1182,7 +1182,7 @@ impl ApMacCore {
     // DEVIATION R5-1: File-wide assertion ratio in ap_fsm.rs is below 2.0 under S-5, and void public API cannot use ? assertions. Approved by Jose Molina on 2026-12-14.
     // DEVIATION R6-4: Public visibility retained to preserve esp32-wifi-mac public crate API. Approved by Jose Molina on 2026-12-14.
     pub fn poll_tick(&mut self, now_ms: u64, sink: &mut impl ApTxSink) {
-        self.expire_idle_clients(now_ms);
+        self.expire_idle_clients(now_ms, sink);
         self.poll_sa_queries(now_ms, sink);
         self.rx_ba.flush_aged(now_ms, BA_STALL_TIMEOUT_MS);
         if self.config.gtk_rekey_interval_s > 0
@@ -2088,7 +2088,7 @@ impl ApMacCore {
         let status_code = u16::from_le_bytes([parsed.payload[4], parsed.payload[5]]);
         let body = &parsed.payload[6..];
 
-        self.expire_idle_clients(now_ms);
+        self.expire_idle_clients(now_ms, sink);
 
         let mut buf = [0u8; 200];
         if auth_alg == 3
@@ -2486,7 +2486,7 @@ impl ApMacCore {
             return;
         }
 
-        self.expire_idle_clients(now_ms);
+        self.expire_idle_clients(now_ms, sink);
 
         let Some(slot_idx) = self.find_client_slot(&parsed.addr2) else {
             return;
@@ -2752,7 +2752,7 @@ impl ApMacCore {
             return None;
         }
 
-        self.expire_idle_clients(now_ms);
+        self.expire_idle_clients(now_ms, sink);
 
         let slot_idx = self.find_client_slot(&parsed.addr2)?;
         let client_state = self.clients[slot_idx].as_ref()?.state;
@@ -3782,7 +3782,7 @@ impl ApMacCore {
         }
     }
 
-    fn expire_idle_clients(&mut self, now_ms: u64) {
+    fn expire_idle_clients(&mut self, now_ms: u64, sink: &mut impl ApTxSink) {
         let mut idx = 0usize;
         while idx < MAX_AP_CLIENTS {
             let expired_mac = self.clients[idx].as_ref().and_then(|client| {
@@ -3794,7 +3794,9 @@ impl ApMacCore {
             });
             if let Some(mac) = expired_mac {
                 self.clients[idx] = None;
-                self.release_hw_key_slot(&mac);
+                if let Some(hw_slot) = self.release_hw_key_slot(&mac) {
+                    let _ = sink.on_clear_ccmp_slot(hw_slot);
+                }
             }
             idx += 1;
         }
@@ -3898,6 +3900,8 @@ mod tests {
         rates: [WifiPhyRate; 16],
         wait_acks: [bool; 16],
         count: usize,
+        cleared_ccmp_slots: [u8; 16],
+        cleared_ccmp_count: usize,
         fail_first_data_rate: bool,
         data_rate_attempts: usize,
         fail_all_data: bool,
@@ -3911,6 +3915,8 @@ mod tests {
                 rates: [WifiPhyRate::Rate1mL; 16],
                 wait_acks: [false; 16],
                 count: 0,
+                cleared_ccmp_slots: [0u8; 16],
+                cleared_ccmp_count: 0,
                 fail_first_data_rate: false,
                 data_rate_attempts: 0,
                 fail_all_data: false,
@@ -3953,6 +3959,16 @@ mod tests {
                     return Err(ApError::Hardware(LmacError::TxTimeout));
                 }
             }
+            Ok(())
+        }
+
+        fn on_clear_ccmp_slot(&mut self, slot: u8) -> Result<(), ApError> {
+            assert!(
+                self.cleared_ccmp_count < self.cleared_ccmp_slots.len(),
+                "RecordingSink cleared_ccmp_slots capacity exceeded"
+            );
+            self.cleared_ccmp_slots[self.cleared_ccmp_count] = slot;
+            self.cleared_ccmp_count += 1;
             Ok(())
         }
     }
@@ -5572,5 +5588,27 @@ mod tests {
             .is_some());
         assert!(!ap.clients[slot].as_ref().expect("client").pm_sleeping);
         assert_eq!(sink.count, 1);
+    }
+
+    #[test]
+    fn idle_client_expiration_clears_hw_ccmp_slot() {
+        let mut ap = ApMacCore::new(ApConfig::new_wpa2(AP_MAC, b"test-ssid", b"test-passphrase", 1))
+            .expect("ap");
+        let mut sink = RecordingSink::new();
+        let sta = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01];
+
+        ap.clients[0] = Some(ApClient::new_authenticated(sta, 1_000));
+        let hw_slot = ap.alloc_hw_key_slot(sta).expect("hw key slot allocated");
+        if let Some(client) = ap.clients[0].as_mut() {
+            client.state = ApClientState::Authorized;
+            client.hw_key_slot = Some(hw_slot);
+        }
+
+        ap.poll_tick(1_000 + CLIENT_IDLE_TIMEOUT_MS, &mut sink);
+
+        assert!(ap.find_client_slot(&sta).is_none());
+        assert_eq!(ap.release_hw_key_slot(&sta), None);
+        assert_eq!(sink.cleared_ccmp_count, 1);
+        assert_eq!(sink.cleared_ccmp_slots[0], hw_slot);
     }
 }

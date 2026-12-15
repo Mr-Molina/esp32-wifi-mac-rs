@@ -50,7 +50,8 @@ use crate::frames_80211::RxDataContextWithKeys;
 use crate::frames_80211::RxDecapSlice;
 use crate::frames_80211::MAX_CCMP_PN;
 use crate::frames_80211::{
-    build_sa_query_resp, decrypt_protected_mgmt_ccmp, encrypt_protected_mgmt_ccmp, parse_sa_query,
+    build_sa_query_resp, decrypt_protected_mgmt_ccmp, encrypt_protected_mgmt_ccmp,
+    parse_addba_req_body, parse_addba_resp_body, parse_delba_body, parse_sa_query,
     ACTION_CAT_SA_QUERY, SA_QUERY_ACTION_REQ,
 };
 use crate::lmac_mmio::LmacError;
@@ -1367,12 +1368,7 @@ impl StaMacCore {
         };
         let seq = self.next_seq();
         let len = build_neighbor_report_req(&mut self.tx_buf, bssid, self.sta_mac, 1, ssid, seq)?;
-        sink.send_mpdu(
-            &self.tx_buf[..len],
-            self.rate_ctrl.mgmt_rate(),
-            true,
-            now_ms,
-        )
+        self.send_action_mpdu(len, now_ms, sink)
     }
 
     /// Returns the currently installed pairwise Temporal Key (`TK`) for tests.
@@ -1912,8 +1908,7 @@ impl StaMacCore {
             start_seq,
             seq,
         )?;
-        let rate = self.rate_ctrl.mgmt_rate();
-        sink.send_mpdu(&self.tx_buf[..len], rate, true, now_ms)
+        self.send_action_mpdu(len, now_ms, sink)
     }
 
     /// Returns a shared reference to the STA TX BlockAck session.
@@ -3444,10 +3439,12 @@ impl StaMacCore {
                     {
                         if let Some(ref ptk) = self.ptk {
                             let mut plain = [0u8; 512];
-                            if let Ok((plen, pn)) =
-                                decrypt_protected_mgmt_ccmp(ptk.as_bytes(), raw_mpdu, &mut plain)
-                            {
-                                if pn > self.mgmt_rx_pn {
+                            let res = match decrypt_protected_mgmt_ccmp(
+                                ptk.as_bytes(),
+                                raw_mpdu,
+                                &mut plain,
+                            ) {
+                                Ok((plen, pn)) if pn > self.mgmt_rx_pn => {
                                     self.mgmt_rx_pn = pn;
                                     let body = &plain[..plen];
                                     if let Some((SA_QUERY_ACTION_REQ, tx_id)) = parse_sa_query(body)
@@ -3455,7 +3452,9 @@ impl StaMacCore {
                                         if let Some(cand) = self.selected_candidate {
                                             self.send_protected_sa_query_resp(
                                                 cand.bssid, tx_id, now_ms, sink,
-                                            )?;
+                                            )
+                                        } else {
+                                            Ok(())
                                         }
                                     } else {
                                         self.handle_connected_action_body(
@@ -3463,10 +3462,13 @@ impl StaMacCore {
                                             body,
                                             now_ms,
                                             sink,
-                                        )?;
+                                        )
                                     }
                                 }
-                            }
+                                _ => Ok(()),
+                            };
+                            volatile_zeroize(&mut plain);
+                            res?;
                         }
                     }
                 } else if self.pmf_active()
@@ -4492,7 +4494,7 @@ impl StaMacCore {
         now_ms: u64,
         sink: &mut dyn StaTxSink,
     ) -> Result<(), StaError> {
-        if let Some((dialog_token, tid_param_set, _, start_seq)) = parse_addba_req_body(body) {
+        if let Ok((dialog_token, tid_param_set, _, start_seq)) = parse_addba_req_body(body) {
             if let Some(cand) = self.selected_candidate {
                 if addr2 == cand.bssid {
                     let tid = ((tid_param_set >> 2) & 0x0F) as u8;
@@ -4528,15 +4530,7 @@ impl StaMacCore {
                             seq,
                         )?
                     };
-                    if sink
-                        .send_mpdu(
-                            &self.tx_buf[..len],
-                            self.rate_ctrl.mgmt_rate(),
-                            true,
-                            now_ms,
-                        )
-                        .is_ok()
-                    {
+                    if self.send_action_mpdu(len, now_ms, sink).is_ok() {
                         if accepted_ba {
                             self.rx_ba.start(tid, start_seq, req_win);
                         }
@@ -4585,12 +4579,7 @@ impl StaMacCore {
                         seq,
                     )?;
                     // Best-effort 802.11v BTM Response TX before roaming to the target AP.
-                    let _ = sink.send_mpdu(
-                        &self.tx_buf[..resp_len],
-                        self.rate_ctrl.mgmt_rate(),
-                        true,
-                        now_ms,
-                    );
+                    let _ = self.send_action_mpdu(resp_len, now_ms, sink);
                     if let Some(t) = btm_target {
                         if self.ft_ctx.has_r0 {
                             if let Some((mdid, ft_capab)) = self.ft_mdid {
@@ -4646,7 +4635,7 @@ impl StaMacCore {
                     }
                 }
             }
-        } else if let Some((dialog_token, status, ba_param_set, _timeout)) =
+        } else if let Ok((dialog_token, status, ba_param_set, _timeout)) =
             parse_addba_resp_body(body)
         {
             if let Some(cand) = self.selected_candidate {
@@ -4654,7 +4643,7 @@ impl StaMacCore {
                     self.tx_ba.on_addba_resp(dialog_token, status, ba_param_set);
                 }
             }
-        } else if let Some((tid, initiator, _reason)) = parse_delba_body(body) {
+        } else if let Ok((tid, initiator, _reason)) = parse_delba_body(body) {
             if let Some(cand) = self.selected_candidate {
                 if addr2 == cand.bssid {
                     if initiator && self.rx_ba.is_active() && tid == self.rx_ba.tid() {
@@ -4668,6 +4657,57 @@ impl StaMacCore {
             }
         }
         Ok(())
+    }
+
+    fn send_action_mpdu(
+        &mut self,
+        plain_len: usize,
+        now_ms: u64,
+        sink: &mut dyn StaTxSink,
+    ) -> Result<(), StaError> {
+        if plain_len > 24
+            && self.pmf_active()
+            && is_robust_mgmt_action_category(Some(self.tx_buf[24]))
+        {
+            let Some(ref ptk) = self.ptk else {
+                return Err(StaError::NotConnected);
+            };
+            let mut plain = [0u8; 512];
+            if plain_len > plain.len() {
+                return Err(StaError::Frame(FrameError::BufferTooSmall));
+            }
+            let mut ptk_bytes = *ptk.as_bytes();
+            plain[..plain_len].copy_from_slice(&self.tx_buf[..plain_len]);
+            let pn_res = self.allocate_ptk_tx_pn(now_ms, sink);
+            let enc_res = pn_res.and_then(|pn| {
+                let mut hdr = [0u8; 24];
+                hdr.copy_from_slice(&plain[..24]);
+                hdr[1] |= 0x40;
+                encrypt_protected_mgmt_ccmp(
+                    &ptk_bytes,
+                    pn,
+                    &hdr,
+                    &plain[24..plain_len],
+                    &mut self.tx_buf,
+                )
+                .map_err(StaError::Frame)
+            });
+            volatile_zeroize(&mut ptk_bytes);
+            volatile_zeroize(&mut plain[..plain_len]);
+            let enc_len = enc_res?;
+            return sink.send_mpdu(
+                &self.tx_buf[..enc_len],
+                self.rate_ctrl.mgmt_rate(),
+                true,
+                now_ms,
+            );
+        }
+        sink.send_mpdu(
+            &self.tx_buf[..plain_len],
+            self.rate_ctrl.mgmt_rate(),
+            true,
+            now_ms,
+        )
     }
 
     fn send_protected_sa_query_resp(
@@ -4856,40 +4896,6 @@ fn is_unprotected_disallowed_action_when_pmf_active(body: &[u8]) -> bool {
     is_robust_mgmt_action_category(body.first().copied())
         || (body.len() >= 2 && body[0] == 4 && matches!(body[1], 0..=4 | 7 | 10..=14))
 }
-
-fn parse_addba_req_body(body: &[u8]) -> Option<(u8, u16, u16, u16)> {
-    if body.len() < 9 || body[0] != 3 || body[1] != 0 {
-        return None;
-    }
-    let dialog_token = body[2];
-    let ba_param_set = u16::from_le_bytes([body[3], body[4]]);
-    let ba_timeout = u16::from_le_bytes([body[5], body[6]]);
-    let start_seq = u16::from_le_bytes([body[7], body[8]]) >> 4;
-    Some((dialog_token, ba_param_set, ba_timeout, start_seq))
-}
-
-fn parse_addba_resp_body(body: &[u8]) -> Option<(u8, u16, u16, u16)> {
-    if body.len() < 9 || body[0] != 3 || body[1] != 1 {
-        return None;
-    }
-    let dialog_token = body[2];
-    let status = u16::from_le_bytes([body[3], body[4]]);
-    let ba_param_set = u16::from_le_bytes([body[5], body[6]]);
-    let ba_timeout = u16::from_le_bytes([body[7], body[8]]);
-    Some((dialog_token, status, ba_param_set, ba_timeout))
-}
-
-fn parse_delba_body(body: &[u8]) -> Option<(u8, bool, u16)> {
-    if body.len() < 6 || body[0] != 3 || body[1] != 2 {
-        return None;
-    }
-    let delba_param = u16::from_le_bytes([body[2], body[3]]);
-    let initiator = (delba_param & (1 << 11)) != 0;
-    let tid = ((delba_param >> 12) & 0x0F) as u8;
-    let reason = u16::from_le_bytes([body[4], body[5]]);
-    Some((tid, initiator, reason))
-}
-
 fn encode_hex_pmk(pmk: &[u8; 32], out: &mut [u8; 64]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut i = 0;
@@ -7681,5 +7687,112 @@ mod tests {
             .expect("protected ext csa");
         assert_eq!(fsm.pending_ap_csa, Some((11, 2)));
         assert_eq!(fsm.mgmt_rx_pn, 6);
+    }
+
+    #[test]
+    fn test_logic_021_pmf_encrypts_outgoing_robust_action_frames_and_decrypts_large_mpdu() {
+        struct CaptureSink {
+            last_mpdu: [u8; 256],
+            last_len: usize,
+        }
+        impl StaTxSink for CaptureSink {
+            fn send_mpdu(
+                &mut self,
+                mpdu: &[u8],
+                _rate: WifiPhyRate,
+                _is_mgmt: bool,
+                _now_ms: u64,
+            ) -> Result<(), StaError> {
+                self.last_len = mpdu.len();
+                self.last_mpdu[..mpdu.len()].copy_from_slice(mpdu);
+                Ok(())
+            }
+            fn on_channel_switch(&mut self, _channel: u8) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_scan_rx_policy(&mut self) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_associated_bssid(&mut self, _bssid: [u8; 6]) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn hw_random_u32(&mut self) -> Result<u32, StaError> {
+                Ok(0x4242_4242)
+            }
+        }
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+        let ptk = [0x55u8; 16];
+        let mut fsm = setup_pmf_connected_sta(sta_mac, bssid, ptk);
+        fsm.set_selected_ht_capable_for_test(true);
+        let mut sink = CaptureSink {
+            last_mpdu: [0u8; 256],
+            last_len: 0,
+        };
+        let mut buf = [0u8; 320];
+        let mut plain_out = [0u8; 128];
+
+        // 1. Protected ADDBA Request with > 128-byte body decrypts in 512-byte buffer
+        //    and produces a CCMP-encrypted ADDBA Response.
+        let mut large_addba_req = [0u8; 160];
+        large_addba_req[..9].copy_from_slice(&[3, 0, 7, 0x02, 0x04, 0x00, 0x00, 0x10, 0x00]);
+        let len = build_protected_action_mpdu(
+            sta_mac,
+            bssid,
+            bssid,
+            &ptk,
+            1,
+            &large_addba_req,
+            &mut buf,
+        );
+        fsm.handle_rx_mpdu(&buf[..len], -45, 3_000, &mut sink, |_| {})
+            .expect("large protected addba req");
+        assert!(fsm.rx_ba.is_active());
+        assert_ne!(sink.last_mpdu[1] & 0x40, 0);
+        let (plen, pn) =
+            decrypt_protected_mgmt_ccmp(&ptk, &sink.last_mpdu[..sink.last_len], &mut plain_out)
+                .expect("decrypt addba resp");
+        assert_eq!(pn, 1);
+        assert_eq!(
+            parse_addba_resp_body(&plain_out[..plen]).expect("parse addba resp body"),
+            (7, 0, 0x0202, 0)
+        );
+
+        // 2. Protected BTM Request produces a CCMP-encrypted BTM Response.
+        let btm = [10, 7, 9, 0x00, 0x00, 0x00, 10];
+        let len = build_protected_action_mpdu(sta_mac, bssid, bssid, &ptk, 2, &btm, &mut buf);
+        fsm.handle_rx_mpdu(&buf[..len], -45, 3_100, &mut sink, |_| {})
+            .expect("protected btm req");
+        assert_ne!(sink.last_mpdu[1] & 0x40, 0);
+        let (plen, pn) =
+            decrypt_protected_mgmt_ccmp(&ptk, &sink.last_mpdu[..sink.last_len], &mut plain_out)
+                .expect("decrypt btm resp");
+        assert_eq!(pn, 2);
+        assert!(plen >= 3);
+        assert_eq!(plain_out[0], 10);
+        assert_eq!(plain_out[1], 8);
+        assert_eq!(plain_out[2], 9);
+
+        // 3. Outgoing ADDBA Request and Neighbor Report Request are CCMP-encrypted under PMF.
+        fsm.initiate_tx_ba(0, &mut sink, 3_200)
+            .expect("initiate tx ba");
+        assert_ne!(sink.last_mpdu[1] & 0x40, 0);
+        let (plen, pn) =
+            decrypt_protected_mgmt_ccmp(&ptk, &sink.last_mpdu[..sink.last_len], &mut plain_out)
+                .expect("decrypt addba req");
+        assert_eq!(pn, 3);
+        assert!(parse_addba_req_body(&plain_out[..plen]).is_ok());
+
+        fsm.request_neighbor_report(Some(b"TestSSID"), &mut sink, 3_300)
+            .expect("request neighbor report");
+        assert_ne!(sink.last_mpdu[1] & 0x40, 0);
+        let (plen, pn) =
+            decrypt_protected_mgmt_ccmp(&ptk, &sink.last_mpdu[..sink.last_len], &mut plain_out)
+                .expect("decrypt neighbor report req");
+        assert_eq!(pn, 4);
+        assert!(plen >= 2);
+        assert_eq!(plain_out[0], 5);
+        assert_eq!(plain_out[1], 4);
     }
 }

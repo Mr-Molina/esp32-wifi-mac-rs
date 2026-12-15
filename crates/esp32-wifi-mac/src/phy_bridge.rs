@@ -578,8 +578,6 @@ static MOCK_AGC_ENABLED: AtomicBool = AtomicBool::new(true);
 #[cfg(not(target_os = "none"))]
 static MOCK_RX_ENABLED: AtomicBool = AtomicBool::new(false);
 #[cfg(not(target_os = "none"))]
-static MOCK_PHY_ENABLED: AtomicBool = AtomicBool::new(false);
-#[cfg(not(target_os = "none"))]
 static MOCK_MAX_TX_POWER_QDBM: AtomicI8 = AtomicI8::new(0);
 #[cfg(not(target_os = "none"))]
 static MOCK_BB_WDT_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -636,7 +634,7 @@ pub fn host_mock_snapshot() -> HostPhyMockState {
         channel: MOCK_CHANNEL.load(Ordering::SeqCst),
         agc_enabled: MOCK_AGC_ENABLED.load(Ordering::SeqCst),
         rx_enabled: MOCK_RX_ENABLED.load(Ordering::SeqCst),
-        phy_enabled: MOCK_PHY_ENABLED.load(Ordering::SeqCst),
+        phy_enabled: is_phy_session_active(),
         max_tx_power_qdbm: MOCK_MAX_TX_POWER_QDBM.load(Ordering::SeqCst),
         bb_wdt_enabled: MOCK_BB_WDT_ENABLED.load(Ordering::SeqCst),
         low_rate_disabled: MOCK_LOW_RATE_DISABLED.load(Ordering::SeqCst),
@@ -652,7 +650,6 @@ pub fn host_mock_reset() {
     MOCK_CHANNEL.store(1, Ordering::SeqCst);
     MOCK_AGC_ENABLED.store(true, Ordering::SeqCst);
     MOCK_RX_ENABLED.store(false, Ordering::SeqCst);
-    MOCK_PHY_ENABLED.store(false, Ordering::SeqCst);
     PHY_SESSION_COUNT.store(0, Ordering::SeqCst);
     MOCK_MAX_TX_POWER_QDBM.store(0, Ordering::SeqCst);
     MOCK_BB_WDT_ENABLED.store(false, Ordering::SeqCst);
@@ -682,7 +679,6 @@ pub fn host_mock_is_low_rate_enabled() -> bool {
 #[cfg(not(target_os = "none"))]
 /// Sets the mock PHY hardware enabled state on host.
 pub fn host_mock_set_phy_enabled(enabled: bool) {
-    MOCK_PHY_ENABLED.store(enabled, Ordering::SeqCst);
     PHY_SESSION_COUNT.store(usize::from(enabled), Ordering::SeqCst);
 }
 
@@ -848,7 +844,6 @@ impl XtensaPhySession {
                 store.save(&cal_buf);
             }
 
-            MOCK_PHY_ENABLED.store(true, Ordering::SeqCst);
             PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);
             Self { _host_marker: () }
         }
@@ -1083,7 +1078,6 @@ impl XtensaPhySession {
         // DEVIATION R8-8: Target-conditional host simulation vs bare-metal Xtensa PHY session initialization. Approved by Jose Molina on 2026-12-14.
         #[cfg(not(target_os = "none"))]
         {
-            MOCK_PHY_ENABLED.store(true, Ordering::SeqCst);
             PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);
             Self { _host_marker: () }
         }
@@ -1183,7 +1177,7 @@ pub fn sanitize_esp32_analog_test_mux() {
 impl Drop for XtensaPhySession {
     fn drop(&mut self) {
         let mut cur = PHY_SESSION_COUNT.load(Ordering::Acquire);
-        let prev = loop {
+        loop {
             let next = cur.saturating_sub(1);
             match PHY_SESSION_COUNT.compare_exchange_weak(
                 cur,
@@ -1191,16 +1185,10 @@ impl Drop for XtensaPhySession {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(p) => break p,
+                Ok(_) => break,
                 Err(actual) => cur = actual,
             }
-        };
-        #[cfg(not(target_os = "none"))]
-        if prev <= 1 {
-            MOCK_PHY_ENABLED.store(false, Ordering::SeqCst);
         }
-        #[cfg(target_os = "none")]
-        let _ = prev;
     }
 }
 
@@ -2550,5 +2538,49 @@ mod tests {
             true,
             false
         ));
+    }
+
+    #[test]
+    fn test_phy_session_concurrent_new_drop_mock_phy_enabled_consistency() {
+        let _guard = lock_host_phy();
+        host_mock_reset();
+
+        assert!(!is_phy_session_active());
+        assert!(!host_mock_snapshot().phy_enabled);
+
+        let anchor = XtensaPhySession::new();
+        assert!(is_phy_session_active());
+        assert!(host_mock_snapshot().phy_enabled);
+
+        let mut handles = std::vec::Vec::new();
+        for _ in 0..4 {
+            handles.push(std::thread::spawn(|| {
+                for _ in 0..200 {
+                    let s = XtensaPhySession::new();
+                    assert!(is_phy_session_active());
+                    assert!(host_mock_snapshot().phy_enabled);
+                    drop(s);
+                }
+            }));
+        }
+
+        for _ in 0..200 {
+            assert!(is_phy_session_active());
+            assert!(host_mock_snapshot().phy_enabled);
+            std::thread::yield_now();
+        }
+
+        for handle in handles {
+            assert!(handle.join().is_ok());
+        }
+
+        assert!(is_phy_session_active());
+        assert!(host_mock_snapshot().phy_enabled);
+
+        drop(anchor);
+        assert!(!is_phy_session_active());
+        assert!(!host_mock_snapshot().phy_enabled);
+
+        host_mock_reset();
     }
 }

@@ -3181,12 +3181,16 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
 
         let dur_us = crate::rate_ctrl::estimate_tx_duration_us(frame.len(), rate);
         let res = self.submit_and_poll_tx(desc_addr, frame, rate, dur_us, wait_ack, 50_000);
-        if !matches!(res, Err(LmacError::TxDrainFailed)) {
-            // JUSTIFICATION: LMAC confirmed TX finished or drained cleanly.
-            // SAFETY: Hardware TX DMA is quiescent (`TX_ACTIVE == 0`).
-            unsafe {
-                slot.mark_completed();
-            }
+        if matches!(res, Err(LmacError::TxDrainFailed)) {
+            // Gate MAC clocks and halt DMA before releasing the borrow on
+            // `slot` so hardware cannot access a dropped slot after abort failure.
+            self.deinit_mac();
+        }
+        // JUSTIFICATION: LMAC confirmed TX finished, drained cleanly, or
+        // `deinit_mac()` halted MAC DMA and gated MAC clocks.
+        // SAFETY: Hardware TX DMA is quiescent (`TX_ACTIVE == 0` or clocks gated).
+        unsafe {
+            slot.mark_completed();
         }
         res
     }
@@ -4916,7 +4920,8 @@ mod tests {
     #[test]
     fn test_reload_rx_dma_ring_restarts_rx_base_dscr_on_null_next_sentinel() {
         let mut ring = core::pin::pin!(crate::dma_ring::WifiRxRing::<8, 1600>::new());
-        ring.as_mut().arm_ring_pinned().expect("arm_ring_pinned");
+        // SAFETY: Test-only pinned ring; no live hardware RX DMA is active before drop.
+        unsafe { ring.as_mut().arm_ring_pinned() }.expect("arm_ring_pinned");
 
         let stride = core::mem::size_of::<crate::dma_ring::WifiRxDmaDesc>() as u32;
         let desc0_addr = ring.base_desc_addr();
@@ -4965,6 +4970,33 @@ mod tests {
         assert_eq!(
             hal.bus().reg(regs::MAC_CLK_RST_REG) & regs::MAC_CLK_RST_MASK_UNGATE,
             regs::MAC_CLK_RST_MASK_UNGATE
+        );
+    }
+
+    #[test]
+    fn test_send_raw_80211_frame_gates_mac_clocks_on_tx_drain_failed() {
+        let mut bus = MockWifiMmioBus::new();
+        bus.set_reg(regs::MAC_CLK_RST_REG, regs::MAC_CLK_RST_BIT_TX_ACTIVE);
+        let mut hal = LmacHal::new(bus);
+        let mut slot = WifiTxSlot::<1600>::new();
+
+        let mut frame = [0u8; 64];
+        let len = build_espnow_action_frame(
+            &mut frame,
+            [0xFF; 6],
+            [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+            b"ping",
+            7,
+        )
+        .expect("espnow frame");
+
+        let res = hal.send_raw_80211_frame(&mut slot, &frame[..len], WifiPhyRate::Rate6m, false, 1000);
+        assert_eq!(res, Err(LmacError::TxDrainFailed));
+        assert!(!slot.is_in_flight());
+        assert_eq!(
+            hal.bus().reg(regs::MAC_CLK_RST_REG) & regs::MAC_CLK_RST_MASK_UNGATE,
+            regs::MAC_CLK_RST_MASK_UNGATE,
+            "send_raw_80211_frame must gate MAC clocks via deinit_mac() on TxDrainFailed"
         );
     }
 }

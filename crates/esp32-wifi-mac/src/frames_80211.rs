@@ -748,6 +748,24 @@ pub fn parse_deauth_or_disassoc(mpdu: &[u8]) -> Result<(u8, u16), FrameError> {
     Ok((subtype, reason_code))
 }
 
+/// Parses an ADDBA Request action frame body (Category 3, Action 0).
+///
+/// Returns `(dialog_token, ba_param_set, ba_timeout, start_seq)`.
+pub fn parse_addba_req_body(body: &[u8]) -> Result<(u8, u16, u16, u16), FrameError> {
+    if body.len() < 9 {
+        return Err(FrameError::MalformedHeader);
+    }
+    // Block ACK Category = 3, Action = 0 (ADDBA Request).
+    if body[0] != 3 || body[1] != 0 {
+        return Err(FrameError::UnsupportedSubtype);
+    }
+    let dialog_token = body[2];
+    let ba_param_set = u16::from_le_bytes([body[3], body[4]]);
+    let ba_timeout = u16::from_le_bytes([body[5], body[6]]);
+    let start_seq = u16::from_le_bytes([body[7], body[8]]) >> 4;
+    Ok((dialog_token, ba_param_set, ba_timeout, start_seq))
+}
+
 /// Parses an ADDBA Request action frame.
 ///
 /// Returns `(dialog_token, ba_param_set, ba_timeout, start_seq)`.
@@ -756,15 +774,24 @@ pub fn parse_addba_req(mpdu: &[u8]) -> Result<(u8, u16, u16, u16), FrameError> {
     if subtype != 0x0D {
         return Err(FrameError::UnsupportedSubtype);
     }
-    // Block ACK Category = 3, Action = 0 (ADDBA Request).
-    if mpdu[body_off] != 3 || mpdu[body_off + 1] != 0 {
+    parse_addba_req_body(&mpdu[body_off..])
+}
+
+/// Parses an ADDBA Response action frame body (Category 3, Action 1).
+///
+/// Returns `(dialog_token, status, ba_param_set, ba_timeout)`.
+pub fn parse_addba_resp_body(body: &[u8]) -> Result<(u8, u16, u16, u16), FrameError> {
+    if body.len() < 9 {
+        return Err(FrameError::MalformedHeader);
+    }
+    if body[0] != 3 || body[1] != 1 {
         return Err(FrameError::UnsupportedSubtype);
     }
-    let dialog_token = mpdu[body_off + 2];
-    let ba_param_set = u16::from_le_bytes([mpdu[body_off + 3], mpdu[body_off + 4]]);
-    let ba_timeout = u16::from_le_bytes([mpdu[body_off + 5], mpdu[body_off + 6]]);
-    let start_seq = u16::from_le_bytes([mpdu[body_off + 7], mpdu[body_off + 8]]) >> 4;
-    Ok((dialog_token, ba_param_set, ba_timeout, start_seq))
+    let dialog_token = body[2];
+    let status = u16::from_le_bytes([body[3], body[4]]);
+    let ba_param_set = u16::from_le_bytes([body[5], body[6]]);
+    let ba_timeout = u16::from_le_bytes([body[7], body[8]]);
+    Ok((dialog_token, status, ba_param_set, ba_timeout))
 }
 
 /// Parses an ADDBA Response action frame (Category 3, Action 1).
@@ -775,14 +802,7 @@ pub fn parse_addba_resp(mpdu: &[u8]) -> Result<(u8, u16, u16, u16), FrameError> 
     if subtype != 0x0D {
         return Err(FrameError::UnsupportedSubtype);
     }
-    if mpdu[body_off] != 3 || mpdu[body_off + 1] != 1 {
-        return Err(FrameError::UnsupportedSubtype);
-    }
-    let dialog_token = mpdu[body_off + 2];
-    let status = u16::from_le_bytes([mpdu[body_off + 3], mpdu[body_off + 4]]);
-    let ba_param_set = u16::from_le_bytes([mpdu[body_off + 5], mpdu[body_off + 6]]);
-    let ba_timeout = u16::from_le_bytes([mpdu[body_off + 7], mpdu[body_off + 8]]);
-    Ok((dialog_token, status, ba_param_set, ba_timeout))
+    parse_addba_resp_body(&mpdu[body_off..])
 }
 
 /// Parses an IEEE 802.11 Compressed `BlockAck` (Control subtype 9) frame.
@@ -843,6 +863,23 @@ pub fn parse_bar(mpdu: &[u8]) -> Result<(u8, u16), FrameError> {
     Ok((tid, start_seq))
 }
 
+/// Parses a DELBA Action frame body (Category 3, Action 2).
+///
+/// Returns `(tid, initiator, reason_code)`.
+pub fn parse_delba_body(body: &[u8]) -> Result<(u8, bool, u16), FrameError> {
+    if body.len() < 6 {
+        return Err(FrameError::MalformedHeader);
+    }
+    if body[0] != 3 || body[1] != 2 {
+        return Err(FrameError::UnsupportedSubtype);
+    }
+    let delba_param = u16::from_le_bytes([body[2], body[3]]);
+    let initiator = (delba_param & (1 << 11)) != 0;
+    let tid = ((delba_param >> 12) & 0x0F) as u8;
+    let reason = u16::from_le_bytes([body[4], body[5]]);
+    Ok((tid, initiator, reason))
+}
+
 /// Parses a DELBA Action frame (Category 3, Action 2).
 ///
 /// Returns `(tid, initiator, reason_code)`.
@@ -851,14 +888,7 @@ pub fn parse_delba(mpdu: &[u8]) -> Result<(u8, bool, u16), FrameError> {
     if subtype != 0x0D {
         return Err(FrameError::UnsupportedSubtype);
     }
-    if mpdu[body_off] != 3 || mpdu[body_off + 1] != 2 {
-        return Err(FrameError::UnsupportedSubtype);
-    }
-    let delba_param = u16::from_le_bytes([mpdu[body_off + 2], mpdu[body_off + 3]]);
-    let initiator = (delba_param & (1 << 11)) != 0;
-    let tid = ((delba_param >> 12) & 0x0F) as u8;
-    let reason = u16::from_le_bytes([mpdu[body_off + 4], mpdu[body_off + 5]]);
-    Ok((tid, initiator, reason))
+    parse_delba_body(&mpdu[body_off..])
 }
 
 /// Extended Supported Rates IE (Tag 50): 24, 36, 48, 54 Mbps.
@@ -4954,5 +4984,39 @@ mod tests {
             crate::phy_bridge::HtSecondaryOffset::Above
         );
         assert!(binfo.has_h2e);
+    }
+
+    #[test]
+    fn test_logic_021_action_body_parsers() {
+        let addba_req = [3, 0, 0x05, 0x02, 0x04, 0x0A, 0x00, 0x50, 0x01];
+        assert_eq!(
+            parse_addba_req_body(&addba_req),
+            Ok((0x05, 0x0402, 10, 0x015))
+        );
+        assert_eq!(
+            parse_addba_req_body(&addba_req[..8]),
+            Err(FrameError::MalformedHeader)
+        );
+        assert_eq!(
+            parse_addba_req_body(&[3, 1, 0, 0, 0, 0, 0, 0, 0]),
+            Err(FrameError::UnsupportedSubtype)
+        );
+
+        let addba_resp = [3, 1, 0x09, 0x00, 0x00, 0x0C, 0x02, 0x08, 0x00];
+        assert_eq!(
+            parse_addba_resp_body(&addba_resp),
+            Ok((0x09, 0, 0x020C, 8))
+        );
+        assert_eq!(
+            parse_addba_resp_body(&addba_resp[..8]),
+            Err(FrameError::MalformedHeader)
+        );
+
+        let delba = [3, 2, 0x00, 0x38, 0x25, 0x00];
+        assert_eq!(parse_delba_body(&delba), Ok((3, true, 37)));
+        assert_eq!(
+            parse_delba_body(&delba[..5]),
+            Err(FrameError::MalformedHeader)
+        );
     }
 }
