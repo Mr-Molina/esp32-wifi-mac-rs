@@ -99,7 +99,6 @@ use esp32_wpa2::ie::WPA_KEY_MGMT_OWE;
 use esp32_wpa2::ie::WPA_KEY_MGMT_PSK;
 use esp32_wpa2::ie::WPA_KEY_MGMT_PSK_SHA256;
 use esp32_wpa2::ie::WPA_KEY_MGMT_SAE;
-use esp32_wpa2::ie::WPA_KEY_MGMT_SAE_PK;
 use esp32_wpa2::ie::WPA_PROTO_RSN;
 use esp32_wpa2::kdf::pbkdf2_hmac_sha1;
 use esp32_wpa2::owe::OweState;
@@ -248,8 +247,7 @@ impl StaAuthThreshold {
         let has_ccmp = (pairwise_mask & WPA_CIPHER_CCMP) != 0;
         let has_psk =
             (akm_mask & (WPA_KEY_MGMT_PSK | WPA_KEY_MGMT_FT_PSK | WPA_KEY_MGMT_PSK_SHA256)) != 0;
-        let has_sae =
-            (akm_mask & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE | WPA_KEY_MGMT_SAE_PK)) != 0;
+        let has_sae = (akm_mask & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE)) != 0;
         let has_owe = (akm_mask & WPA_KEY_MGMT_OWE) != 0;
         let has_eap = (akm_mask
             & (WPA_KEY_MGMT_IEEE8021X
@@ -2365,18 +2363,16 @@ impl StaMacCore {
         {
             WPA_KEY_MGMT_OWE
         } else if self.config.passphrase_len > 0
-            && (ap_akms & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE | WPA_KEY_MGMT_SAE_PK)) != 0
+            && (ap_akms & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE)) != 0
             && self.config.auth_threshold.allows_rsn(
-                ap_akms & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE | WPA_KEY_MGMT_SAE_PK),
+                ap_akms & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE),
                 WPA_CIPHER_CCMP,
             )
         {
             if (ap_akms & WPA_KEY_MGMT_FT_SAE) != 0 {
                 WPA_KEY_MGMT_FT_SAE
-            } else if (ap_akms & WPA_KEY_MGMT_SAE) != 0 {
-                WPA_KEY_MGMT_SAE
             } else {
-                WPA_KEY_MGMT_SAE_PK
+                WPA_KEY_MGMT_SAE
             }
         } else if self.config.passphrase_len > 0
             && (ap_akms & (WPA_KEY_MGMT_PSK | WPA_KEY_MGMT_FT_PSK | WPA_KEY_MGMT_PSK_SHA256)) != 0
@@ -3662,7 +3658,6 @@ impl StaMacCore {
                     | WPA_KEY_MGMT_PSK_SHA256
                     | WPA_KEY_MGMT_SAE
                     | WPA_KEY_MGMT_FT_SAE
-                    | WPA_KEY_MGMT_SAE_PK
                     | WPA_KEY_MGMT_OWE
                     | WPA_KEY_MGMT_IEEE8021X
                     | WPA_KEY_MGMT_IEEE8021X_SHA256
