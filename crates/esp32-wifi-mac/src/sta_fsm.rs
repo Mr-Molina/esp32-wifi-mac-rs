@@ -5452,7 +5452,10 @@ impl StaMacCore {
                     // Best-effort 802.11v BTM Response TX before roaming to the target AP.
                     let _ = self.send_action_mpdu(resp_len, now_ms, sink);
                     if let Some(t) = btm_target {
-                        if self.ft_ctx.has_r0 {
+                        if t.channel >= 1
+                            && t.channel <= self.country.max_channel()
+                            && self.ft_ctx.has_r0
+                        {
                             if let Some((mdid, ft_capab)) = self.ft_mdid {
                                 let mut r0kh = [0u8; 48];
                                 let r0_len = self.ft_ctx.r0kh_id_len;
@@ -5487,15 +5490,16 @@ impl StaMacCore {
                                     &self.ft_snonce,
                                     &r0kh[..r0_len],
                                 )?;
-                                if t.channel != 0 {
-                                    sink.on_channel_switch(t.channel)?;
-                                }
-                                sink.send_mpdu(
+                                sink.on_channel_switch(t.channel)?;
+                                if let Err(err) = sink.send_mpdu(
                                     &self.tx_buf[..auth_len],
                                     self.rate_ctrl.mgmt_rate(),
                                     true,
                                     now_ms,
-                                )?;
+                                ) {
+                                    let _ = sink.on_channel_switch(self.current_channel);
+                                    return Err(err);
+                                }
                                 self.ft_target_bssid = Some(t.bssid);
                                 self.ft_target_channel = t.channel;
                                 self.state = StaState::FtAuthWait;
@@ -9657,5 +9661,178 @@ mod tests {
         assert_eq!(fsm.state(), StaState::Disconnected);
         assert_eq!(fsm.failed_bssid_len, 1);
         assert_eq!(fsm.failed_bssids[0], bssid);
+    }
+
+    #[test]
+    fn test_logic_068_btm_ft_roam_channel_bounds_and_rollback() {
+        use esp32_wpa2::ft::derive_pmk_r0;
+
+        struct BtmFtSink {
+            channels: [u8; 4],
+            channel_count: usize,
+            fail_send_after: Option<usize>,
+            send_count: usize,
+        }
+        impl BtmFtSink {
+            fn new(fail_send_after: Option<usize>) -> Self {
+                Self {
+                    channels: [0u8; 4],
+                    channel_count: 0,
+                    fail_send_after,
+                    send_count: 0,
+                }
+            }
+            fn recorded_channels(&self) -> &[u8] {
+                &self.channels[..self.channel_count]
+            }
+        }
+        impl StaTxSink for BtmFtSink {
+            fn send_mpdu(
+                &mut self,
+                _mpdu: &[u8],
+                _rate: WifiPhyRate,
+                _is_mgmt: bool,
+                _now_ms: u64,
+            ) -> Result<(), StaError> {
+                let idx = self.send_count;
+                self.send_count += 1;
+                if self.fail_send_after == Some(idx) {
+                    return Err(StaError::BufferTooSmall);
+                }
+                Ok(())
+            }
+            fn on_channel_switch(&mut self, channel: u8) -> Result<(), StaError> {
+                if self.channel_count < self.channels.len() {
+                    self.channels[self.channel_count] = channel;
+                    self.channel_count += 1;
+                }
+                Ok(())
+            }
+            fn on_scan_rx_policy(&mut self) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_associated_bssid(&mut self, _bssid: [u8; 6]) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn hw_random_u32(&mut self) -> Result<u32, StaError> {
+                Ok(0x1357_2468)
+            }
+        }
+
+        fn build_btm_action_frame(
+            sta_mac: [u8; 6],
+            bssid: [u8; 6],
+            target_bssid: [u8; 6],
+            channel: u8,
+            dialog_token: u8,
+            out: &mut [u8],
+        ) -> usize {
+            let mut body = [0u8; 22];
+            body[0] = 10; // WNM
+            body[1] = 7; // BTM Request
+            body[2] = dialog_token;
+            body[3] = 0x01; // Preferred Candidate List Included
+            body[4] = 0;
+            body[5] = 0;
+            body[6] = 10;
+            // Neighbor Report IE (id=52, len=13)
+            body[7] = 52;
+            body[8] = 13;
+            body[9..15].copy_from_slice(&target_bssid);
+            // BSSID info (4 bytes) = 0, operating class = 81, channel, phy_type = 7
+            body[19] = 81;
+            body[20] = channel;
+            body[21] = 7;
+            let len = 24 + body.len();
+            out[..24].fill(0);
+            out[0] = 0xD0; // Action frame
+            out[4..10].copy_from_slice(&sta_mac);
+            out[10..16].copy_from_slice(&bssid);
+            out[16..22].copy_from_slice(&bssid);
+            out[24..len].copy_from_slice(&body);
+            len
+        }
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+        let target_bssid = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02];
+        let mdid = [0x12, 0x34];
+        let r0kh_id = b"R0KH-BTM";
+        let pmk = [0x77u8; 32];
+        let (r0, r0_name) = derive_pmk_r0(&pmk, b"FtBtm", mdid, r0kh_id, sta_mac).expect("r0");
+
+        let setup_ft_sta = || {
+            let mut fsm = StaMacCore::new(sta_mac);
+            fsm.state = StaState::Connected;
+            fsm.country = CountryCode::Us; // max_channel() == 13
+            fsm.current_channel = 6;
+            fsm.active_key_mgmt = WPA_KEY_MGMT_FT_PSK;
+            fsm.selected_candidate = Some(ScanCandidate {
+                bssid,
+                channel: 6,
+                rssi: -45,
+                proto: WPA_PROTO_RSN,
+                group_cipher: WPA_CIPHER_CCMP,
+                ht_capable: true,
+                ht_mcs_mask: 0xFF,
+                ht_sgi_20: true,
+                mdid: Some((mdid, 0x01)),
+                ..EMPTY_CANDIDATE
+            });
+            fsm.ft_mdid = Some((mdid, 0x01));
+            fsm.ft_ctx.has_r0 = true;
+            fsm.ft_ctx.pmk_r0 = r0;
+            fsm.ft_ctx.pmk_r0_name = r0_name;
+            fsm.ft_ctx.r0kh_id[..r0kh_id.len()].copy_from_slice(r0kh_id);
+            fsm.ft_ctx.r0kh_id_len = r0kh_id.len();
+            fsm
+        };
+
+        let mut frame = [0u8; 64];
+
+        // 1. Channel 0 (< 1) must not switch channel or enter FtAuthWait.
+        let mut fsm = setup_ft_sta();
+        let mut sink = BtmFtSink::new(None);
+        let len = build_btm_action_frame(sta_mac, bssid, target_bssid, 0, 1, &mut frame);
+        fsm.handle_rx_mpdu(&frame[..len], -45, 1_000, &mut sink, |_| {})
+            .expect("channel 0 btm");
+        assert!(sink.recorded_channels().is_empty());
+        assert_eq!(fsm.state(), StaState::Connected);
+        assert!(fsm.ft_target_bssid.is_none());
+
+        // 2. Channel 14 (> US max_channel 13) must not switch channel or enter FtAuthWait.
+        let mut fsm = setup_ft_sta();
+        let mut sink = BtmFtSink::new(None);
+        let len = build_btm_action_frame(sta_mac, bssid, target_bssid, 14, 2, &mut frame);
+        fsm.handle_rx_mpdu(&frame[..len], -45, 1_100, &mut sink, |_| {})
+            .expect("channel 14 btm");
+        assert!(sink.recorded_channels().is_empty());
+        assert_eq!(fsm.state(), StaState::Connected);
+        assert!(fsm.ft_target_bssid.is_none());
+
+        // 3. Valid channel (11) with send_mpdu failure on FT Auth Req must restore channel 6.
+        let mut fsm = setup_ft_sta();
+        // send_count 0 = best-effort BTM Response TX; send_count 1 = FT Auth Req TX.
+        let mut sink = BtmFtSink::new(Some(1));
+        let len = build_btm_action_frame(sta_mac, bssid, target_bssid, 11, 3, &mut frame);
+        let err = fsm
+            .handle_rx_mpdu(&frame[..len], -45, 1_200, &mut sink, |_| {})
+            .expect_err("ft auth tx failure must propagate");
+        assert!(matches!(err, StaError::BufferTooSmall));
+        assert_eq!(sink.recorded_channels(), &[11, 6]);
+        assert_eq!(fsm.state(), StaState::Connected);
+        assert_eq!(fsm.current_channel, 6);
+        assert!(fsm.ft_target_bssid.is_none());
+
+        // 4. Valid channel (11) with send_mpdu success switches channel and enters FtAuthWait.
+        let mut fsm = setup_ft_sta();
+        let mut sink = BtmFtSink::new(None);
+        let len = build_btm_action_frame(sta_mac, bssid, target_bssid, 11, 4, &mut frame);
+        fsm.handle_rx_mpdu(&frame[..len], -45, 1_300, &mut sink, |_| {})
+            .expect("valid btm ft roam");
+        assert_eq!(sink.recorded_channels(), &[11]);
+        assert_eq!(fsm.state(), StaState::FtAuthWait);
+        assert_eq!(fsm.ft_target_bssid, Some(target_bssid));
+        assert_eq!(fsm.ft_target_channel, 11);
     }
 }

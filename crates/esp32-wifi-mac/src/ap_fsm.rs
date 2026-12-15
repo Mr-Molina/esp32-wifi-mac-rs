@@ -3499,31 +3499,38 @@ impl ApMacCore {
     }
 
     fn poll_sa_queries(&mut self, now_ms: u64, sink: &mut impl ApTxSink) {
+        enum SaQueryAction {
+            Expire,
+            Retransmit([u8; 2]),
+        }
+
         for idx in 0..MAX_AP_CLIENTS {
             let action = self.clients[idx].as_ref().and_then(|c| {
-                c.sa_query_tx_id.map(|tx_id| {
+                c.sa_query_tx_id.and_then(|tx_id| {
                     if now_ms.saturating_sub(c.sa_query_started_ms) >= 1_000 {
-                        (true, tx_id)
+                        Some(SaQueryAction::Expire)
                     } else if now_ms.saturating_sub(c.sa_query_last_tx_ms) >= 200 {
-                        (false, tx_id)
+                        Some(SaQueryAction::Retransmit(tx_id))
                     } else {
-                        (false, [0; 2])
+                        None
                     }
                 })
             });
-            if let Some((expired, tx_id)) = action {
-                if expired {
+            match action {
+                Some(SaQueryAction::Expire) => {
                     if let Some(c) = self.clients[idx].take() {
                         if let Some(slot) = self.release_hw_key_slot(&c.mac) {
                             let _ = sink.on_clear_ccmp_slot(slot);
                         }
                     }
-                } else if tx_id != [0; 2] {
+                }
+                Some(SaQueryAction::Retransmit(tx_id)) => {
                     if let Some(c) = self.clients[idx].as_mut() {
                         c.sa_query_last_tx_ms = now_ms;
                     }
                     self.send_sa_query_req(idx, tx_id, sink);
                 }
+                None => {}
             }
         }
     }
@@ -5944,5 +5951,47 @@ mod tests {
             "WPA2-PSK PMF-required AssocReq with valid RSN IE must succeed"
         );
         assert_eq!(psk_ap.associated_client_count(), 1);
+    }
+
+    #[test]
+    fn test_sa_query_retransmit_with_zero_tx_id_and_expiry() {
+        let mut cfg = ApConfig::new_wpa2(AP_MAC, b"PMF-AP", b"correcthorse", 6);
+        cfg.pmf = PmfConfig::Required;
+        let mut ap = ApMacCore::new(cfg).expect("pmf ap");
+        let mut sink = RecordingSink::new();
+        let sta = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x77];
+
+        let tk = [0x55u8; 16];
+        let _ = ap.install_authorized_client_for_test(sta, tk, &mut sink);
+        let slot_idx = ap.find_client_slot(&sta).expect("slot");
+        if let Some(c) = ap.clients[slot_idx].as_mut() {
+            c.pmf_active = true;
+            c.sa_query_tx_id = Some([0, 0]);
+            c.sa_query_started_ms = 100;
+            c.sa_query_last_tx_ms = 100;
+        }
+
+        // Before 200ms retransmit interval: no retransmission.
+        sink.clear();
+        ap.poll_sa_queries(250, &mut sink);
+        assert_eq!(sink.count, 0, "must not retransmit before 200ms");
+
+        // At 200ms retransmit interval with valid tx_id [0, 0]: must retransmit.
+        ap.poll_sa_queries(300, &mut sink);
+        assert_eq!(
+            sink.count, 1,
+            "LOGIC-125: valid tx_id [0, 0] must still retransmit at 200ms"
+        );
+        assert_eq!(
+            ap.clients[slot_idx].as_ref().map(|c| c.sa_query_last_tx_ms),
+            Some(300)
+        );
+        assert!(ap.is_authorized(&sta));
+
+        // At 1000ms total timeout: client is expired and evicted.
+        sink.clear();
+        ap.poll_sa_queries(1_100, &mut sink);
+        assert!(!ap.is_authorized(&sta));
+        assert!(ap.clients[slot_idx].is_none());
     }
 }
