@@ -3693,9 +3693,9 @@ impl StaMacCore {
                     if self
                         .selected_candidate
                         .is_some_and(|cand| parsed.addr2 == cand.bssid)
+                        && self.has_ptk()
                     {
-                        if self.has_ptk() {
-                            let mut plain = [0u8; 512];
+                        let mut plain = [0u8; 512];
                             let dec_res = if let Some(ref tk) = self.ptk_gcmp256 {
                                 gcmp_decrypt_mpdu(tk, raw_mpdu, &mut plain)
                                     .map(|(plen, pn, _kid)| (plen, pn))
@@ -3729,9 +3729,8 @@ impl StaMacCore {
                                 }
                                 _ => Ok(()),
                             };
-                            volatile_zeroize(&mut plain);
-                            res?;
-                        }
+                        volatile_zeroize(&mut plain);
+                        res?;
                     }
                 } else if self.pmf_active()
                     && is_unprotected_disallowed_action_when_pmf_active(parsed.payload)
