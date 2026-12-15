@@ -2,6 +2,13 @@
 
 > **CRITICAL RULE:** All new entries MUST be prepended directly below this block using the `## YYYY-MM-DD HH:MM | Antigravity | [project-tag] Session Title` header format (`[project-tag]` matches `[a-zA-Z0-9_-]+` so `wakeup_bootstrap.py` extracts `recent_project_tags`). When an agent wakes up, it reads the top entry. When it sleeps (`/goodbye`), it prepends the top entry.
 
+## 2026-12-15 14:14 | Antigravity (IDE) | [esp32-wifi-mac-rs] Full-Stack Sync, Swarm Deep Code Audit & 169-Finding Remediation
+**Scope**: Synchronized main with origin/main (5ecd8d8), ran full swarm deep-code-audit across 110 files (93,216 LOC), and remediated all 169 active findings across 23 waves plus deferred LOGIC-051.
+- **Key Outcomes**:
+  - All 23 waves (6 CRITICAL, 20 HIGH, 60 MEDIUM, 83 LOW) fixed and committed through a21fe40. Waves 1-11 Challenger-certified INNOCENT. Zero lint suppressions; cargo fmt, cargo clippy --workspace --all-targets, cargo test --workspace, and all-features tests (360/360) pass.
+  - **Repo & Hygiene Telemetry**: branch `main` (github_synced) | hygiene `0 secrets, 0 scratch`
+- **Next-Session Handoff Notes**: All 36 audit/remediation commits pushed to origin/main. Pre-existing cargo deny check ban warning (heapless <0.9.0 / syn duplicate in Cargo.lock) remains untouched. Ready for hardware/HIL verification or release tagging.
+
 ## 2026-12-14 08:09 | Claude Code | [esp32-wifi-mac-rs] Security-core deep code audit (report only)
 **Scope**: Synced main (fast-forward 48 commits to 6156706). Ran /deep-code-audit on the security core: esp32-wpa2, esp32-eap, esp-wifi-sys-esp32-seam, and their seams in esp32-wifi-mac (37 files, 26,768 LOC, 92 auditors). The final findings review returned APPROVED after 2 revision rounds.
 - **Key Outcomes**:
