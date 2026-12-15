@@ -1229,7 +1229,7 @@ impl StaMacCore {
     /// Returns the [`TxCrypto`] mode used for STA data frame TX.
     #[must_use]
     pub(crate) const fn data_tx_crypto(&self) -> TxCrypto {
-        if self.active_key_mgmt == WPA_KEY_MGMT_NONE {
+        if self.active_key_mgmt == WPA_KEY_MGMT_NONE || self.ptk_gcmp256.is_some() {
             return TxCrypto::SoftwareBypass;
         }
         #[cfg(feature = "wapi")]
@@ -2344,7 +2344,16 @@ impl StaMacCore {
         let tid = classify_eth_wmm_tid(eth_frame);
         let (bssid, pn, seq) = self.begin_staged_eth_tx_tid(tid, now_ms, sink)?;
         let tx_crypto = self.data_tx_crypto();
-        let len = {
+        let len = if let Some(ref tk) = self.ptk_gcmp256 {
+            Self::encode_gcmp256_eth_mpdu_into(
+                tk,
+                &self.sta_mac,
+                (bssid, pn, seq),
+                tid,
+                eth_frame,
+                &mut self.tx_buf,
+            )?
+        } else {
             #[cfg(feature = "wapi")]
             if self.active_key_mgmt == WPA_KEY_MGMT_WAPI {
                 let usk = self.wapi_usk.as_ref().ok_or(StaError::NotConnected)?;
@@ -2367,26 +2376,15 @@ impl StaMacCore {
                 )?
             }
             #[cfg(not(feature = "wapi"))]
-            if let Some(ref tk) = self.ptk_gcmp256 {
-                Self::encode_gcmp256_eth_mpdu_into(
-                    tk,
-                    &self.sta_mac,
-                    (bssid, pn, seq),
-                    tid,
-                    eth_frame,
-                    &mut self.tx_buf,
-                )?
-            } else {
-                Self::encode_eth_mpdu_into(
-                    self.use_hw_ccmp_tx,
-                    self.ptk.as_ref(),
-                    &self.sta_mac,
-                    (bssid, pn, seq),
-                    tid,
-                    eth_frame,
-                    &mut self.tx_buf,
-                )?
-            }
+            Self::encode_eth_mpdu_into(
+                self.use_hw_ccmp_tx,
+                self.ptk.as_ref(),
+                &self.sta_mac,
+                (bssid, pn, seq),
+                tid,
+                eth_frame,
+                &mut self.tx_buf,
+            )?
         };
         let supported_mask = self.selected_supported_rates_mask();
         let mut rate = self.rate_ctrl.current_data_rate_clamped(supported_mask);
@@ -2590,7 +2588,11 @@ impl StaMacCore {
         };
         let selected_akm = if eap_enabled
             && (ap_akms & WPA_KEY_MGMT_IEEE8021X_SUITE_B_192) != 0
-            && rsn_data.is_some_and(|d| (d.pairwise_cipher & WPA_CIPHER_GCMP_256) != 0)
+            && rsn_data.is_some_and(|d| {
+                (d.pairwise_cipher & WPA_CIPHER_GCMP_256) != 0
+                    && d.group_cipher == WPA_CIPHER_GCMP_256
+                    && d.mgmt_group_cipher == WPA_CIPHER_AES_GMAC_256
+            })
             && self
                 .config
                 .auth_threshold
@@ -3549,20 +3551,26 @@ impl StaMacCore {
                         if parsed.addr2 == bssid {
                             if self.state == StaState::Connected && self.pmf_active() {
                                 if parsed.addr1 == self.sta_mac {
-                                    // Unicast Deauth/Disassoc under PMF MUST be CCMP-protected.
-                                    if let Some(ref ptk) = self.ptk {
-                                        let mut plain = [0u8; 64];
-                                        let dec_res = decrypt_protected_mgmt_ccmp(
+                                    // Unicast Deauth/Disassoc under PMF MUST be CCMP/GCMP-protected.
+                                    let mut plain = [0u8; 64];
+                                    let dec_res = if let Some(ref tk) = self.ptk_gcmp256 {
+                                        gcmp_decrypt_mpdu(tk, raw_mpdu, &mut plain)
+                                            .map(|(plen, pn, _kid)| (plen, pn))
+                                            .map_err(|_| FrameError::InvalidCrcOrMic)
+                                    } else if let Some(ref ptk) = self.ptk {
+                                        decrypt_protected_mgmt_ccmp(
                                             ptk.as_bytes(),
                                             raw_mpdu,
                                             &mut plain,
-                                        );
-                                        volatile_zeroize(&mut plain);
-                                        if let Ok((plen, pn)) = dec_res {
-                                            if plen >= 2 && pn > self.mgmt_rx_pn {
-                                                self.mgmt_rx_pn = pn;
-                                                self.handle_disconnection(now_ms, sink)?;
-                                            }
+                                        )
+                                    } else {
+                                        Err(FrameError::MissingKey)
+                                    };
+                                    volatile_zeroize(&mut plain);
+                                    if let Ok((plen, pn)) = dec_res {
+                                        if plen >= 2 && pn > self.mgmt_rx_pn {
+                                            self.mgmt_rx_pn = pn;
+                                            self.handle_disconnection(now_ms, sink)?;
                                         }
                                     }
                                 } else if (parsed.addr1[0] & 0x01) != 0 && !parsed.is_protected {
@@ -3686,13 +3694,18 @@ impl StaMacCore {
                         .selected_candidate
                         .is_some_and(|cand| parsed.addr2 == cand.bssid)
                     {
-                        if let Some(ref ptk) = self.ptk {
+                        if self.has_ptk() {
                             let mut plain = [0u8; 512];
-                            let res = match decrypt_protected_mgmt_ccmp(
-                                ptk.as_bytes(),
-                                raw_mpdu,
-                                &mut plain,
-                            ) {
+                            let dec_res = if let Some(ref tk) = self.ptk_gcmp256 {
+                                gcmp_decrypt_mpdu(tk, raw_mpdu, &mut plain)
+                                    .map(|(plen, pn, _kid)| (plen, pn))
+                                    .map_err(|_| FrameError::InvalidCrcOrMic)
+                            } else if let Some(ref ptk) = self.ptk {
+                                decrypt_protected_mgmt_ccmp(ptk.as_bytes(), raw_mpdu, &mut plain)
+                            } else {
+                                Err(FrameError::MissingKey)
+                            };
+                            let res = match dec_res {
                                 Ok((plen, pn)) if pn > self.mgmt_rx_pn => {
                                     self.mgmt_rx_pn = pn;
                                     let body = &plain[..plen];
@@ -3824,7 +3837,16 @@ impl StaMacCore {
         let Ok(data) = parse_rsn_ie(rie) else {
             return;
         };
-        if (data.pairwise_cipher & WPA_CIPHER_CCMP) == 0
+        let is_suite_b = (data.key_mgmt & WPA_KEY_MGMT_IEEE8021X_SUITE_B_192) != 0;
+        let cipher_ok = if is_suite_b {
+            (data.pairwise_cipher & WPA_CIPHER_GCMP_256) != 0
+                && data.group_cipher == WPA_CIPHER_GCMP_256
+                && data.mgmt_group_cipher == WPA_CIPHER_AES_GMAC_256
+        } else {
+            (data.pairwise_cipher & WPA_CIPHER_CCMP) != 0
+                && data.group_cipher == WPA_CIPHER_CCMP
+        };
+        if !cipher_ok
             || (data.key_mgmt
                 & (WPA_KEY_MGMT_PSK
                     | WPA_KEY_MGMT_FT_PSK
@@ -3836,7 +3858,6 @@ impl StaMacCore {
                     | WPA_KEY_MGMT_IEEE8021X_SHA256
                     | WPA_KEY_MGMT_IEEE8021X_SUITE_B_192))
                 == 0
-            || data.group_cipher != WPA_CIPHER_CCMP
             || !self
                 .config
                 .auth_threshold
@@ -3968,7 +3989,7 @@ impl StaMacCore {
         // returned by `ccmp_decrypt_mpdu` after MIC authentication.
         let is_group = (parsed.addr1[0] & 0x01) != 0;
         if parsed.is_protected && self.ptk_gcmp256.is_some() && !hw_ccmp_decrypted {
-            return self.handle_rx_gcmp256_data_frame(raw_mpdu, bssid, now_ms, sink);
+            return self.handle_rx_gcmp256_data_frame(raw_mpdu, bssid, now_ms, sink, eth_out);
         }
         let gtk_arg = if parsed.is_protected && is_group {
             if parsed.payload.len() < 8 {
@@ -5164,9 +5185,16 @@ impl StaMacCore {
         bssid: [u8; 6],
         now_ms: u64,
         sink: &mut dyn StaTxSink,
+        eth_out: &mut [u8],
     ) -> Result<Option<usize>, StaError> {
         let parsed = parse_80211_header(raw_mpdu)?;
+        if !parsed.from_ds || parsed.to_ds || parsed.addr2 != bssid {
+            return Err(StaError::Frame(FrameError::MalformedHeader));
+        }
         let is_group = (parsed.addr1[0] & 0x01) != 0;
+        if !is_group && parsed.addr1 != self.sta_mac {
+            return Err(StaError::Frame(FrameError::MalformedHeader));
+        }
         let qos_tid = if (parsed.subtype & 0x08) != 0 && raw_mpdu.len() >= 26 {
             Some(raw_mpdu[24] & 0x0F)
         } else {
@@ -5253,14 +5281,14 @@ impl StaMacCore {
             return Err(StaError::Frame(FrameError::UnencryptedPayloadRejected));
         }
         let eth_total = 14 + body_len;
-        if eth_total > self.tx_buf.len() {
+        if eth_total > eth_out.len() {
             volatile_zeroize(&mut plain[..plain_len]);
             return Err(StaError::BufferTooSmall);
         }
-        self.tx_buf[0..6].copy_from_slice(&parsed.addr1);
-        self.tx_buf[6..12].copy_from_slice(&parsed.addr3);
-        self.tx_buf[12..14].copy_from_slice(&ethertype);
-        self.tx_buf[14..eth_total].copy_from_slice(&plain[8..plain_len]);
+        eth_out[0..6].copy_from_slice(&parsed.addr1);
+        eth_out[6..12].copy_from_slice(&parsed.addr3);
+        eth_out[12..14].copy_from_slice(&ethertype);
+        eth_out[14..eth_total].copy_from_slice(&plain[8..plain_len]);
         volatile_zeroize(&mut plain[..plain_len]);
         self.last_tx_or_rx_ms = now_ms;
         self.last_beacon_ms = now_ms.max(1);
@@ -5450,30 +5478,38 @@ impl StaMacCore {
             && self.pmf_active()
             && is_robust_mgmt_action_category(Some(self.tx_buf[24]))
         {
-            let Some(ref ptk) = self.ptk else {
+            if !self.has_ptk() {
                 return Err(StaError::NotConnected);
-            };
+            }
             let mut plain = [0u8; 512];
             if plain_len > plain.len() {
                 return Err(StaError::Frame(FrameError::BufferTooSmall));
             }
-            let mut ptk_bytes = *ptk.as_bytes();
             plain[..plain_len].copy_from_slice(&self.tx_buf[..plain_len]);
             let pn_res = self.allocate_ptk_tx_pn(now_ms, sink);
             let enc_res = pn_res.and_then(|pn| {
                 let mut hdr = [0u8; 24];
                 hdr.copy_from_slice(&plain[..24]);
                 hdr[1] |= 0x40;
-                encrypt_protected_mgmt_ccmp(
-                    &ptk_bytes,
-                    pn,
-                    &hdr,
-                    &plain[24..plain_len],
-                    &mut self.tx_buf,
-                )
-                .map_err(StaError::Frame)
+                if let Some(ref tk) = self.ptk_gcmp256 {
+                    gcmp_encrypt_mpdu(tk, 0, pn, &hdr, &plain[24..plain_len], &mut self.tx_buf)
+                        .map_err(|_| StaError::Frame(FrameError::BufferTooSmall))
+                } else if let Some(ref ptk) = self.ptk {
+                    let mut ptk_bytes = *ptk.as_bytes();
+                    let r = encrypt_protected_mgmt_ccmp(
+                        &ptk_bytes,
+                        pn,
+                        &hdr,
+                        &plain[24..plain_len],
+                        &mut self.tx_buf,
+                    )
+                    .map_err(StaError::Frame);
+                    volatile_zeroize(&mut ptk_bytes);
+                    r
+                } else {
+                    Err(StaError::NotConnected)
+                }
             });
-            volatile_zeroize(&mut ptk_bytes);
             volatile_zeroize(&mut plain[..plain_len]);
             let enc_len = enc_res?;
             return sink.send_mpdu(
@@ -5498,14 +5534,13 @@ impl StaMacCore {
         now_ms: u64,
         sink: &mut dyn StaTxSink,
     ) -> Result<(), StaError> {
-        let Some(ref ptk) = self.ptk else {
+        if !self.has_ptk() {
             return Ok(());
-        };
+        }
         let pn = self.ptk_tx_pn.saturating_add(1);
         if pn > MAX_CCMP_PN {
             return Err(StaError::InvalidConfig);
         }
-        let mut ptk_bytes = *ptk.as_bytes();
         self.ptk_tx_pn = pn;
         let seq = self.next_seq();
         let mut plain = [0u8; 32];
@@ -5513,15 +5548,24 @@ impl StaMacCore {
             .and_then(|plen| {
                 let mut hdr = [0u8; 24];
                 hdr.copy_from_slice(&plain[..24]);
-                encrypt_protected_mgmt_ccmp(
-                    &ptk_bytes,
-                    pn,
-                    &hdr,
-                    &plain[24..plen],
-                    &mut self.tx_buf,
-                )
+                if let Some(ref tk) = self.ptk_gcmp256 {
+                    gcmp_encrypt_mpdu(tk, 0, pn, &hdr, &plain[24..plen], &mut self.tx_buf)
+                        .map_err(|_| FrameError::BufferTooSmall)
+                } else if let Some(ref ptk) = self.ptk {
+                    let mut ptk_bytes = *ptk.as_bytes();
+                    let r = encrypt_protected_mgmt_ccmp(
+                        &ptk_bytes,
+                        pn,
+                        &hdr,
+                        &plain[24..plen],
+                        &mut self.tx_buf,
+                    );
+                    volatile_zeroize(&mut ptk_bytes);
+                    r
+                } else {
+                    Err(FrameError::MissingKey)
+                }
             });
-        volatile_zeroize(&mut ptk_bytes);
         volatile_zeroize(&mut plain);
         let enc_len = enc_res?;
         sink.send_mpdu(
@@ -9181,12 +9225,41 @@ mod tests {
         fsm.handle_tx_done_action(TxDoneAction::InstallAndComplete(install), 100, &mut sink)
             .expect("Suite-B-192 GCMP-256 + BIP-GMAC-256 install");
         assert_eq!(fsm.state, StaState::Connected);
+        assert_eq!(fsm.data_tx_crypto(), TxCrypto::SoftwareBypass);
         assert_eq!(fsm.ptk_gcmp256, Some([0x5Au8; 32]));
         assert_eq!(fsm.gtk_gcmp256[1], Some([0x6Bu8; 32]));
         let igtk = fsm.igtk.as_ref().expect("BIP-GMAC-256 IGTK installed");
         assert_eq!(igtk.cipher, BipCipher::Gmac256);
         assert_eq!(igtk.key_len, 32);
         assert_eq!(igtk.key, [0x7Cu8; 32]);
+
+        // Verify on_rx_mpdu decrypts FromDS=1 GCMP-256 frame into caller's eth_out buffer.
+        let mut ap_hdr = [0u8; 24];
+        ap_hdr[0] = 0x08;
+        ap_hdr[1] = 0x42; // FromDS=1, Protected=1
+        ap_hdr[4..10].copy_from_slice(&sta_mac);
+        ap_hdr[10..16].copy_from_slice(&bssid);
+        ap_hdr[16..22].copy_from_slice(&bssid);
+        let mut ap_plain = [0u8; 26];
+        ap_plain[..6].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
+        ap_plain[6..8].copy_from_slice(&[0x08, 0x00]);
+        ap_plain[8..26].copy_from_slice(&[0xCDu8; 18]);
+        let mut rx_mpdu = [0u8; 128];
+        let rx_len =
+            gcmp_encrypt_mpdu(&[0x5Au8; 32], 0, 1, &ap_hdr, &ap_plain, &mut rx_mpdu)
+                .expect("encrypt AP->STA GCMP-256");
+        let mut eth_out = [0u8; 128];
+        let mut eth_len = 0usize;
+        fsm.handle_rx_mpdu(&rx_mpdu[..rx_len], -45, 150, &mut sink, |eth| {
+            eth_len = eth.len();
+            eth_out[..eth_len].copy_from_slice(eth);
+        })
+        .expect("handle_rx_mpdu GCMP-256");
+        assert_eq!(eth_len, 32);
+        assert_eq!(&eth_out[0..6], &sta_mac);
+        assert_eq!(&eth_out[6..12], &bssid);
+        assert_eq!(&eth_out[12..14], &[0x08, 0x00]);
+        assert_eq!(&eth_out[14..32], &[0xCDu8; 18]);
 
         let mut eth_frame = [0u8; 32];
         eth_frame[0..6].copy_from_slice(&bssid);

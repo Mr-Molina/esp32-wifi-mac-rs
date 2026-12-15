@@ -16,10 +16,10 @@ use esp32_wpa2::crypto::ccm::{
 };
 use esp32_wpa2::crypto::hash::ct_eq;
 use esp32_wpa2::ie::{
-    parse_owe_dh_ie, parse_wpa_or_rsn_ie, RSNXE_CAPA_SAE_H2E, WPA_CIPHER_CCMP, WPA_KEY_MGMT_FT_PSK,
-    WPA_KEY_MGMT_FT_SAE, WPA_KEY_MGMT_IEEE8021X, WPA_KEY_MGMT_IEEE8021X_SHA256,
-    WPA_KEY_MGMT_IEEE8021X_SUITE_B_192, WPA_KEY_MGMT_OWE, WPA_KEY_MGMT_PSK,
-    WPA_KEY_MGMT_PSK_SHA256, WPA_KEY_MGMT_SAE, WPA_KEY_MGMT_SAE_PK,
+    parse_owe_dh_ie, parse_wpa_or_rsn_ie, RSNXE_CAPA_SAE_H2E, WPA_CIPHER_CCMP,
+    WPA_CIPHER_GCMP_256, WPA_KEY_MGMT_FT_PSK, WPA_KEY_MGMT_FT_SAE, WPA_KEY_MGMT_IEEE8021X,
+    WPA_KEY_MGMT_IEEE8021X_SHA256, WPA_KEY_MGMT_IEEE8021X_SUITE_B_192, WPA_KEY_MGMT_OWE,
+    WPA_KEY_MGMT_PSK, WPA_KEY_MGMT_PSK_SHA256, WPA_KEY_MGMT_SAE, WPA_KEY_MGMT_SAE_PK,
 };
 use esp32_wpa2::sae::{
     SaeCommit, SaeConfirm, SAE_GROUP_P256, SAE_STATUS_ANTI_CLOGGING_TOKEN_REQUIRED,
@@ -627,7 +627,9 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
 
     if let Some(rie) = rsn_ie {
         if let Ok(data) = parse_wpa_or_rsn_ie(rie) {
-            has_ccmp = (data.pairwise_cipher & WPA_CIPHER_CCMP) != 0;
+            has_ccmp = (data.pairwise_cipher & WPA_CIPHER_CCMP) != 0
+                || ((data.pairwise_cipher & WPA_CIPHER_GCMP_256) != 0
+                    && (data.key_mgmt & WPA_KEY_MGMT_IEEE8021X_SUITE_B_192) != 0);
             has_psk = (data.key_mgmt
                 & (WPA_KEY_MGMT_PSK | WPA_KEY_MGMT_FT_PSK | WPA_KEY_MGMT_PSK_SHA256))
                 != 0;
@@ -648,7 +650,9 @@ pub fn parse_beacon_or_probe_resp(mpdu: &[u8], rssi: i8) -> Result<BeaconInfo<'_
     if rsn_ie.is_none() {
         if let Some(wie) = wpa_ie {
             if let Ok(data) = parse_wpa_or_rsn_ie(wie) {
-                has_ccmp = (data.pairwise_cipher & WPA_CIPHER_CCMP) != 0;
+                has_ccmp = (data.pairwise_cipher & WPA_CIPHER_CCMP) != 0
+                || ((data.pairwise_cipher & WPA_CIPHER_GCMP_256) != 0
+                    && (data.key_mgmt & WPA_KEY_MGMT_IEEE8021X_SUITE_B_192) != 0);
                 has_psk = (data.key_mgmt & WPA_KEY_MGMT_PSK) != 0;
             } else {
                 wpa_ie = None;

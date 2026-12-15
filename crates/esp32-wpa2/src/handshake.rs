@@ -811,7 +811,9 @@ impl WpaStaStateMachine {
             return Err(HandshakeError::InvalidFrame);
         }
         let blen = u16::from_be_bytes([eapol[2], eapol[3]]) as usize;
-        if eapol.len() < 4 + blen || blen < 95 {
+        let mic_len = mic_len_for_akm(self.key_mgmt);
+        let min_blen = 79 + mic_len;
+        if eapol.len() < 4 + blen || blen < min_blen {
             return Err(HandshakeError::InvalidFrame);
         }
         let frame = &eapol[..4 + blen];
@@ -843,13 +845,14 @@ impl WpaStaStateMachine {
         iv.copy_from_slice(&frame[49..65]);
         let mut rsc = [0u8; 8];
         rsc.copy_from_slice(&frame[65..73]);
-        let mut rx_mic = [0u8; 16];
-        rx_mic.copy_from_slice(&frame[81..97]);
-        let kdlen = u16::from_be_bytes([frame[97], frame[98]]) as usize;
-        if 99 + kdlen > frame.len() {
+        let mic_end = 81 + mic_len;
+        let rx_mic = &frame[81..mic_end];
+        let kd_start = mic_end + 2;
+        let kdlen = u16::from_be_bytes([frame[mic_end], frame[mic_end + 1]]) as usize;
+        if kd_start + kdlen > frame.len() {
             return Err(HandshakeError::InvalidFrame);
         }
-        let kd = &frame[99..99 + kdlen];
+        let kd = &frame[kd_start..kd_start + kdlen];
         if self.replay_set && rep <= self.replay_counter {
             return Err(HandshakeError::ReplayRollback);
         }
@@ -919,11 +922,11 @@ impl WpaStaStateMachine {
                     kver,
                     self.key_mgmt,
                     self.tptk.kck_slice(),
-                    &rx_mic,
+                    rx_mic,
                 )?;
             let ptk_verified = !tptk_verified
                 && self.ptk_set
-                && verify_mic(frame, kver, self.key_mgmt, self.ptk.kck_slice(), &rx_mic)?;
+                && verify_mic(frame, kver, self.key_mgmt, self.ptk.kck_slice(), rx_mic)?;
             if !tptk_verified && !ptk_verified {
                 return Err(HandshakeError::MicMismatch);
             }
@@ -1061,7 +1064,7 @@ impl WpaStaStateMachine {
             if kd.is_empty() {
                 return Err(HandshakeError::InvalidFrame);
             }
-            if !verify_mic(frame, kver, self.key_mgmt, self.ptk.kck_slice(), &rx_mic)? {
+            if !verify_mic(frame, kver, self.key_mgmt, self.ptk.kck_slice(), rx_mic)? {
                 return Err(HandshakeError::MicMismatch);
             }
             let mut pbuf = ZeroizeBuf::<256>::new();
@@ -1286,44 +1289,59 @@ fn derive_ptk_for_akm(
     }
 }
 
+const fn mic_len_for_akm(key_mgmt: u32) -> usize {
+    if (key_mgmt & WPA_KEY_MGMT_IEEE8021X_SUITE_B_192) != 0 {
+        24
+    } else {
+        16
+    }
+}
+
 fn compute_mic(
     kver: u16,
     key_mgmt: u32,
     kck: &[u8],
     frame: &[u8],
-) -> Result<[u8; 16], HandshakeError> {
+    out: &mut [u8],
+) -> Result<usize, HandshakeError> {
+    let mic_len = mic_len_for_akm(key_mgmt);
+    if out.len() < mic_len {
+        return Err(HandshakeError::BadParam);
+    }
     match kver {
         0 => {
             if (key_mgmt & WPA_KEY_MGMT_IEEE8021X_SUITE_B_192) != 0 {
                 let mut full = ZeroizeBuf::<48>::new();
                 full.0 = hmac_sha384_vector(kck, &[frame]);
-                let mut mic = [0u8; 16];
-                mic.copy_from_slice(&full.0[..16]);
-                Ok(mic)
+                out[..24].copy_from_slice(&full.0[..24]);
+                Ok(24)
             } else if (key_mgmt & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE | WPA_KEY_MGMT_SAE_PK))
                 != 0
             {
                 let kck16: &[u8; 16] = kck.try_into().map_err(|_| HandshakeError::BadParam)?;
-                Ok(omac1_aes_128(kck16, frame))
+                out[..16].copy_from_slice(&omac1_aes_128(kck16, frame));
+                Ok(16)
             } else {
                 let mut full = ZeroizeBuf::<32>::new();
                 full.0 = hmac_sha256_vector(kck, &[frame]);
-                let mut mic = [0u8; 16];
-                mic.copy_from_slice(&full.0[..16]);
-                Ok(mic)
+                out[..16].copy_from_slice(&full.0[..16]);
+                Ok(16)
             }
         }
-        1 => Ok(hmac_md5_vector(kck, &[frame])),
+        1 => {
+            out[..16].copy_from_slice(&hmac_md5_vector(kck, &[frame]));
+            Ok(16)
+        }
         2 => {
             let mut full = ZeroizeBuf::<20>::new();
             full.0 = hmac_sha1_vector(kck, &[frame]);
-            let mut mic = [0u8; 16];
-            mic.copy_from_slice(&full.0[..16]);
-            Ok(mic)
+            out[..16].copy_from_slice(&full.0[..16]);
+            Ok(16)
         }
         3 => {
             let kck16: &[u8; 16] = kck.try_into().map_err(|_| HandshakeError::BadParam)?;
-            Ok(omac1_aes_128(kck16, frame))
+            out[..16].copy_from_slice(&omac1_aes_128(kck16, frame));
+            Ok(16)
         }
         _ => Err(HandshakeError::InvalidKeyInfo),
     }
@@ -1334,17 +1352,18 @@ fn verify_mic(
     kv: u16,
     key_mgmt: u32,
     kck: &[u8],
-    rx: &[u8; 16],
+    rx: &[u8],
 ) -> Result<bool, HandshakeError> {
+    let mic_len = mic_len_for_akm(key_mgmt);
     let mut z = ZeroizeBuf::<384>::new();
-    if f.len() > z.0.len() {
+    if rx.len() != mic_len || f.len() > z.0.len() || 81 + mic_len > f.len() {
         return Err(HandshakeError::InvalidFrame);
     }
     z.0[..f.len()].copy_from_slice(f);
-    z.0[81..97].fill(0);
-    let mut expected = ZeroizeBuf::<16>::new();
-    expected.0 = compute_mic(kv, key_mgmt, kck, &z.0[..f.len()])?;
-    Ok(ct_eq(&expected.0, rx))
+    z.0[81..81 + mic_len].fill(0);
+    let mut expected = ZeroizeBuf::<24>::new();
+    compute_mic(kv, key_mgmt, kck, &z.0[..f.len()], &mut expected.0[..mic_len])?;
+    Ok(ct_eq(&expected.0[..mic_len], rx))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1358,7 +1377,8 @@ fn build_eapol(
     kd: &[u8],
     kck: &[u8],
 ) -> Result<EapolTxFrame, HandshakeError> {
-    let blen = 95 + kd.len();
+    let mic_len = mic_len_for_akm(key_mgmt);
+    let blen = 79 + mic_len + kd.len();
     let total = 4 + blen;
     if total > 384 {
         return Err(HandshakeError::BadParam);
@@ -1379,12 +1399,21 @@ fn build_eapol(
     tx.data[7..9].copy_from_slice(&kl_b);
     tx.data[9..17].copy_from_slice(&rep);
     tx.data[17..49].copy_from_slice(&nonce);
-    tx.data[97..99].copy_from_slice(&kd_b);
+    let mic_end = 81 + mic_len;
+    let kd_start = mic_end + 2;
+    tx.data[mic_end..kd_start].copy_from_slice(&kd_b);
     if !kd.is_empty() {
-        tx.data[99..total].copy_from_slice(kd);
+        tx.data[kd_start..total].copy_from_slice(kd);
     }
-    let mic = compute_mic(ki & 0x07, key_mgmt, kck, &tx.data[..total])?;
-    tx.data[81..97].copy_from_slice(&mic);
+    let mut mic = ZeroizeBuf::<24>::new();
+    compute_mic(
+        ki & 0x07,
+        key_mgmt,
+        kck,
+        &tx.data[..total],
+        &mut mic.0[..mic_len],
+    )?;
+    tx.data[81..mic_end].copy_from_slice(&mic.0[..mic_len]);
     Ok(tx)
 }
 
@@ -1675,7 +1704,7 @@ fn populate_gtk(
                 return Err(HandshakeError::BadParam);
             }
             pi.gtk[..exp_gtk_len].copy_from_slice(gtk);
-            if exp_gtk_len == 32 {
+            if gtk_alg == WIFI_WPA_ALG_TKIP {
                 swap_tkip_mic_halves(&mut pi.gtk);
             }
             pi.gtk_len = exp_gtk_len;
@@ -1874,7 +1903,8 @@ mod tests {
         f[97..99].copy_from_slice(&(kd.len() as u16).to_be_bytes());
         f[99..total].copy_from_slice(kd);
         if let Some(k) = kck {
-            let mic = compute_mic(ki & 0x07, WPA_KEY_MGMT_SAE, k, &f[..total])
+            let mut mic = [0u8; 16];
+            compute_mic(ki & 0x07, WPA_KEY_MGMT_SAE, k, &f[..total], &mut mic)
                 .expect("compute_mic should succeed");
             f[81..97].copy_from_slice(&mic);
         }
@@ -2783,8 +2813,9 @@ mod tests {
         sae_frame[97..99].copy_from_slice(&22u16.to_be_bytes());
         sae_frame[99..121].copy_from_slice(&sae_rsne);
 
-        let sae_mic =
-            compute_mic(0, WPA_KEY_MGMT_SAE, &sae_ptk.kck, &sae_frame).expect("sae cmac mic");
+        let mut sae_mic = [0u8; 16];
+        compute_mic(0, WPA_KEY_MGMT_SAE, &sae_ptk.kck, &sae_frame, &mut sae_mic)
+            .expect("sae cmac mic");
         assert_eq!(
             sae_mic,
             [
@@ -2792,8 +2823,9 @@ mod tests {
                 0xe4, 0x12
             ]
         );
-        let owe_mic =
-            compute_mic(0, WPA_KEY_MGMT_OWE, &sae_ptk.kck, &sae_frame).expect("owe hmac mic");
+        let mut owe_mic = [0u8; 16];
+        compute_mic(0, WPA_KEY_MGMT_OWE, &sae_ptk.kck, &sae_frame, &mut owe_mic)
+            .expect("owe hmac mic");
         assert_ne!(owe_mic, sae_mic, "OWE kver=0 must keep HMAC-SHA256-128");
 
         // 2. LOGIC-003: AKM 2 (WPA_KEY_MGMT_PSK) with MFPR=1 (0x00C0) MUST use SHA-1 PRF & kver=2.
@@ -2854,8 +2886,9 @@ mod tests {
         let mut psk_frame = sae_frame;
         psk_frame[5..7].copy_from_slice(&0x010au16.to_be_bytes());
         psk_frame[99..121].copy_from_slice(&psk_rsne);
-        let psk_mic =
-            compute_mic(2, WPA_KEY_MGMT_PSK, &psk_ptk.kck, &psk_frame).expect("akm2 sha1 mic");
+        let mut psk_mic = [0u8; 16];
+        compute_mic(2, WPA_KEY_MGMT_PSK, &psk_ptk.kck, &psk_frame, &mut psk_mic)
+            .expect("akm2 sha1 mic");
         assert_eq!(
             psk_mic,
             [
@@ -3077,7 +3110,15 @@ mod tests {
         let anonce = [0x11u8; 32];
         let snonce = [0x22u8; 32];
         let rep1 = [0, 0, 0, 0, 0, 0, 0, 1];
-        let (m1, m1_len) = make_frame_with_kd(2, 0x0088, rep1, anonce, [0u8; 16], &[], None);
+        let mut m1 = [0u8; 107];
+        m1[0] = 2;
+        m1[1] = 3;
+        m1[2..4].copy_from_slice(&103u16.to_be_bytes());
+        m1[4] = 2;
+        m1[5..7].copy_from_slice(&0x0088u16.to_be_bytes());
+        m1[9..17].copy_from_slice(&rep1);
+        m1[17..49].copy_from_slice(&anonce);
+        let m1_len = 107;
         let m2_act = sm
             .on_rx_eapol(&BSSID, &m1[..m1_len], &snonce)
             .expect("Suite-B-192 M1");
@@ -3098,8 +3139,8 @@ mod tests {
         assert_eq!(derived.kek_len, 32);
         assert_eq!(derived.tk_len, 32);
 
-        let mut rx_mic = [0u8; 16];
-        rx_mic.copy_from_slice(&m2.data[81..97]);
+        let mut rx_mic = [0u8; 24];
+        rx_mic.copy_from_slice(&m2.data[81..105]);
         assert!(
             verify_mic(
                 &m2.data[..m2.len],
@@ -3109,12 +3150,16 @@ mod tests {
                 &rx_mic
             )
             .expect("verify M2 MIC"),
-            "M2 MIC must validate with 24-byte KCK and HMAC-SHA-384"
+            "M2 MIC must validate with 24-byte KCK and HMAC-SHA-384-192"
         );
 
-        // Build M3 with RSN IE + 32B GTK + 32B IGTK wrapped with 32B KEK (AES-256 Key Wrap).
-        let gtk32 = [0x77u8; 32];
-        let igtk32 = [0x88u8; 32];
+        // Build M3 with RSN IE + non-uniform 32B GTK + 32B IGTK wrapped with 32B KEK (AES-256 Key Wrap).
+        let mut gtk32 = [0u8; 32];
+        let mut igtk32 = [0u8; 32];
+        for i in 0..32 {
+            gtk32[i] = (i as u8).wrapping_add(0x40);
+            igtk32[i] = (i as u8).wrapping_add(0x80);
+        }
         let mut kd_plain = [0u8; 160];
         let mut pos = 0usize;
         kd_plain[pos..pos + ap_len].copy_from_slice(&ap_ie[..ap_len]);
@@ -3140,7 +3185,7 @@ mod tests {
 
         let rep2 = [0, 0, 0, 0, 0, 0, 0, 2];
         let mut m3_buf = [0u8; 256];
-        let m3_total = 99 + wrapped_len;
+        let m3_total = 107 + wrapped_len;
         m3_buf[0] = 2;
         m3_buf[1] = 3;
         m3_buf[2..4].copy_from_slice(&((m3_total - 4) as u16).to_be_bytes());
@@ -3148,16 +3193,18 @@ mod tests {
         m3_buf[5..7].copy_from_slice(&0x13C8u16.to_be_bytes());
         m3_buf[9..17].copy_from_slice(&rep2);
         m3_buf[17..49].copy_from_slice(&anonce);
-        m3_buf[97..99].copy_from_slice(&(wrapped_len as u16).to_be_bytes());
-        m3_buf[99..m3_total].copy_from_slice(&wrapped[..wrapped_len]);
-        let m3_mic = compute_mic(
+        m3_buf[105..107].copy_from_slice(&(wrapped_len as u16).to_be_bytes());
+        m3_buf[107..m3_total].copy_from_slice(&wrapped[..wrapped_len]);
+        let mut m3_mic = [0u8; 24];
+        compute_mic(
             0,
             WPA_KEY_MGMT_IEEE8021X_SUITE_B_192,
             derived.kck_slice(),
             &m3_buf[..m3_total],
+            &mut m3_mic,
         )
         .expect("M3 MIC");
-        m3_buf[81..97].copy_from_slice(&m3_mic);
+        m3_buf[81..105].copy_from_slice(&m3_mic);
 
         let m4_act = sm
             .on_rx_eapol(&BSSID, &m3_buf[..m3_total], &snonce)
