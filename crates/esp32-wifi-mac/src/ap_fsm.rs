@@ -1101,8 +1101,7 @@ impl ApMacCore {
                     next_replay,
                     self.gtk_key_id,
                     &self.gtk,
-                    &kck,
-                    &kek,
+                    (&kck, &kek),
                     &mut eapol,
                 ) {
                     if let Some(client) = self.clients[idx].as_mut() {
@@ -2892,7 +2891,13 @@ impl ApMacCore {
                     fallback.expanded()
                 }
             };
-            ccmp_decrypt_mpdu_with_key(aes_key, raw_mpdu, &mut pt_buf).ok()?
+            match ccmp_decrypt_mpdu_with_key(aes_key, raw_mpdu, &mut pt_buf) {
+                Ok(v) => v,
+                Err(_) => {
+                    zeroize_bytes(&mut pt_buf);
+                    return None;
+                }
+            }
         };
         if key_id != 0 {
             zeroize_bytes(&mut pt_buf[..pt_len]);
@@ -6077,5 +6082,50 @@ mod tests {
         assert_eq!(sink.count, 1);
         let (alg, seq, status, _) = parse_auth_frame(sink.last_frame()).expect("anticlog resp");
         assert_eq!((alg, seq, status), (3, 1, 76));
+    }
+
+    #[test]
+    fn logic_167_bad_mic_ccmp_decrypt_returns_none_without_leaking_plaintext() {
+        let cfg = ApConfig::new_wpa2(AP_MAC, b"Logic167-AP", b"correcthorse", 1);
+        let mut ap = ApMacCore::new(cfg).expect("ap");
+        let mut sink = RecordingSink::new();
+        let sta = [0x02, 0x11, 0x22, 0x33, 0x44, 0x67];
+        let (tk, _gtk) = run_wpa2_4way_handshake(&mut ap, &mut sink, sta, b"correcthorse", 100);
+
+        let mut pt = [0u8; 24];
+        pt[0..6].copy_from_slice(&LLC_SNAP_HDR);
+        pt[6..8].copy_from_slice(&[0x08, 0x00]);
+        pt[8..24].copy_from_slice(b"secret-plaintext");
+
+        let mut hdr = [0u8; 24];
+        hdr[0] = 0x08;
+        hdr[1] = 0x41; // ToDS | Protected
+        hdr[4..10].copy_from_slice(&AP_MAC);
+        hdr[10..16].copy_from_slice(&sta);
+        hdr[16..22].copy_from_slice(&AP_MAC);
+        hdr[22..24].copy_from_slice(&(1u16 << 4).to_le_bytes());
+
+        let mut bad_ccmp = [0u8; 128];
+        let bad_len = ccmp_encrypt_mpdu(&tk, 0, 1, &hdr, &pt, &mut bad_ccmp).expect("enc");
+        bad_ccmp[bad_len - 1] ^= 0xFF;
+
+        let mut eth_out = [0xAAu8; 1536];
+        assert_eq!(
+            ap.handle_rx_mpdu(&bad_ccmp[..bad_len], 110, &mut sink, &mut eth_out),
+            None,
+            "LOGIC-167: bad-MIC CCMP frame must return None"
+        );
+        assert!(
+            eth_out.iter().all(|&b| b == 0xAA),
+            "LOGIC-167: eth_out must remain untouched on CCMP decrypt Err"
+        );
+
+        // A subsequent valid frame with PN=1 still succeeds (PN was not consumed).
+        let mut good_ccmp = [0u8; 128];
+        let good_len = ccmp_encrypt_mpdu(&tk, 0, 1, &hdr, &pt, &mut good_ccmp).expect("enc good");
+        let eth_len = ap
+            .handle_rx_mpdu(&good_ccmp[..good_len], 120, &mut sink, &mut eth_out)
+            .expect("valid frame after Err");
+        assert_eq!(&eth_out[14..eth_len], b"secret-plaintext");
     }
 }

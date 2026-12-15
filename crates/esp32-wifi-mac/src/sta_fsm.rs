@@ -4891,6 +4891,7 @@ impl StaMacCore {
                             self.unicast_rx_pn_qos.fill(0);
                             self.unicast_rx_replay_qos.fill(CcmpReplayWindow64::new());
                             self.unicast_rx_pn_non_qos = 0;
+                            self.mgmt_rx_pn = 0;
                             self.rx_ba.reset();
                             let _ = sink.on_disable_rx_ba(0);
                             self.tx_ba.stop();
@@ -4900,31 +4901,32 @@ impl StaMacCore {
                     } else {
                         let mut tk = [0u8; 16];
                         tk.copy_from_slice(&install.ptk_key[..16]);
-                        let install_res =
-                            if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
-                                sink.on_install_ccmp_key(STA_PTK_KEY_SLOT, 0, bssid, &tk)
-                            } else {
-                                Ok(())
-                            };
-                        if let Err(err) = install_res {
-                            volatile_zeroize(&mut tk);
-                            // Secondary disconnect cleanup failure must not mask the primary key install error.
-                            let _ = self.handle_disconnection(now_ms, sink);
-                            return Err(err);
-                        }
-                        // KRACK guard (CVE-2017-13077): never reset TX/RX PNs when
-                        // reinstalling an identical PTK.
+                        // KRACK guard (CVE-2017-13077): never reinstall hardware key or reset
+                        // TX/RX PNs when reinstalling an identical PTK.
                         let same_ptk = match self.ptk {
                             Some(ref existing) => existing.ct_eq_raw(&tk),
                             None => false,
                         };
                         if !same_ptk {
+                            let install_res =
+                                if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
+                                    sink.on_install_ccmp_key(STA_PTK_KEY_SLOT, 0, bssid, &tk)
+                                } else {
+                                    Ok(())
+                                };
+                            if let Err(err) = install_res {
+                                volatile_zeroize(&mut tk);
+                                // Secondary disconnect cleanup failure must not mask the primary key install error.
+                                let _ = self.handle_disconnection(now_ms, sink);
+                                return Err(err);
+                            }
                             self.ptk_gcmp256 = None;
                             self.ptk = Some(InstalledCipherKey::new(&tk));
                             self.ptk_tx_pn = 0;
                             self.unicast_rx_pn_qos.fill(0);
                             self.unicast_rx_replay_qos.fill(CcmpReplayWindow64::new());
                             self.unicast_rx_pn_non_qos = 0;
+                            self.mgmt_rx_pn = 0;
                             self.rx_ba.reset();
                             // Hardware RX BA slot 0 teardown error does not abort PTK installation.
                             let _ = sink.on_disable_rx_ba(0);
@@ -4956,25 +4958,25 @@ impl StaMacCore {
                         gtk_key.copy_from_slice(&install.gtk[..16]);
                         let gtk_kid = install.gtk_idx & 0x03;
                         let gtk_slot = if (gtk_kid & 1) == 1 { 0 } else { 1 };
-                        let install_res =
-                            if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
-                                sink.on_install_ccmp_key(gtk_slot, gtk_kid, bssid, &gtk_key)
-                            } else {
-                                Ok(())
-                            };
-                        if let Err(err) = install_res {
-                            volatile_zeroize(&mut gtk_key);
-                            // Secondary disconnect cleanup failure must not mask the primary key install error.
-                            let _ = self.handle_disconnection(now_ms, sink);
-                            return Err(err);
-                        }
-                        // KRACK guard (CVE-2017-13078): preserve GTK RX PN on
-                        // identical GTK reinstall; seed new GTK PN from Key RSC.
+                        // KRACK guard (CVE-2017-13078): never reinstall hardware key or reset
+                        // GTK RX PN on identical GTK reinstall; seed new GTK PN from Key RSC.
                         let same_gtk = match self.gtk[idx] {
                             Some(ref existing) => existing.ct_eq_raw(&gtk_key),
                             None => false,
                         };
                         if !same_gtk {
+                            let install_res =
+                                if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
+                                    sink.on_install_ccmp_key(gtk_slot, gtk_kid, bssid, &gtk_key)
+                                } else {
+                                    Ok(())
+                                };
+                            if let Err(err) = install_res {
+                                volatile_zeroize(&mut gtk_key);
+                                // Secondary disconnect cleanup failure must not mask the primary key install error.
+                                let _ = self.handle_disconnection(now_ms, sink);
+                                return Err(err);
+                            }
                             self.gtk_gcmp256[idx] = None;
                             self.gtk[idx] = Some(InstalledCipherKey::new(&gtk_key));
                             self.gtk_rx_pn[idx] = rsc_to_pn(install.gtk_rsc);
@@ -9969,5 +9971,90 @@ mod tests {
         assert!(fsm.selected_candidate.is_none());
         assert_eq!(fsm.gtk_rx_pn[3], 0);
         assert_eq!(sink.clear_calls, 1);
+    }
+
+    #[test]
+    fn test_handle_tx_done_action_skips_hw_reinstall_on_duplicate_and_resets_mgmt_rx_pn() {
+        struct CountingKeyInstallSink {
+            install_calls: usize,
+        }
+        impl StaTxSink for CountingKeyInstallSink {
+            fn send_mpdu(
+                &mut self,
+                _frame: &[u8],
+                _rate_code: WifiPhyRate,
+                _is_eapol: bool,
+                _now_ms: u64,
+            ) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_channel_switch(&mut self, _channel: u8) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_scan_rx_policy(&mut self) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_associated_bssid(&mut self, _bssid: [u8; 6]) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn hw_random_u32(&mut self) -> Result<u32, StaError> {
+                Ok(0x1234_5678)
+            }
+            fn on_install_ccmp_key(
+                &mut self,
+                _slot: u8,
+                _key_idx: u8,
+                _bssid: [u8; 6],
+                _key: &[u8; 16],
+            ) -> Result<(), StaError> {
+                self.install_calls += 1;
+                Ok(())
+            }
+        }
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0x66, 0x77, 0x88, 0x99, 0xAA];
+        let mut fsm = StaMacCore::new(sta_mac);
+        fsm.state = StaState::FourWayWait;
+        fsm.selected_candidate = Some(ScanCandidate {
+            bssid,
+            channel: 6,
+            rssi: -45,
+            score: 100,
+            ..EMPTY_CANDIDATE
+        });
+
+        let mut install = PendingKeyInstall::empty();
+        install.install_ptk = true;
+        install.ptk_alg = WIFI_WPA_ALG_CCMP;
+        install.ptk_key[..16].copy_from_slice(&[0xAAu8; 16]);
+        install.ptk_key_len = 16;
+        install.gtk[..16].copy_from_slice(&[0xBBu8; 16]);
+        install.gtk_len = 16;
+        install.gtk_alg = WIFI_WPA_ALG_CCMP;
+        install.gtk_idx = 1;
+        install.gtk_rsc = [0x09, 0x00, 0x00, 0x00, 0x00, 0x00];
+        install.notify_auth_done = true;
+
+        let mut sink = CountingKeyInstallSink { install_calls: 0 };
+        fsm.mgmt_rx_pn = 42;
+        fsm.handle_tx_done_action(TxDoneAction::InstallAndComplete(install.clone()), 1_000, &mut sink)
+            .expect("initial key install succeeds");
+        assert_eq!(sink.install_calls, 2);
+        assert_eq!(fsm.mgmt_rx_pn, 0);
+
+        // Duplicate PTK + GTK (KRACK) must skip hardware key reinstall and preserve mgmt_rx_pn.
+        fsm.mgmt_rx_pn = 99;
+        fsm.handle_tx_done_action(TxDoneAction::InstallAndComplete(install.clone()), 2_000, &mut sink)
+            .expect("duplicate key install succeeds without hw reinstall");
+        assert_eq!(sink.install_calls, 2);
+        assert_eq!(fsm.mgmt_rx_pn, 99);
+
+        // New PTK rekey installs new hardware key and resets mgmt_rx_pn to 0.
+        install.ptk_key[..16].copy_from_slice(&[0xCCu8; 16]);
+        fsm.handle_tx_done_action(TxDoneAction::InstallAndComplete(install), 3_000, &mut sink)
+            .expect("new PTK install succeeds");
+        assert_eq!(sink.install_calls, 3);
+        assert_eq!(fsm.mgmt_rx_pn, 0);
     }
 }

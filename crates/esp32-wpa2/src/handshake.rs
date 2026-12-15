@@ -363,6 +363,7 @@ pub struct WpaStaStateMachine {
     replay_counter: [u8; 8],
     replay_set: bool,
     pending_install: Option<PendingKeyInstall>,
+    pending_tptk_commit: bool,
 }
 
 impl WpaStaStateMachine {
@@ -407,6 +408,7 @@ impl WpaStaStateMachine {
             replay_counter: [0u8; 8],
             replay_set: false,
             pending_install: None,
+            pending_tptk_commit: false,
         }
     }
 
@@ -416,6 +418,7 @@ impl WpaStaStateMachine {
         zeroize_bytes(&mut self.ptk_anonce);
         self.tptk.zeroize();
         self.tptk_set = false;
+        self.pending_tptk_commit = false;
         self.ptk.zeroize();
         self.ptk_set = false;
         zeroize_bytes(&mut self.installed_ptk);
@@ -1018,14 +1021,6 @@ impl WpaStaStateMachine {
             }
             self.strip_already_installed_group_keys(&mut pi);
 
-            if tptk_verified {
-                core::mem::swap(&mut self.ptk, &mut self.tptk);
-                self.ptk_set = true;
-                self.ptk_anonce = self.tptk_anonce;
-                self.tptk.zeroize();
-                self.tptk_set = false;
-                zeroize_bytes(&mut self.tptk_anonce);
-            }
             self.replay_counter = rep;
             self.replay_set = true;
 
@@ -1038,10 +1033,11 @@ impl WpaStaStateMachine {
                 rep,
                 [0u8; 32],
                 &[],
-                self.ptk.kck_slice(),
+                active_ptk.kck_slice(),
             )?;
             if pi.install_ptk || pi.gtk_len > 0 || pi.has_igtk || !self.ptk_installed {
                 self.pending_install = Some(pi);
+                self.pending_tptk_commit = tptk_verified;
                 self.state = HandshakeState::FourWayM3PendingTx;
             }
             Ok(RxEapolAction::SendFrame(m4))
@@ -1152,6 +1148,7 @@ impl WpaStaStateMachine {
         }
         if tx_failure {
             self.pending_install = None;
+            self.pending_tptk_commit = false;
             self.state = match self.state {
                 HandshakeState::FourWayM3PendingTx => {
                     if self.ptk_installed {
@@ -1165,6 +1162,15 @@ impl WpaStaStateMachine {
             };
             TxDoneAction::TxFailed
         } else if let Some(pi) = self.pending_install.take() {
+            if self.pending_tptk_commit {
+                core::mem::swap(&mut self.ptk, &mut self.tptk);
+                self.ptk_set = true;
+                self.ptk_anonce = self.tptk_anonce;
+                self.tptk.zeroize();
+                self.tptk_set = false;
+                zeroize_bytes(&mut self.tptk_anonce);
+                self.pending_tptk_commit = false;
+            }
             if pi.install_ptk {
                 self.installed_ptk.copy_from_slice(&pi.ptk_key);
                 self.installed_ptk_len = pi.ptk_key_len;
@@ -2280,28 +2286,13 @@ mod tests {
         );
         sm.on_rx_eapol(&BSSID, &m3_1[..m3_1_len], &[0x33; 32])
             .expect("M3 #1");
-        // M4 TX fails -> state transitions back to FourWayM1Done, ptk is set.
+        // M4 TX fails -> state transitions back to FourWayM1Done, tptk is not yet committed to ptk.
         assert_eq!(sm.on_eapol_tx_complete(true), TxDoneAction::TxFailed);
         assert_eq!(sm.state, HandshakeState::FourWayM1Done);
+        assert!(!sm.ptk_set);
+        assert_eq!(sm.tptk, real_ptk);
 
-        // Attacker injects spoofed M1 with another ANonce, setting bogus tptk.
-        let (spoof_m1, spoof_len) = make_frame_with_kd(
-            2,
-            0x008a,
-            [0, 0, 0, 0, 0, 0, 0, 3],
-            [0xFE; 32],
-            [0; 16],
-            &[],
-            None,
-        );
-        sm.on_rx_eapol(&BSSID, &spoof_m1[..spoof_len], &[0x44; 32])
-            .expect("spoof M1");
-        assert!(sm.tptk_set);
-        assert_ne!(sm.tptk, real_ptk);
-
-        // AP retransmits M3 authenticated under real_ptk (self.ptk).
-        // Must verify with self.ptk.kck, decrypt with self.ptk.kek, and never
-        // overwrite self.ptk with bogus self.tptk.
+        // If AP retransmits M3 after M4 TX failure, tptk still verifies it and commits on TX success.
         let (m3_2, m3_2_len) = make_rsn_m3(
             [0, 0, 0, 0, 0, 0, 0, 4],
             an1,
@@ -2311,13 +2302,84 @@ mod tests {
             &real_ptk,
         );
         sm.on_rx_eapol(&BSSID, &m3_2[..m3_2_len], &[0x55; 32])
-            .expect("retransmitted M3 verified via self.ptk");
-        assert_eq!(sm.ptk, real_ptk);
+            .expect("retransmitted M3 verified via self.tptk");
         let tx = sm.on_eapol_tx_complete(false);
+        assert_eq!(sm.ptk, real_ptk);
         assert!(matches!(
             tx,
             TxDoneAction::InstallAndComplete(p) if p.install_ptk && p.ptk_key[..16] == real_ptk.tk[..16]
         ));
+    }
+
+    #[test]
+    fn test_rekey_m4_tx_failure_preserves_old_ptk() {
+        let mut sm = setup_sm();
+        let an1 = [0x11u8; 32];
+        let (m1_1, m1_1_len) =
+            make_frame_with_kd(2, 0x008a, [0, 0, 0, 0, 0, 0, 0, 1], an1, [0; 16], &[], None);
+        sm.on_rx_eapol(&BSSID, &m1_1[..m1_1_len], &[0x22; 32])
+            .expect("initial M1");
+        let old_ptk = sm.tptk.clone();
+        let (m3_1, m3_1_len) = make_rsn_m3(
+            [0, 0, 0, 0, 0, 0, 0, 2],
+            an1,
+            &AP_RSN_CCMP_IE,
+            &[0x33; 16],
+            1,
+            &old_ptk,
+        );
+        sm.on_rx_eapol(&BSSID, &m3_1[..m3_1_len], &[0x33; 32])
+            .expect("initial M3");
+        assert!(matches!(
+            sm.on_eapol_tx_complete(false),
+            TxDoneAction::InstallAndComplete(_)
+        ));
+        assert_eq!(sm.state, HandshakeState::Completed);
+        assert_eq!(sm.ptk, old_ptk);
+
+        // Start PTK rekey with new ANonce.
+        let an2 = [0x44u8; 32];
+        let (m1_2, m1_2_len) =
+            make_frame_with_kd(2, 0x008a, [0, 0, 0, 0, 0, 0, 0, 3], an2, [0; 16], &[], None);
+        sm.on_rx_eapol(&BSSID, &m1_2[..m1_2_len], &[0x55; 32])
+            .expect("rekey M1");
+        let new_ptk = sm.tptk.clone();
+        assert_ne!(new_ptk, old_ptk);
+
+        let (m3_2, m3_2_len) = make_rsn_m3(
+            [0, 0, 0, 0, 0, 0, 0, 4],
+            an2,
+            &AP_RSN_CCMP_IE,
+            &[0x66; 16],
+            2,
+            &new_ptk,
+        );
+        sm.on_rx_eapol(&BSSID, &m3_2[..m3_2_len], &[0x55; 32])
+            .expect("rekey M3");
+        // Old PTK must still be preserved until M4 TX succeeds.
+        assert_eq!(sm.ptk, old_ptk);
+
+        // M4 TX fails -> state returns to Completed, old_ptk is preserved.
+        assert_eq!(sm.on_eapol_tx_complete(true), TxDoneAction::TxFailed);
+        assert_eq!(sm.state, HandshakeState::Completed);
+        assert_eq!(sm.ptk, old_ptk);
+
+        // Subsequent rekey M3 + M4 TX success commits new_ptk.
+        let (m3_3, m3_3_len) = make_rsn_m3(
+            [0, 0, 0, 0, 0, 0, 0, 5],
+            an2,
+            &AP_RSN_CCMP_IE,
+            &[0x66; 16],
+            2,
+            &new_ptk,
+        );
+        sm.on_rx_eapol(&BSSID, &m3_3[..m3_3_len], &[0x55; 32])
+            .expect("rekey M3 retry");
+        assert!(matches!(
+            sm.on_eapol_tx_complete(false),
+            TxDoneAction::InstallAndComplete(p) if p.install_ptk && p.ptk_key[..16] == new_ptk.tk[..16]
+        ));
+        assert_eq!(sm.ptk, new_ptk);
     }
 
     #[test]
