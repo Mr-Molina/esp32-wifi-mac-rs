@@ -697,10 +697,16 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
     }
 
     /// Initiates association to an access point with the given configuration.
+    ///
+    /// Returns `Err(DriverError::Sta(StaError::InvalidConfig))` if STA mode is
+    /// not active (for example, in AP-only mode).
     pub fn connect(&mut self, config: StaConnectConfig, now_ms: u64) -> Result<(), DriverError> {
         let tx = self.tx.get_mut();
         if !tx.initialized {
             return Err(DriverError::NotInitialized);
+        }
+        if !tx.sta_active {
+            return Err(DriverError::Sta(StaError::InvalidConfig));
         }
         tx.last_sta_error = None;
         self.diag.last_connected_rx_info = None;

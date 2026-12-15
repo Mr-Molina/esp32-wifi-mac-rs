@@ -199,10 +199,19 @@ impl Drop for Sms4Key {
     }
 }
 
-/// Computes a 16-byte SMS4 CBC-MAC over `aad` (padded to 16B) followed by `data` (padded to 16B).
+/// Computes a 16-byte SMS4 CBC-MAC over a 16-byte `(aad.len(), data.len())` header block,
+/// `aad` (padded to 16B), and `data` (padded to 16B).
 pub fn sms4_cbc_mac(mic_key: &[u8; 16], aad: &[u8], data: &[u8]) -> [u8; 16] {
     let key = Sms4Key::new(mic_key);
     let mut mac = [0u8; 16];
+
+    let mut len_blk = [0u8; 16];
+    len_blk[..8].copy_from_slice(&(aad.len() as u64).to_be_bytes());
+    len_blk[8..].copy_from_slice(&(data.len() as u64).to_be_bytes());
+    for i in 0..16 {
+        mac[i] ^= len_blk[i];
+    }
+    mac = key.encrypt_block(&mac);
 
     let mut feed_padded = |bytes: &[u8]| {
         let mut offset = 0;

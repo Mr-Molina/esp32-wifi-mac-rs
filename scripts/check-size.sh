@@ -146,7 +146,7 @@ for line in reloc_out.splitlines():
     rtype, raw_val = rm.group(1), rm.group(2)
     if rtype == "R_XTENSA_NONE":
         continue
-    target = re.split(r"[+-]", raw_val, maxsplit=1)[0]
+    target = re.sub(r"[+-](?:0x[0-9a-fA-F]+|\d+)$", "", raw_val)
 
     if any(bad in target for bad in FORBIDDEN_SUBSTRINGS):
         violations.append(f"[{cur_sec}] {rtype} -> {raw_val} (forbidden panic/bounds symbol)")

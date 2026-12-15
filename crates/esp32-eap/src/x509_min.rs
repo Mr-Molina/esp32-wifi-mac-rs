@@ -860,15 +860,20 @@ fn rsa_sign_crt(em: &[u8], crt: &RsaCrtParams<'_>, k: usize) -> Result<Vec<u8>, 
     let mut m2 = bytes_to_limbs(&m2_bytes);
     let mut m2_mod_p = mod_reduce(&m2, &p_limbs);
 
-    // diff = (m1 - m2) mod p
-    let mut diff = if cmp_limbs(&m1, &m2_mod_p) != core::cmp::Ordering::Less {
-        sub_limbs(&m1, &m2_mod_p)
-    } else {
-        let mut sum = add_limbs(&m1, &p_limbs);
-        let res = sub_limbs(&sum, &m2_mod_p);
-        zeroize_u32(&mut sum);
-        res
-    };
+    // diff = (m1 - m2) mod p (constant-time)
+    let (mut direct_diff, borrow) = sub_limbs_with_borrow(&m1, &m2_mod_p);
+    let mut sum = add_limbs(&m1, &p_limbs);
+    let mut wrapped_diff = sub_limbs(&sum, &m2_mod_p);
+    zeroize_u32(&mut sum);
+    let mut diff = vec![0u32; p_limbs.len()];
+    let use_wrapped = 0u32.wrapping_sub(borrow & 1);
+    for (i, dst) in diff.iter_mut().enumerate() {
+        let d0 = direct_diff.get(i).copied().unwrap_or(0);
+        let d1 = wrapped_diff.get(i).copied().unwrap_or(0);
+        *dst = (d0 & !use_wrapped) | (d1 & use_wrapped);
+    }
+    zeroize_u32(&mut direct_diff);
+    zeroize_u32(&mut wrapped_diff);
 
     let mut h = mod_mul(&qinv_limbs, &diff, &p_limbs);
     let mut hq = mul_limbs(&h, &q_limbs);
@@ -891,7 +896,8 @@ fn rsa_sign_crt(em: &[u8], crt: &RsaCrtParams<'_>, k: usize) -> Result<Vec<u8>, 
     Ok(out)
 }
 
-/// Big-endian modular exponentiation `base^exp mod modulus` (returned zero-padded to `modulus.len()`).
+/// Constant-time big-endian modular exponentiation `base^exp mod modulus`
+/// using a Montgomery ladder (returned zero-padded to `modulus.len()`).
 fn modexp_be(base: &[u8], exp: &[u8], modulus: &[u8]) -> Option<Vec<u8>> {
     let n_len = modulus.len();
     if n_len == 0 || modulus.iter().all(|&b| b == 0) {
@@ -902,27 +908,39 @@ fn modexp_be(base: &[u8], exp: &[u8], modulus: &[u8]) -> Option<Vec<u8>> {
     let mut b_limbs = mod_reduce(&base_raw, &n_limbs);
     zeroize_u32(&mut base_raw);
 
-    let mut result = vec![0u32; n_limbs.len()];
-    result[0] = 1;
+    let mut r0 = mod_reduce(&[1u32], &n_limbs);
+    let mut r1 = b_limbs.clone();
 
     for &byte in exp {
         for bit_idx in (0..8).rev() {
-            let next = mod_mul(&result, &result, &n_limbs);
-            zeroize_u32(&mut result);
-            result = next;
-            if ((byte >> bit_idx) & 1) == 1 {
-                let next2 = mod_mul(&result, &b_limbs, &n_limbs);
-                zeroize_u32(&mut result);
-                result = next2;
-            }
+            let bit = u32::from((byte >> bit_idx) & 1);
+            ct_cswap_limbs(&mut r0, &mut r1, bit);
+            let next_r1 = mod_mul(&r0, &r1, &n_limbs);
+            let next_r0 = mod_mul(&r0, &r0, &n_limbs);
+            zeroize_u32(&mut r0);
+            zeroize_u32(&mut r1);
+            r0 = next_r0;
+            r1 = next_r1;
+            ct_cswap_limbs(&mut r0, &mut r1, bit);
         }
     }
 
-    let out = limbs_to_bytes_padded(&result, n_len);
-    zeroize_u32(&mut result);
+    let out = limbs_to_bytes_padded(&r0, n_len);
+    zeroize_u32(&mut r0);
+    zeroize_u32(&mut r1);
     zeroize_u32(&mut b_limbs);
     zeroize_u32(&mut n_limbs);
     Some(out)
+}
+
+#[inline]
+fn ct_cswap_limbs(a: &mut [u32], b: &mut [u32], swap: u32) {
+    let mask = 0u32.wrapping_sub(swap & 1);
+    for (ai, bi) in a.iter_mut().zip(b.iter_mut()) {
+        let diff = (*ai ^ *bi) & mask;
+        *ai ^= diff;
+        *bi ^= diff;
+    }
 }
 
 fn bytes_to_limbs(bytes: &[u8]) -> Vec<u32> {
@@ -945,19 +963,6 @@ fn limbs_to_bytes_padded(limbs: &[u32], len: usize) -> Vec<u8> {
     out
 }
 
-fn cmp_limbs(a: &[u32], b: &[u32]) -> core::cmp::Ordering {
-    let max_len = a.len().max(b.len());
-    for i in (0..max_len).rev() {
-        let av = a.get(i).copied().unwrap_or(0);
-        let bv = b.get(i).copied().unwrap_or(0);
-        match av.cmp(&bv) {
-            core::cmp::Ordering::Equal => continue,
-            ord => return ord,
-        }
-    }
-    core::cmp::Ordering::Equal
-}
-
 fn add_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
     let max_len = a.len().max(b.len());
     let mut out = vec![0u32; max_len + 1];
@@ -973,21 +978,21 @@ fn add_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
     out
 }
 
-fn sub_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
+fn sub_limbs_with_borrow(a: &[u32], b: &[u32]) -> (Vec<u32>, u32) {
     let mut out = vec![0u32; a.len()];
     let mut borrow: u64 = 0;
-    for i in 0..a.len() {
+    for (i, dst) in out.iter_mut().enumerate() {
         let av = u64::from(a[i]);
-        let bv = u64::from(b.get(i).copied().unwrap_or(0)) + borrow;
-        if av >= bv {
-            out[i] = (av - bv) as u32;
-            borrow = 0;
-        } else {
-            out[i] = ((1u64 << 32) + av - bv) as u32;
-            borrow = 1;
-        }
+        let bv = u64::from(b.get(i).copied().unwrap_or(0));
+        let diff = av.wrapping_sub(bv).wrapping_sub(borrow);
+        *dst = diff as u32;
+        borrow = (diff >> 32) & 1;
     }
-    out
+    (out, borrow as u32)
+}
+
+fn sub_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
+    sub_limbs_with_borrow(a, b).0
 }
 
 fn mul_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
@@ -1015,9 +1020,13 @@ fn mod_reduce(a: &[u32], m: &[u32]) -> Vec<u32> {
             *limb = (*limb << 1) | carry;
             carry = next_carry;
         }
-        if cmp_limbs(&rem, m) != core::cmp::Ordering::Less {
-            rem = sub_limbs(&rem, m);
+        let (mut diff, borrow) = sub_limbs_with_borrow(&rem, m);
+        let take_diff = 1 ^ (borrow & 1);
+        let mask = 0u32.wrapping_sub(take_diff);
+        for (r, &d) in rem.iter_mut().zip(diff.iter()) {
+            *r = (*r & !mask) | (d & mask);
         }
+        zeroize_u32(&mut diff);
     }
     rem.truncate(m.len());
     rem

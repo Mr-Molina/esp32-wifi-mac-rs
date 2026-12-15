@@ -3,3 +3,5 @@
 .DS_Store
 Thumbs.db
 /.cache
+.agents/security_audit_state.json
+.agents/.manifest_hash

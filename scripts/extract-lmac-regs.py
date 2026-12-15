@@ -53,9 +53,12 @@ def find_objdump(archive: Path) -> str:
 
 
 def disassemble(objdump: str, archive: Path) -> str:
+    if not archive.is_file():
+        raise FileNotFoundError(f"Archive not found: {archive}")
     env = os.environ.copy()
     objdump_dir = str(Path(objdump).parent)
-    env["PATH"] = f"{objdump_dir}:{env.get('PATH', '')}"
+    existing_path = env.get("PATH", "")
+    env["PATH"] = f"{objdump_dir}{os.pathsep}{existing_path}" if existing_path else objdump_dir
     return subprocess.check_output([objdump, "-d", str(archive)], text=True, env=env)
 
 
@@ -248,8 +251,19 @@ def main() -> int:
     if not args.archive:
         parser.error("--archive is required unless --self-test is specified")
 
-    objdump = find_objdump(args.archive)
-    disasm = disassemble(objdump, args.archive)
+    if not args.archive.is_file():
+        print(f"ERROR: archive file not found: {args.archive}", file=sys.stderr)
+        return 1
+
+    try:
+        objdump = find_objdump(args.archive)
+        disasm = disassemble(objdump, args.archive)
+    except FileNotFoundError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    except subprocess.CalledProcessError as exc:
+        print(f"ERROR: objdump failed with exit code {exc.returncode}: {exc}", file=sys.stderr)
+        return exc.returncode or 1
     extracted = extract_from_disassembly(disasm, symbol_filter=args.symbol)
     payload = json.dumps(
         {

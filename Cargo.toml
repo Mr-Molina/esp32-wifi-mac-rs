@@ -31,10 +31,15 @@ esp-wifi-sys-esp32s3 = { path = "crates/esp-wifi-sys-esp32s3-seam" }
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-debug = 2
+debug = 0
+panic = "abort"
 overflow-checks = true
 debug-assertions = false
 incremental = false
+
+[profile.release-debug]
+inherits = "release"
+debug = 2
 
 [profile.dev]
 opt-level = "s"

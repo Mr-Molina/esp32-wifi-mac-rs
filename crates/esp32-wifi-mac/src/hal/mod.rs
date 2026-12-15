@@ -111,13 +111,18 @@ pub(crate) fn riscv_read_cycle_us(systimer_base: u32, ticks_per_us: u32) -> u64 
     const UNIT0_VALUE_VALID_BIT: u32 = 1 << 29;
     const MAX_SYSTIMER_SYNC_POLLS: u32 = 128;
 
+    // Validate against known 4-byte aligned ESP32-C2/C3/C6 SYSTIMER base addresses.
+    if !matches!(systimer_base, 0x6002_3000 | 0x6000_A000) || (systimer_base & 0x3) != 0 {
+        return 0;
+    }
+
     let op_reg = systimer_base.wrapping_add(UNIT0_OP_OFFSET) as *mut u32;
     let hi_reg = systimer_base.wrapping_add(UNIT0_VALUE_HI_OFFSET) as *const u32;
     let lo_reg = systimer_base.wrapping_add(UNIT0_VALUE_LO_OFFSET) as *const u32;
 
     // JUSTIFICATION: Triggering `UNIT0_UPDATE` latches a coherent 52-bit
     // snapshot into `UNIT0_VALUE_HI`/`UNIT0_VALUE_LO` on ESP32-C2/C3/C6.
-    // SAFETY: `systimer_base` is a verified 4-byte aligned chip SYSTIMER base.
+    // SAFETY: `systimer_base` is validated above against known 4-byte aligned chip SYSTIMER bases.
     unsafe {
         core::ptr::write_volatile(op_reg, UNIT0_UPDATE_BIT);
         let mut polls = 0u32;

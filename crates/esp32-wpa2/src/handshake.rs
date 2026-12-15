@@ -8,9 +8,9 @@ use crate::crypto::hash::{
 use crate::ie::{
     gen_wpa_ie, parse_key_data_kdes, parse_wpa_or_rsn_ie, ParsedKeyData, WPA_CIPHER_AES_128_CMAC,
     WPA_CIPHER_AES_GMAC_128, WPA_CIPHER_AES_GMAC_256, WPA_CIPHER_CCMP, WPA_CIPHER_TKIP,
-    WPA_KEY_MGMT_FT_PSK, WPA_KEY_MGMT_FT_SAE, WPA_KEY_MGMT_IEEE8021X_SHA256,
-    WPA_KEY_MGMT_IEEE8021X_SUITE_B_192, WPA_KEY_MGMT_OWE, WPA_KEY_MGMT_PSK_SHA256,
-    WPA_KEY_MGMT_SAE, WPA_KEY_MGMT_SAE_PK, WPA_PROTO_RSN, WPA_PROTO_WPA,
+    WPA_KEY_MGMT_FT_PSK, WPA_KEY_MGMT_FT_SAE, WPA_KEY_MGMT_IEEE8021X,
+    WPA_KEY_MGMT_IEEE8021X_SHA256, WPA_KEY_MGMT_IEEE8021X_SUITE_B_192, WPA_KEY_MGMT_OWE,
+    WPA_KEY_MGMT_PSK_SHA256, WPA_KEY_MGMT_SAE, WPA_KEY_MGMT_SAE_PK, WPA_PROTO_RSN, WPA_PROTO_WPA,
 };
 use crate::kdf::{pbkdf2_hmac_sha1, wpa_pmk_to_ptk, Ptk};
 
@@ -606,7 +606,14 @@ impl WpaStaStateMachine {
         )
         .map_err(|_| HandshakeError::BadParam)?;
 
-        if pmk.is_none() && !self.has_pmk {
+        let allows_deferred_pmk = matches!(
+            key_mgmt,
+            WPA_KEY_MGMT_OWE
+                | WPA_KEY_MGMT_IEEE8021X
+                | WPA_KEY_MGMT_IEEE8021X_SHA256
+                | WPA_KEY_MGMT_IEEE8021X_SUITE_B_192
+        );
+        if pmk.is_none() && !self.has_pmk && !allows_deferred_pmk {
             return Err(HandshakeError::BadParam);
         }
 
@@ -615,6 +622,8 @@ impl WpaStaStateMachine {
         if let Some(new_pmk) = pmk {
             self.pmk = *new_pmk;
             self.has_pmk = true;
+        } else if allows_deferred_pmk {
+            self.clear_pmk();
         }
         self.ap_ie.fill(0);
         self.ap_ie[..ap_ie_bytes.len()].copy_from_slice(ap_ie_bytes);

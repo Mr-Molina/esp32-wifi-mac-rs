@@ -795,26 +795,28 @@ fn isr_mmio_barrier() {
 #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
 #[link_section = ".iram1.text"]
 fn reload_rx_dma_iram(_bus: &mut dyn WifiMmioBus, ring: &WifiRxRing<8, 1600>) -> bool {
-    let r = isr_mmio_read(regs::RX_CTRL_REG);
-    isr_mmio_write(regs::RX_CTRL_REG, r | regs::RX_CTRL_BIT_RELOAD);
-    isr_mmio_barrier();
-    let mut reloaded = false;
-    for _ in 0..ISR_MAX_RX_RELOAD_POLLS {
-        if (isr_mmio_read(regs::RX_CTRL_REG) & regs::RX_CTRL_BIT_RELOAD) == 0 {
-            reloaded = true;
-            break;
+    crate::phy_bridge::with_mmio_rmw_lock(|| {
+        let r = isr_mmio_read(regs::RX_CTRL_REG);
+        isr_mmio_write(regs::RX_CTRL_REG, r | regs::RX_CTRL_BIT_RELOAD);
+        isr_mmio_barrier();
+        let mut reloaded = false;
+        for _ in 0..ISR_MAX_RX_RELOAD_POLLS {
+            if (isr_mmio_read(regs::RX_CTRL_REG) & regs::RX_CTRL_BIT_RELOAD) == 0 {
+                reloaded = true;
+                break;
+            }
+            core::hint::spin_loop();
         }
-        core::hint::spin_loop();
-    }
-    if isr_mmio_read(regs::RX_NEXT_DSCR_REG) == 0x3FF0_0000 {
-        let last = isr_mmio_read(regs::RX_LAST_DSCR_REG);
-        if let Some(restart) = ring.restart_addr_after_last_dscr(last) {
-            isr_mmio_barrier();
-            isr_mmio_write(regs::RX_BASE_DSCR_REG, restart);
-            isr_mmio_barrier();
+        if isr_mmio_read(regs::RX_NEXT_DSCR_REG) == 0x3FF0_0000 {
+            let last = isr_mmio_read(regs::RX_LAST_DSCR_REG);
+            if let Some(restart) = ring.restart_addr_after_last_dscr(last) {
+                isr_mmio_barrier();
+                isr_mmio_write(regs::RX_BASE_DSCR_REG, restart);
+                isr_mmio_barrier();
+            }
         }
-    }
-    reloaded
+        reloaded
+    })
 }
 
 /// Reloads the hardware RX DMA descriptor pointer via `bus` on non-ESP32 or host targets.
@@ -827,26 +829,28 @@ fn reload_rx_dma_iram(_bus: &mut dyn WifiMmioBus, ring: &WifiRxRing<8, 1600>) ->
 #[cfg(not(all(target_arch = "xtensa", feature = "esp32")))]
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 fn reload_rx_dma_iram(bus: &mut dyn WifiMmioBus, ring: &WifiRxRing<8, 1600>) -> bool {
-    let r = bus.read_reg(regs::RX_CTRL_REG);
-    bus.write_reg(regs::RX_CTRL_REG, r | regs::RX_CTRL_BIT_RELOAD);
-    bus.mem_barrier();
-    let mut reloaded = false;
-    for _ in 0..ISR_MAX_RX_RELOAD_POLLS {
-        if (bus.read_reg(regs::RX_CTRL_REG) & regs::RX_CTRL_BIT_RELOAD) == 0 {
-            reloaded = true;
-            break;
+    crate::phy_bridge::with_mmio_rmw_lock(|| {
+        let r = bus.read_reg(regs::RX_CTRL_REG);
+        bus.write_reg(regs::RX_CTRL_REG, r | regs::RX_CTRL_BIT_RELOAD);
+        bus.mem_barrier();
+        let mut reloaded = false;
+        for _ in 0..ISR_MAX_RX_RELOAD_POLLS {
+            if (bus.read_reg(regs::RX_CTRL_REG) & regs::RX_CTRL_BIT_RELOAD) == 0 {
+                reloaded = true;
+                break;
+            }
+            core::hint::spin_loop();
         }
-        core::hint::spin_loop();
-    }
-    if bus.read_reg(regs::RX_NEXT_DSCR_REG) == 0x3FF0_0000 {
-        let last = bus.read_reg(regs::RX_LAST_DSCR_REG);
-        if let Some(restart) = ring.restart_addr_after_last_dscr(last) {
-            bus.mem_barrier();
-            bus.write_reg(regs::RX_BASE_DSCR_REG, restart);
-            bus.mem_barrier();
+        if bus.read_reg(regs::RX_NEXT_DSCR_REG) == 0x3FF0_0000 {
+            let last = bus.read_reg(regs::RX_LAST_DSCR_REG);
+            if let Some(restart) = ring.restart_addr_after_last_dscr(last) {
+                bus.mem_barrier();
+                bus.write_reg(regs::RX_BASE_DSCR_REG, restart);
+                bus.mem_barrier();
+            }
         }
-    }
-    reloaded
+        reloaded
+    })
 }
 
 /// Copies `len` bytes from `src` to `dst` without invoking `memcpy` or panic paths.

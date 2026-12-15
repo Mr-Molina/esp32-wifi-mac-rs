@@ -5,7 +5,7 @@ edition = "2021"
 links = "esp_wifi_sys_esp32"
 publish = false
 license = "MIT OR Apache-2.0"
-description = "Seam crate patching esp-wifi-sys-esp32 0.3.0 with pure-Rust RF/clock/NVS/printf replacements linking only libphy"
+description = "Seam crate patching esp-wifi-sys-esp32 0.3.0 with pure-Rust RF/clock/NVS/printf replacements linking libphy and optional libcoexist/BTDM static archives"
 build = "build.rs"
 
 [lib]
@@ -22,10 +22,13 @@ btdm = ["libcoexist", "esp32-rf-clock/external-rtc"]
 defmt = ["dep:defmt"]
 log = ["dep:log"]
 
+# DEVIATION R8-9: Optional `libcoexist`, `btdm`, `defmt`, and `log` features gate
+# binary archive linkage and logging backends; CI feature-matrix checks cover all
+# four combinations while keeping `default-features = false` on dependencies.
 [dependencies]
-defmt = { version = "1.0.1", optional = true }
-esp32-rf-clock = { path = "../esp32-rf-clock" }
-log = { version = "0.4.25", optional = true }
+defmt = { version = "1.0.1", default-features = false, optional = true }
+esp32-rf-clock = { path = "../esp32-rf-clock", default-features = false }
+log = { version = "0.4.25", default-features = false, optional = true }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -962,6 +962,10 @@ impl TlsSession {
                 self.state = HsState::WaitServerHelloDone;
             }
             (TlsRole::Client, HsState::WaitServerHelloDone, HS_CERTIFICATE_REQUEST) => {
+                if self.client_cert_requested {
+                    return Err(EapError::TlsHandshakeFailed);
+                }
+                validate_certificate_request_body(body)?;
                 self.client_cert_requested = true;
                 self.transcript.extend_from_slice(full_msg);
             }
@@ -1390,6 +1394,59 @@ fn parse_certificate_list(body: &[u8]) -> Result<Vec<&[u8]>, EapError> {
     Ok(certs)
 }
 
+fn validate_certificate_request_body(body: &[u8]) -> Result<(), EapError> {
+    // TLS 1.2 CertificateRequest (RFC 5246 §7.4.4):
+    //   certificate_types<1..2^8-1>
+    //   supported_signature_algorithms<2..2^16-2>
+    //   certificate_authorities<0..2^16-1> (omitted in minimal loopback)
+    if body.len() < 4 {
+        return Err(EapError::TlsHandshakeFailed);
+    }
+    let cert_types_len = usize::from(body[0]);
+    if cert_types_len == 0 {
+        return Err(EapError::TlsHandshakeFailed);
+    }
+    let mut off = 1usize
+        .checked_add(cert_types_len)
+        .ok_or(EapError::TlsHandshakeFailed)?;
+    if off + 2 > body.len() {
+        return Err(EapError::TlsHandshakeFailed);
+    }
+    let sig_algs_len = usize::from(u16::from_be_bytes([body[off], body[off + 1]]));
+    if (sig_algs_len & 1) != 0 {
+        return Err(EapError::TlsHandshakeFailed);
+    }
+    off = off
+        .checked_add(2 + sig_algs_len)
+        .ok_or(EapError::TlsHandshakeFailed)?;
+    if off > body.len() {
+        return Err(EapError::TlsHandshakeFailed);
+    }
+    if off == body.len() {
+        return Ok(());
+    }
+    if off + 2 > body.len() {
+        return Err(EapError::TlsHandshakeFailed);
+    }
+    let ca_len = usize::from(u16::from_be_bytes([body[off], body[off + 1]]));
+    off += 2;
+    if off.checked_add(ca_len) != Some(body.len()) {
+        return Err(EapError::TlsHandshakeFailed);
+    }
+    let mut ca_cur = &body[off..];
+    while !ca_cur.is_empty() {
+        if ca_cur.len() < 2 {
+            return Err(EapError::TlsHandshakeFailed);
+        }
+        let dn_len = usize::from(u16::from_be_bytes([ca_cur[0], ca_cur[1]]));
+        if dn_len == 0 || 2 + dn_len > ca_cur.len() {
+            return Err(EapError::TlsHandshakeFailed);
+        }
+        ca_cur = &ca_cur[2 + dn_len..];
+    }
+    Ok(())
+}
+
 fn wrap_handshake(hs_type: u8, body: &[u8]) -> Result<Vec<u8>, EapError> {
     let len = body.len();
     if len > MAX_TLS_HANDSHAKE_LEN {
@@ -1681,5 +1738,40 @@ mod tests {
         let sess_dbg = format!("{sess:?}");
         assert!(cfg_dbg.contains("[REDACTED]"));
         assert!(sess_dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn rejects_duplicate_and_malformed_certificate_request() {
+        let cfg = TlsConfig::new(test_seed(15));
+        let mut cli = TlsSession::new(TlsRole::Client, &cfg);
+        cli.state = HsState::WaitServerHelloDone;
+
+        // Malformed bodies must be rejected without setting client_cert_requested.
+        for bad in [
+            &[][..],
+            &[0, 0, 0, 0],
+            &[1, 1, 0, 1],
+            &[1, 1, 0, 2, 0x04],
+            &[1, 1, 0, 0, 0x00, 0x05],
+        ] {
+            let rec = build_tls_record(
+                CONTENT_HANDSHAKE,
+                &wrap_handshake(HS_CERTIFICATE_REQUEST, bad).expect("wrap"),
+            );
+            assert_eq!(cli.feed_incoming(&rec), Err(EapError::TlsHandshakeFailed));
+            assert!(!cli.client_cert_requested);
+        }
+
+        // Valid CertificateRequest is accepted once, and a duplicate is rejected.
+        let valid_rec = build_tls_record(
+            CONTENT_HANDSHAKE,
+            &wrap_handshake(HS_CERTIFICATE_REQUEST, &[1, 1, 0, 2, 0x04, 0x01, 0, 0]).expect("wrap"),
+        );
+        assert_eq!(cli.feed_incoming(&valid_rec), Ok(()));
+        assert!(cli.client_cert_requested);
+        assert_eq!(
+            cli.feed_incoming(&valid_rec),
+            Err(EapError::TlsHandshakeFailed)
+        );
     }
 }

@@ -27,6 +27,8 @@ cleanup_tmp() {
   lock_dir=""
 }
 trap cleanup_tmp EXIT
+trap 'cleanup_tmp; exit 130' INT
+trap 'cleanup_tmp; exit 143' TERM
 
 fetch_one() {
   local name="$1"

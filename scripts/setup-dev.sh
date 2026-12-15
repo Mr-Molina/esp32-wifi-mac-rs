@@ -33,6 +33,7 @@ export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 if ! command -v rustup >/dev/null 2>&1; then
   log "installing rustup"
   # Download to a temp file and verify pinned SHA-256 before executing.
+  trap 'rm -f "${rustup_tmp:-}"' EXIT
   rustup_tmp="$(mktemp)"
   curl --proto '=https' --tlsv1.2 -sSf -o "${rustup_tmp}" https://static.rust-lang.org/rustup/rustup-init.sh
   actual_sha256="$(sha256sum "${rustup_tmp}" | cut -d' ' -f1)"

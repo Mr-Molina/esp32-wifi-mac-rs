@@ -2332,18 +2332,11 @@ impl StaMacCore {
                 false
             }
         };
-        let selected_akm = if (self.config.auth_threshold == StaAuthThreshold::Enterprise
-            || eap_enabled)
-            && (ap_akms & WPA_KEY_MGMT_IEEE8021X_SUITE_B_192) != 0
-        {
+        let selected_akm = if eap_enabled && (ap_akms & WPA_KEY_MGMT_IEEE8021X_SUITE_B_192) != 0 {
             WPA_KEY_MGMT_IEEE8021X_SUITE_B_192
-        } else if (self.config.auth_threshold == StaAuthThreshold::Enterprise || eap_enabled)
-            && (ap_akms & WPA_KEY_MGMT_IEEE8021X_SHA256) != 0
-        {
+        } else if eap_enabled && (ap_akms & WPA_KEY_MGMT_IEEE8021X_SHA256) != 0 {
             WPA_KEY_MGMT_IEEE8021X_SHA256
-        } else if (self.config.auth_threshold == StaAuthThreshold::Enterprise || eap_enabled)
-            && (ap_akms & WPA_KEY_MGMT_IEEE8021X) != 0
-        {
+        } else if eap_enabled && (ap_akms & WPA_KEY_MGMT_IEEE8021X) != 0 {
             WPA_KEY_MGMT_IEEE8021X
         } else if self.config.passphrase_len == 0 && (ap_akms & WPA_KEY_MGMT_OWE) != 0 {
             WPA_KEY_MGMT_OWE
@@ -2489,12 +2482,10 @@ impl StaMacCore {
                     return Err(StaError::InvalidConfig);
                 }
             };
-            let mut tmp_pmk = [0u8; 32];
-            tmp_pmk[0] = 1;
             let connect_res = self.wpa.start_connect_with_pmk(
                 self.sta_mac,
                 candidate.bssid,
-                Some(&tmp_pmk),
+                None,
                 &candidate.ap_ie[..candidate.ap_ie_len],
                 candidate.proto,
                 WPA_CIPHER_CCMP,
@@ -2503,7 +2494,6 @@ impl StaMacCore {
                 mgmt_group_supp,
                 rsn_caps,
             );
-            volatile_zeroize(&mut tmp_pmk);
             let (mut ie, mut ie_len) = connect_res.map_err(StaError::Handshake)?;
             let dh_len = build_owe_dh_ie(SAE_GROUP_P256, owe.public_key_x(), &mut ie[ie_len..])
                 .map_err(|_| StaError::InvalidConfig)?;
@@ -2523,12 +2513,10 @@ impl StaMacCore {
                     eap.reset();
                 }
             }
-            let mut tmp_pmk = [0u8; 32];
-            tmp_pmk[0] = 1;
             let connect_res = self.wpa.start_connect_with_pmk(
                 self.sta_mac,
                 candidate.bssid,
-                Some(&tmp_pmk),
+                None,
                 &candidate.ap_ie[..candidate.ap_ie_len],
                 candidate.proto,
                 WPA_CIPHER_CCMP,
@@ -2537,7 +2525,6 @@ impl StaMacCore {
                 mgmt_group_supp,
                 rsn_caps,
             );
-            volatile_zeroize(&mut tmp_pmk);
             match connect_res {
                 Ok(res) => res,
                 Err(e) => {
@@ -4018,9 +4005,17 @@ impl StaMacCore {
                 };
                 // EAPOL-Key (type 3) only starts once MSK is derived; route type 0 (EAP-Packet) to EapClient.
                 if eapol_payload.get(1).copied() == Some(0) {
-                    let resp_opt = eap
-                        .handle_eapol(eapol_payload)
-                        .map_err(|_| StaError::InvalidConfig)?;
+                    let resp_opt = match eap.handle_eapol(eapol_payload) {
+                        Ok(r) => r,
+                        Err(_) => {
+                            if from_scratch {
+                                volatile_zeroize(&mut self.tx_buf[..eapol_start + eapol_len]);
+                            }
+                            self.wpa.clear_pmk();
+                            let _ = self.handle_disconnection(now_ms, sink);
+                            return Err(StaError::InvalidConfig);
+                        }
+                    };
                     if let Some(msk) = eap.msk() {
                         let mut pmk = [0u8; 32];
                         pmk.copy_from_slice(&msk[..32]);

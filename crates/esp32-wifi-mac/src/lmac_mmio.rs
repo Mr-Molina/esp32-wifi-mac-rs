@@ -1651,6 +1651,10 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
     /// Deinitializes Wi-Fi MAC cleanly: masks and clears interrupts, halts RX
     /// DMA and aborts pending TX triggers, drains active TX/RX DMA while clocks
     /// remain active, disables the transceiver, and gates MAC clocks last.
+    ///
+    /// Callers MUST mask the Wi-Fi MAC hardware interrupt (and ensure any
+    /// in-flight ISR invocation on any core has completed) before calling
+    /// `deinit_mac`.
     pub fn deinit_mac(&mut self) {
         // 1. Mask primary/secondary interrupts and clear pending latches.
         self.bus.write_reg(C::REG_MAP.int_enable, 0);

@@ -10,8 +10,10 @@ use crate::crypto::hash::{
     ct_eq, hmac_sha1_vector, hmac_sha256_vector, sha256_vector, zeroize_bytes,
 };
 use crate::ie::{
-    parse_rsn_ie, WPA_CIPHER_CCMP, WPA_KEY_MGMT_FT_SAE, WPA_KEY_MGMT_SAE, WPA_KEY_MGMT_SAE_PK,
+    parse_rsn_ie, WPA_KEY_MGMT_FT_SAE, WPA_KEY_MGMT_SAE, WPA_KEY_MGMT_SAE_PK,
 };
+#[cfg(test)]
+use crate::ie::WPA_CIPHER_CCMP;
 
 /// ESP32 hardware TRNG data register address (`RNG_DATA_REG`).
 pub const RNG_DATA_REG: usize = 0x3FF7_5144;
@@ -330,13 +332,13 @@ pub fn validate_msg2_rsn_ie(
     if parsed.key_mgmt != expected_akm {
         return Err(AuthRejectReason::RsnDowngrade);
     }
-    if (parsed.pairwise_cipher & expected_pairwise) == 0 {
+    if (parsed.pairwise_cipher & expected_pairwise) == 0
+        || (parsed.pairwise_cipher & !expected_pairwise) != 0
+        || parsed.pairwise_cipher.count_ones() != 1
+    {
         return Err(AuthRejectReason::RsnDowngrade);
     }
     if parsed.group_cipher != expected_group {
-        return Err(AuthRejectReason::RsnDowngrade);
-    }
-    if expected_pairwise == WPA_CIPHER_CCMP && parsed.pairwise_cipher != WPA_CIPHER_CCMP {
         return Err(AuthRejectReason::RsnDowngrade);
     }
     let mfpc = (parsed.capabilities & RSN_CAP_MFPC) != 0;

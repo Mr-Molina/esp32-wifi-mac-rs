@@ -65,6 +65,7 @@ pub fn encode_avp(code: u32, vendor_id: Option<u32>, data: &[u8]) -> Result<Vec<
 #[derive(Debug, Clone, Copy)]
 pub struct Avp<'a> {
     pub code: u32,
+    pub flags: u8,
     pub vendor_id: Option<u32>,
     pub data: &'a [u8],
 }
@@ -92,12 +93,13 @@ pub fn parse_avps(mut buf: &[u8]) -> Result<Vec<Avp<'_>>, EapError> {
         let data = &buf[hdr_len..len];
         out.push(Avp {
             code,
+            flags,
             vendor_id,
             data,
         });
         let padded = len.checked_add(3).ok_or(EapError::MalformedPacket)? & !3;
         if buf.len() < padded {
-            break;
+            return Err(EapError::MalformedPacket);
         }
         buf = &buf[padded..];
     }
@@ -242,6 +244,7 @@ impl EapTtlsClient {
             .as_ref()
             .ok_or(EapError::AuthenticationFailed)?;
 
+        let mut authenticated = false;
         for avp in avps {
             if avp.vendor_id == Some(VENDOR_MICROSOFT) && avp.code == AVP_MS_CHAP2_SUCCESS {
                 // RFC 2548 / RFC 5281 Section 11.4: Ident (1 byte) || "S=<40 uppercase hex>" (42 bytes)
@@ -258,11 +261,17 @@ impl EapTtlsClient {
                 ) {
                     return Err(EapError::AuthenticationFailed);
                 }
-                self.phase2_authenticated = true;
-                return Ok(());
+                authenticated = true;
+            } else if (avp.flags & AVP_FLAG_MANDATORY) != 0 {
+                return Err(EapError::MalformedPacket);
             }
         }
-        Err(EapError::AuthenticationFailed)
+        if authenticated {
+            self.phase2_authenticated = true;
+            Ok(())
+        } else {
+            Err(EapError::AuthenticationFailed)
+        }
     }
 
     fn build_phase2_avps(&mut self) -> Result<Vec<u8>, EapError> {
@@ -594,7 +603,15 @@ impl EapTtlsServer {
                         zeroize_bytes(&mut expected_nt);
                     }
                 }
-                _ => {}
+                _ => {
+                    if (avp.flags & AVP_FLAG_MANDATORY) != 0 {
+                        zeroize_vec(&mut ttls_ch);
+                        if let Some(ref mut avp_bytes) = ms_success_avp {
+                            zeroize_vec(avp_bytes);
+                        }
+                        return Err(EapError::MalformedPacket);
+                    }
+                }
             }
         }
 

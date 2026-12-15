@@ -876,6 +876,7 @@ pub struct WpsRegistrar {
     e_hash2: [u8; 32],
     last_tx: [u8; 512],
     last_tx_len: usize,
+    iv_counter: u64,
     state: RegistrarState,
 }
 
@@ -945,8 +946,22 @@ impl WpsRegistrar {
             e_hash2: [0u8; 32],
             last_tx: [0u8; 512],
             last_tx_len: 0,
+            iv_counter: 0,
             state: RegistrarState::Init,
         })
+    }
+
+    fn next_cbc_iv(&mut self, label: &[u8]) -> [u8; 16] {
+        self.iv_counter = self.iv_counter.wrapping_add(1);
+        let ctr = self.iv_counter.to_be_bytes();
+        let mut h = hmac_sha256_vector(
+            &self.priv_key,
+            &[label, &ctr, &self.e_nonce, &self.r_nonce, &self.auth_key],
+        );
+        let mut iv = [0u8; 16];
+        iv.copy_from_slice(&h[..16]);
+        zeroize_bytes(&mut h);
+        iv
     }
 
     pub fn handle_message(&mut self, msg: &[u8], out: &mut [u8]) -> Result<usize, WpsError> {
@@ -1050,12 +1065,14 @@ impl WpsRegistrar {
         let mut inner = [0u8; 64];
         let mut ioff = 0;
         let mut enc_out = [0u8; 128];
+        let mut iv = self.next_cbc_iv(b"wps_m4_iv");
         let enc_res = (|| -> Result<usize, WpsError> {
             put_tlv(&mut inner, &mut ioff, ATTR_R_SNONCE1, &self.r_s1)?;
             let kwa = compute_wps_auth(&self.auth_key, &[], &inner[..ioff]);
             put_tlv(&mut inner, &mut ioff, ATTR_KEY_WRAP_AUTH, &kwa)?;
-            aes_cbc_encrypt_pkcs7(&self.kwk, &self.r_nonce, &inner[..ioff], &mut enc_out)
+            aes_cbc_encrypt_pkcs7(&self.kwk, &iv, &inner[..ioff], &mut enc_out)
         })();
+        zeroize_bytes(&mut iv);
         zeroize_bytes(&mut inner);
         let elen = enc_res?;
 
@@ -1097,12 +1114,14 @@ impl WpsRegistrar {
         let mut inner = [0u8; 64];
         let mut ioff = 0;
         let mut enc_out = [0u8; 128];
+        let mut iv = self.next_cbc_iv(b"wps_m6_iv");
         let enc_res = (|| -> Result<usize, WpsError> {
             put_tlv(&mut inner, &mut ioff, ATTR_R_SNONCE2, &self.r_s2)?;
             let kwa = compute_wps_auth(&self.auth_key, &[], &inner[..ioff]);
             put_tlv(&mut inner, &mut ioff, ATTR_KEY_WRAP_AUTH, &kwa)?;
-            aes_cbc_encrypt_pkcs7(&self.kwk, &self.e_nonce, &inner[..ioff], &mut enc_out)
+            aes_cbc_encrypt_pkcs7(&self.kwk, &iv, &inner[..ioff], &mut enc_out)
         })();
+        zeroize_bytes(&mut iv);
         zeroize_bytes(&mut inner);
         let elen = enc_res?;
 
@@ -1144,6 +1163,7 @@ impl WpsRegistrar {
         let mut inner = [0u8; 200];
         let mut ioff = 0;
         let mut enc_out = [0u8; 256];
+        let mut iv = self.next_cbc_iv(b"wps_m8_iv");
         let enc_res = (|| -> Result<usize, WpsError> {
             put_tlv(
                 &mut cred_inner,
@@ -1172,8 +1192,9 @@ impl WpsRegistrar {
             put_tlv(&mut inner, &mut ioff, ATTR_CREDENTIAL, &cred_inner[..coff])?;
             let kwa = compute_wps_auth(&self.auth_key, &[], &inner[..ioff]);
             put_tlv(&mut inner, &mut ioff, ATTR_KEY_WRAP_AUTH, &kwa)?;
-            aes_cbc_encrypt_pkcs7(&self.kwk, &self.r_nonce, &inner[..ioff], &mut enc_out)
+            aes_cbc_encrypt_pkcs7(&self.kwk, &iv, &inner[..ioff], &mut enc_out)
         })();
+        zeroize_bytes(&mut iv);
         zeroize_bytes(&mut cred_inner);
         zeroize_bytes(&mut inner);
         let elen = enc_res?;

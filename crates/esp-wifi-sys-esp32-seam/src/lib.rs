@@ -11,7 +11,9 @@ extern crate esp32_rf_clock;
 mod printf_shim;
 mod upstream_bindings;
 
-pub use self::printf_shim::force_rf_clock_link;
+pub use self::printf_shim::{
+    force_rf_clock_link, is_flash_cache_disabled, set_flash_cache_disabled,
+};
 pub use self::upstream_bindings::c_types;
 #[allow(unused_imports)]
 pub(crate) use self::upstream_bindings::fmt;
@@ -38,6 +40,37 @@ pub mod coexist_ffi {
         pub fn coex_core_init() -> i32;
     }
 
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    static COEX_RMW_LOCK: AtomicBool = AtomicBool::new(false);
+    static COEX_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+    struct CoexLockGuard;
+
+    impl CoexLockGuard {
+        fn try_acquire() -> Result<Self, crate::include::esp_err_t> {
+            if COEX_RMW_LOCK
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                return Err(-1);
+            }
+            Ok(Self)
+        }
+    }
+
+    impl Drop for CoexLockGuard {
+        fn drop(&mut self) {
+            COEX_RMW_LOCK.store(false, Ordering::Release);
+        }
+    }
+
+    /// Returns `true` after [`coex_init_checked`] has completed successfully.
+    #[must_use]
+    pub fn is_coex_initialized() -> bool {
+        COEX_INITIALIZED.load(Ordering::Acquire)
+    }
+
     /// Registers the coexistence adapter function table and initializes
     /// `libcoexist` via `coex_pre_init()` and `coex_init()`.
     ///
@@ -51,6 +84,10 @@ pub mod coexist_ffi {
     ) -> Result<(), crate::include::esp_err_t> {
         if funcs.is_null() {
             return Err(-1);
+        }
+        let _guard = CoexLockGuard::try_acquire()?;
+        if COEX_INITIALIZED.load(Ordering::Acquire) {
+            return Ok(());
         }
         // SAFETY: Caller guarantees `funcs` points to a valid, initialized
         // `coex_adapter_funcs_t` table with static/radio lifetime.
@@ -67,6 +104,26 @@ pub mod coexist_ffi {
         let init_err = unsafe { coex_init() };
         if init_err != 0 {
             return Err(init_err);
+        }
+        COEX_INITIALIZED.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Invokes [`coex_core_init`] under the coexistence lock after checking
+    /// that [`coex_init_checked`] has completed.
+    ///
+    /// # Safety
+    /// Must only be called once during radio initialization after
+    /// `coex_init_checked()` succeeds.
+    pub unsafe fn coex_core_init_checked() -> Result<(), i32> {
+        let _guard = CoexLockGuard::try_acquire()?;
+        if !COEX_INITIALIZED.load(Ordering::Acquire) {
+            return Err(-1);
+        }
+        // SAFETY: `COEX_INITIALIZED` is true and `_guard` serializes access.
+        let err = unsafe { coex_core_init() };
+        if err != 0 {
+            return Err(err);
         }
         Ok(())
     }

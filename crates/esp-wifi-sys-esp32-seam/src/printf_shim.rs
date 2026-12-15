@@ -7,6 +7,24 @@
 //! via Cargo feature unification, only `log` emits to avoid duplicate lines.
 
 use core::ffi::c_char;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// Set to `true` while SPI flash cache is disabled so IRAM-resident
+/// `__esp_radio_printf` skips flash-backed `log`/`defmt` formatting.
+static FLASH_CACHE_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Marks whether SPI flash cache is currently disabled.
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+pub fn set_flash_cache_disabled(disabled: bool) {
+    FLASH_CACHE_DISABLED.store(disabled, Ordering::Release);
+}
+
+/// Returns `true` when SPI flash cache is marked disabled.
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+#[must_use]
+pub fn is_flash_cache_disabled() -> bool {
+    FLASH_CACHE_DISABLED.load(Ordering::Acquire)
+}
 
 /// Maximum number of bytes read from a C `tag` pointer in `__esp_radio_printf`.
 #[cfg(any(test, all(target_arch = "xtensa", feature = "sys-logs")))]
@@ -33,10 +51,7 @@ pub fn force_rf_clock_link() -> usize {
 /// `ptr` must be non-null and point to readable memory up to the first `NUL`
 /// byte or `N` bytes, whichever comes first.
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
-unsafe fn read_bounded_sanitized<const N: usize>(
-    ptr: *const c_char,
-    buf: &mut [u8; N],
-) -> &str {
+unsafe fn read_bounded_sanitized<const N: usize>(ptr: *const c_char, buf: &mut [u8; N]) -> &str {
     let mut raw = [0u8; N];
     let mut raw_len = 0usize;
     while raw_len < N {
@@ -110,8 +125,7 @@ fn push_sanitized_str<const N: usize>(s: &str, buf: &mut [u8; N], mut out_len: u
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 #[no_mangle]
 unsafe extern "C" fn __esp_radio_printf(tag: *const c_char, msg: *const c_char) {
-    let _ = core::hint::black_box(force_rf_clock_link());
-    if tag.is_null() || msg.is_null() {
+    if is_flash_cache_disabled() || tag.is_null() || msg.is_null() {
         return;
     }
     let mut tag_buf = [0u8; MAX_TAG_LEN];
@@ -143,9 +157,7 @@ unsafe extern "C" fn __esp_radio_printf(tag: *const c_char, msg: *const c_char) 
 #[cfg(all(target_arch = "xtensa", not(feature = "sys-logs")))]
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 #[no_mangle]
-unsafe extern "C" fn __esp_radio_printf(_tag: *const c_char, _msg: *const c_char) {
-    let _ = core::hint::black_box(force_rf_clock_link());
-}
+unsafe extern "C" fn __esp_radio_printf(_tag: *const c_char, _msg: *const c_char) {}
 
 #[cfg(test)]
 mod tests {
@@ -183,5 +195,15 @@ mod tests {
         let msg = unsafe { read_bounded_sanitized(raw.as_ptr().cast::<c_char>(), &mut msg_out) };
         assert_eq!(msg.len(), MAX_MSG_LEN);
         assert!(msg.bytes().all(|b| b == b'A'));
+    }
+
+    #[test]
+    fn flash_cache_disabled_flag_toggles() {
+        set_flash_cache_disabled(false);
+        assert!(!is_flash_cache_disabled());
+        set_flash_cache_disabled(true);
+        assert!(is_flash_cache_disabled());
+        set_flash_cache_disabled(false);
+        assert!(!is_flash_cache_disabled());
     }
 }

@@ -1307,28 +1307,6 @@ impl ApMacCore {
             return None;
         }
 
-        if (parsed.addr1[0] & 0x01) == 0
-            && matches!(parsed.frame_type, FrameType::Mgmt | FrameType::Data)
-        {
-            let is_retry = (raw_mpdu[1] & 0x08) != 0;
-            let tid_or_nonqos = if parsed.frame_type == FrameType::Data
-                && parsed.subtype == 0x08
-                && raw_mpdu.len() >= 26
-            {
-                raw_mpdu[24] & 0x0F
-            } else {
-                0xFF
-            };
-            if self.dup_cache.check_and_insert(
-                parsed.addr2,
-                tid_or_nonqos,
-                parsed.seq_ctrl,
-                is_retry,
-            ) {
-                return None;
-            }
-        }
-
         match parsed.frame_type {
             FrameType::Mgmt => {
                 // Reject management frames with DS bits, fragments, or Protected bit
@@ -1937,6 +1915,35 @@ impl ApMacCore {
         }
     }
 
+    /// Checks and updates the per-AP duplicate-detection cache for unicast frames.
+    ///
+    /// Callers must invoke this only after frame header validation and (for
+    /// protected frames) cryptographic authenticity/MIC verification succeed.
+    fn check_and_insert_dup(
+        &mut self,
+        raw_mpdu: &[u8],
+        parsed: &crate::frames_80211::ParsedFrame<'_>,
+    ) -> bool {
+        if (parsed.addr1[0] & 0x01) != 0 {
+            return false;
+        }
+        let is_retry = (raw_mpdu[1] & 0x08) != 0;
+        let tid_or_nonqos = if parsed.frame_type == FrameType::Data
+            && parsed.subtype == 0x08
+            && raw_mpdu.len() >= 26
+        {
+            raw_mpdu[24] & 0x0F
+        } else {
+            0xFF
+        };
+        self.dup_cache.check_and_insert(
+            parsed.addr2,
+            tid_or_nonqos,
+            parsed.seq_ctrl,
+            is_retry,
+        )
+    }
+
     fn handle_mgmt_frame(
         &mut self,
         raw_mpdu: &[u8],
@@ -1945,10 +1952,10 @@ impl ApMacCore {
         sink: &mut impl ApTxSink,
     ) {
         match parsed.subtype {
-            0x04 => self.handle_probe_req(parsed, now_ms, sink),
-            0x0B => self.handle_auth_req(parsed, now_ms, sink),
-            0x00 => self.handle_assoc_req(parsed, now_ms, sink, false),
-            0x02 => self.handle_assoc_req(parsed, now_ms, sink, true),
+            0x04 => self.handle_probe_req(raw_mpdu, parsed, now_ms, sink),
+            0x0B => self.handle_auth_req(raw_mpdu, parsed, now_ms, sink),
+            0x00 => self.handle_assoc_req(raw_mpdu, parsed, now_ms, sink, false),
+            0x02 => self.handle_assoc_req(raw_mpdu, parsed, now_ms, sink, true),
             0x0A | 0x0C => self.handle_deauth_or_disassoc(raw_mpdu, parsed, now_ms, sink),
             0x0D => self.handle_action_frame(raw_mpdu, parsed, now_ms, sink),
             _ => {}
@@ -1958,6 +1965,7 @@ impl ApMacCore {
     // DEVIATION R5-1: File-wide assertion ratio in ap_fsm.rs is below 2.0 under S-5, and void handler cannot use ? assertions. Approved by Jose Molina on 2026-12-14.
     fn handle_probe_req(
         &mut self,
+        raw_mpdu: &[u8],
         parsed: &crate::frames_80211::ParsedFrame<'_>,
         now_ms: u64,
         sink: &mut impl ApTxSink,
@@ -1974,6 +1982,9 @@ impl ApMacCore {
             .ssid
             .is_some_and(|req_ssid| req_ssid != self.config.ssid_bytes())
         {
+            return;
+        }
+        if parsed.addr1 == self.config.ap_mac && self.check_and_insert_dup(raw_mpdu, parsed) {
             return;
         }
         self.stats.probe_req_rx = self.stats.probe_req_rx.saturating_add(1);
@@ -2065,6 +2076,7 @@ impl ApMacCore {
 
     fn handle_auth_req(
         &mut self,
+        raw_mpdu: &[u8],
         parsed: &crate::frames_80211::ParsedFrame<'_>,
         now_ms: u64,
         sink: &mut impl ApTxSink,
@@ -2073,6 +2085,9 @@ impl ApMacCore {
             return;
         }
         if parsed.payload.len() < 6 {
+            return;
+        }
+        if self.check_and_insert_dup(raw_mpdu, parsed) {
             return;
         }
         let auth_alg = u16::from_le_bytes([parsed.payload[0], parsed.payload[1]]);
@@ -2447,6 +2462,7 @@ impl ApMacCore {
 
     fn handle_assoc_req(
         &mut self,
+        raw_mpdu: &[u8],
         parsed: &crate::frames_80211::ParsedFrame<'_>,
         now_ms: u64,
         sink: &mut impl ApTxSink,
@@ -2474,6 +2490,9 @@ impl ApMacCore {
         let Some(slot_idx) = self.find_client_slot(&parsed.addr2) else {
             return;
         };
+        if self.check_and_insert_dup(raw_mpdu, parsed) {
+            return;
+        }
         if self.trigger_pmf_sa_query_if_protected(&parsed.addr2, now_ms, sink) {
             return;
         }
@@ -2671,6 +2690,9 @@ impl ApMacCore {
                 }
                 was_authorized = client.state.is_authorized();
             }
+            if self.check_and_insert_dup(raw_mpdu, parsed) {
+                return;
+            }
             self.clients[idx] = None;
             if let Some(slot) = self.release_hw_key_slot(&parsed.addr2) {
                 let _ = sink.on_clear_ccmp_slot(slot);
@@ -2729,6 +2751,9 @@ impl ApMacCore {
         // Null Data / QoS Null keepalive refreshes authorized station activity.
         if (parsed.subtype == 0x04 || parsed.subtype == 0x0C) && !parsed.is_protected {
             if client_state.is_authorized() {
+                if self.check_and_insert_dup(raw_mpdu, parsed) {
+                    return None;
+                }
                 if let Some(entry) = &mut self.clients[slot_idx] {
                     entry.last_seen_ms = now_ms;
                 }
@@ -2744,6 +2769,9 @@ impl ApMacCore {
             let eth_len =
                 ap_rx_80211_data_to_eth(raw_mpdu, &self.config.ap_mac, &parsed.addr2, eth_out)
                     .ok()?;
+            if self.check_and_insert_dup(raw_mpdu, parsed) {
+                return None;
+            }
             if let Some(entry) = &mut self.clients[slot_idx] {
                 entry.last_seen_ms = now_ms;
             }
@@ -2759,6 +2787,9 @@ impl ApMacCore {
                 && parsed.payload[0..6] == LLC_SNAP_HDR
                 && parsed.payload[6..8] == ETHERTYPE_EAPOL
             {
+                if self.check_and_insert_dup(raw_mpdu, parsed) {
+                    return None;
+                }
                 self.handle_eapol_rx(slot_idx, &parsed.payload[8..], now_ms, sink);
             }
             return None;
@@ -2819,6 +2850,10 @@ impl ApMacCore {
                     client.rx_pn = pn;
                 }
             }
+        }
+        if self.check_and_insert_dup(raw_mpdu, parsed) {
+            zeroize_bytes(&mut pt_buf[..pt_len]);
+            return None;
         }
 
         if pt_len < 8 || pt_buf[0..6] != LLC_SNAP_HDR {
@@ -2957,6 +2992,10 @@ impl ApMacCore {
             } else {
                 false
             };
+            if decrypted && self.check_and_insert_dup(raw_mpdu, parsed) {
+                zeroize_bytes(&mut plain);
+                return;
+            }
             if decrypted && plen >= 6 && plain[0] == 3 {
                 match plain[1] {
                     0 if plen >= 9 => {
@@ -2997,6 +3036,9 @@ impl ApMacCore {
             .and_then(|idx| self.clients[idx].as_ref())
             .is_some_and(|c| c.state.is_authorized() && !c.pmf_active);
         if !unprotected_ba_allowed {
+            return;
+        }
+        if self.check_and_insert_dup(raw_mpdu, parsed) {
             return;
         }
 

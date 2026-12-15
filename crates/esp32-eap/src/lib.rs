@@ -345,6 +345,9 @@ impl EapClient {
                 Ok(None)
             }
             EapCode::Failure => {
+                if self.succeeded {
+                    return Ok(None);
+                }
                 self.failed = true;
                 if let Some(ref mut msk) = self.msk {
                     zeroize_bytes(msk);
@@ -353,6 +356,9 @@ impl EapClient {
                 Err(EapError::AuthenticationFailed)
             }
             EapCode::Request => {
+                if self.succeeded {
+                    return Ok(None);
+                }
                 if self.failed {
                     return Err(EapError::AuthenticationFailed);
                 }

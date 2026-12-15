@@ -120,16 +120,21 @@ impl ChipLmacHal for Esp32C3Chip {
 
     #[inline]
     fn enable_wifi_clocks_and_reset<B: WifiMmioBus>(bus: &mut B) {
-        let clk = bus.read_reg(APB_CTRL_WIFI_CLK_EN_REG);
-        bus.write_reg(APB_CTRL_WIFI_CLK_EN_REG, clk | APB_CTRL_WIFI_CLK_EN_M);
-        Self::memory_fence();
+        crate::phy_bridge::with_mmio_rmw_lock(|| {
+            let clk = bus.read_reg(APB_CTRL_WIFI_CLK_EN_REG);
+            bus.write_reg(APB_CTRL_WIFI_CLK_EN_REG, clk | APB_CTRL_WIFI_CLK_EN_M);
+            Self::memory_fence();
 
-        let rst = bus.read_reg(APB_CTRL_WIFI_RST_EN_REG);
-        bus.write_reg(APB_CTRL_WIFI_RST_EN_REG, rst | APB_CTRL_WIFIMAC_RST_M);
-        Self::memory_fence();
+            let rst = bus.read_reg(APB_CTRL_WIFI_RST_EN_REG);
+            bus.write_reg(APB_CTRL_WIFI_RST_EN_REG, rst | APB_CTRL_WIFIMAC_RST_M);
+            Self::memory_fence();
+        });
         bus.delay_us(10);
-        bus.write_reg(APB_CTRL_WIFI_RST_EN_REG, rst & !APB_CTRL_WIFIMAC_RST_M);
-        Self::memory_fence();
+        crate::phy_bridge::with_mmio_rmw_lock(|| {
+            let rst = bus.read_reg(APB_CTRL_WIFI_RST_EN_REG);
+            bus.write_reg(APB_CTRL_WIFI_RST_EN_REG, rst & !APB_CTRL_WIFIMAC_RST_M);
+            Self::memory_fence();
+        });
     }
 
     #[inline]

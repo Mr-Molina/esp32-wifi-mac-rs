@@ -167,11 +167,13 @@ pub fn is_phy_session_active() -> bool {
 }
 
 /// RAII guard for [`MMIO_RMW_LOCK`] that masks local interrupts on Xtensa
-/// (preventing ISR preemption deadlocks and ESP32 ECO 3.10 DPORT read
-/// contention) and always releases on drop.
+/// and RISC-V (preventing ISR preemption deadlocks and ESP32 ECO 3.10 DPORT
+/// read contention) and always releases on drop.
 struct MmioRmwGuard {
     #[cfg(target_arch = "xtensa")]
     prev_ps: u32,
+    #[cfg(target_arch = "riscv32")]
+    prev_mstatus: u32,
 }
 
 impl MmioRmwGuard {
@@ -191,6 +193,21 @@ impl MmioRmwGuard {
                 core::arch::asm!("rsil {0}, 15", out(reg) ps, options(nostack));
             }
             ps
+        };
+
+        #[cfg(target_arch = "riscv32")]
+        let prev_mstatus = {
+            let mstatus: u32;
+            // JUSTIFICATION: Masking RISC-V machine interrupts (`mstatus.MIE`,
+            // bit 3) before acquiring the MMIO spinlock prevents single-core
+            // ISR self-deadlock. Omitting `nomem` prevents LLVM from reordering
+            // lock ops before `csrrci`.
+            // SAFETY: `csrrci` atomically reads `mstatus` and clears `MIE`
+            // (mask `8`); `Drop` restores `MIE` if it was previously set.
+            unsafe {
+                core::arch::asm!("csrrci {0}, mstatus, 8", out(reg) mstatus, options(nostack));
+            }
+            mstatus
         };
 
         while MMIO_RMW_LOCK
@@ -223,6 +240,8 @@ impl MmioRmwGuard {
         Self {
             #[cfg(target_arch = "xtensa")]
             prev_ps,
+            #[cfg(target_arch = "riscv32")]
+            prev_mstatus,
         }
     }
 }
@@ -256,6 +275,20 @@ impl Drop for MmioRmwGuard {
                     in(reg) self.prev_ps,
                     options(nostack)
                 );
+            }
+        }
+
+        #[cfg(target_arch = "riscv32")]
+        {
+            if (self.prev_mstatus & (1 << 3)) != 0 {
+                // JUSTIFICATION: Restores `mstatus.MIE` only when it was set
+                // prior to acquiring `MmioRmwGuard`; omitting `nomem` prevents
+                // LLVM from hoisting unmasking above the lock release.
+                // SAFETY: `self.prev_mstatus` was captured from `mstatus` on
+                // this core and bit 3 (`MIE`) was set prior to `acquire`.
+                unsafe {
+                    core::arch::asm!("csrsi mstatus, 8", options(nostack));
+                }
             }
         }
     }

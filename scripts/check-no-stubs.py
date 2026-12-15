@@ -374,7 +374,7 @@ def scan_known_wiring_stubs(root: Path) -> list[Finding]:
                         id="STUB-10",
                         kind="dead-cargo-feature",
                         file="crates/esp-wifi-sys-esp32-seam/build.rs",
-                        line=36,
+                        line=1,
                         detail="`libcoexist` Cargo feature is declared in Cargo.toml but ignored in build.rs",
                     )
                 )

@@ -639,6 +639,11 @@ fn build_ap_assoc_req_rsn(
     buf[24..26].copy_from_slice(&0x0411u16.to_le_bytes());
     buf[26..28].copy_from_slice(&10u16.to_le_bytes());
     let mut pos = 28;
+    assert!(ssid.len() <= 32, "SSID exceeds 32-byte 802.11 maximum");
+    assert!(
+        pos + 2 + ssid.len() + rsn_ie.len() <= buf.len(),
+        "assoc req frame exceeds buffer"
+    );
     buf[pos] = 0x00;
     buf[pos + 1] = ssid.len() as u8;
     buf[pos + 2..pos + 2 + ssid.len()].copy_from_slice(ssid);
@@ -657,6 +662,10 @@ fn build_tods_eapol(bssid: [u8; 6], sta: [u8; 6], seq: u16, eapol: &[u8]) -> ([u
     buf[16..22].copy_from_slice(&bssid);
     buf[22..24].copy_from_slice(&((seq & 0x0FFF) << 4).to_le_bytes());
     buf[24..32].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E]);
+    assert!(
+        32 + eapol.len() <= buf.len(),
+        "EAPOL frame exceeds 256-byte buffer"
+    );
     let total = 32 + eapol.len();
     buf[32..total].copy_from_slice(eapol);
     (buf, total)
