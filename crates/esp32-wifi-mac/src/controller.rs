@@ -356,6 +356,7 @@ pub struct WifiController<
     vendor_ie: crate::sniffer::VendorIeSlot,
     vendor_ie_cb: Option<crate::sniffer::VendorIeCallback>,
     raw_tx_seq: [u16; 2],
+    isr_rx_owned: core::sync::atomic::AtomicBool,
     _pin: PhantomPinned,
 }
 
@@ -391,7 +392,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> WifiController<C, B, InlineWifi
     /// Creates an uninitialized Wi-Fi controller for chip backend `C` bound to `bus`.
     pub const fn new_for_chip(bus: B) -> Self {
         Self {
-            rx_ring: WifiRxRing::new(),
+            rx_ring: core::cell::UnsafeCell::new(WifiRxRing::new()),
             sta_rx_queue: RxEthQueue::new(),
             ap_rx_queue: RxEthQueue::new(),
             sta_spill_staging: [0u8; TX_ETH_STAGING_MAX],
@@ -416,6 +417,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> WifiController<C, B, InlineWifi
             vendor_ie: crate::sniffer::VendorIeSlot::new(),
             vendor_ie_cb: None,
             raw_tx_seq: [0u16; 2],
+            isr_rx_owned: core::sync::atomic::AtomicBool::new(false),
             _pin: PhantomPinned,
         }
     }
@@ -446,7 +448,8 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> WifiController<C, B, Extern
         // SAFETY: `ptr` comes from `&mut MaybeUninit<Self>`, is non-null,
         // properly aligned, and every field is initialized before `assume_init_mut`.
         unsafe {
-            core::ptr::addr_of_mut!((*ptr).rx_ring).write(rx_ring);
+            core::ptr::addr_of_mut!((*ptr).rx_ring)
+                .write(crate::dma_ring::ExternalRxRingPtr::from_mut(rx_ring));
             let tx_cell_slot = &mut *core::ptr::addr_of_mut!((*ptr).tx)
                 .cast::<MaybeUninit<TxCell<C, B, ExternalWifiDma<'a>>>>();
             let _ = TxCell::init_in_place_with_tx_slot(tx_cell_slot, bus, tx_dma_slot);
@@ -460,7 +463,7 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> WifiController<C, B, Extern
     pub fn new_for_chip_with_dma(bus: B, dma: &'a mut WifiDmaBuffers) -> Self {
         let (rx_ring, tx_dma_slot) = dma.split_mut();
         Self {
-            rx_ring,
+            rx_ring: crate::dma_ring::ExternalRxRingPtr::from_mut(rx_ring),
             sta_rx_queue: RxEthQueue::new(),
             ap_rx_queue: RxEthQueue::new(),
             sta_spill_staging: [0u8; TX_ETH_STAGING_MAX],
@@ -485,6 +488,7 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus> WifiController<C, B, Extern
             vendor_ie: crate::sniffer::VendorIeSlot::new(),
             vendor_ie_cb: None,
             raw_tx_seq: [0u16; 2],
+            isr_rx_owned: core::sync::atomic::AtomicBool::new(false),
             _pin: PhantomPinned,
         }
     }
@@ -544,6 +548,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                 vendor_ie: _,
                 vendor_ie_cb: _,
                 raw_tx_seq: _,
+                isr_rx_owned: _,
                 _pin: _,
             } = s;
         };
@@ -580,6 +585,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
             core::ptr::addr_of_mut!((*ptr).vendor_ie).write(crate::sniffer::VendorIeSlot::new());
             core::ptr::addr_of_mut!((*ptr).vendor_ie_cb).write(None);
             core::ptr::addr_of_mut!((*ptr).raw_tx_seq).write([0u16; 2]);
+            core::ptr::addr_of_mut!((*ptr).isr_rx_owned)
+                .write(core::sync::atomic::AtomicBool::new(false));
             core::ptr::addr_of_mut!((*ptr)._pin).write(PhantomPinned);
         }
     }
@@ -1299,6 +1306,29 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         rx_accepted
     }
 
+    /// Marks whether [`crate::irq::wifi_mac_hard_isr`] exclusively owns `rx_ring`.
+    ///
+    /// While `true`, task-context controller methods never dereference `rx_ring`.
+    pub fn set_isr_rx_owned(&mut self, owned: bool) {
+        self.isr_rx_owned
+            .store(owned, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Returns `true` when [`crate::irq::wifi_mac_hard_isr`] exclusively owns `rx_ring`.
+    #[must_use]
+    pub fn is_isr_rx_owned(&self) -> bool {
+        self.isr_rx_owned
+            .load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Returns the raw pointer to the controller's [`WifiRxRing`] for
+    /// [`WifiIsrContext`](crate::irq::WifiIsrContext) registration without
+    /// creating an aliasing `&mut` reference.
+    #[must_use]
+    pub fn rx_ring_raw_ptr(&self) -> *mut WifiRxRing<8, 1600> {
+        self.rx_ring.as_rx_ring_ptr()
+    }
+
     // DEVIATION R4-2: Unified IRQ/TX/RX/AP/STA poll loop exceeds 60 lines to preserve borrow-split order across DMA and FSM queues. Approved by Jose Molina on 2026-12-14.
     // DEVIATION R5-1: File-wide assertion ratio in controller.rs is below 2.0 because untouched non-Result methods cannot be altered under S-5. Approved by Jose Molina on 2026-12-14.
     // DEVIATION R8-8: Optional `esp-now` Cargo feature branches remain inside `poll_inner` TX/RX dispatch. Approved by Jose Molina on 2026-12-14.
@@ -1310,27 +1340,37 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         spill: Option<&dyn ExternalRxSpillQueue>,
         isr_rx: Option<&crate::irq::IsrRawRxQueue>,
     ) -> Result<(), DriverError> {
+        let prev_sta_connected = {
+            let tx = self.tx.get_mut();
+            if !tx.initialized {
+                return Err(DriverError::NotInitialized);
+            }
+            tx.now_ms = now_ms;
+            tx.sta.is_connected()
+        };
+
+        // Clear ISR pending latches BEFORE polling hardware queues / ISR queue so
+        // interrupts arriving during draining are never lost.
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_rx_pending();
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_done();
+        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_scan_done();
+
+        let mut processed = 0usize;
+        let mut rx_drained_empty = true;
         if let Some(isr_queue) = isr_rx {
             let mut mpdu_buf = [0u8; crate::irq::ISR_RAW_MPDU_MAX];
-            while let Some((ctrl, len)) = isr_queue.pop(&mut mpdu_buf) {
+            for _ in 0..crate::irq::ISR_RAW_RX_CAP {
+                let Some((ctrl, len)) = isr_queue.pop(&mut mpdu_buf) else {
+                    break;
+                };
+                processed += 1;
+                self.diag.rx_popped_total = self.diag.rx_popped_total.saturating_add(1);
                 self.process_rx_frame(&ctrl, &mpdu_buf[..len], now_ms, spill);
             }
+            rx_drained_empty = isr_queue.is_empty();
         }
-        let tx = self.tx.get_mut();
-        if !tx.initialized {
-            return Err(DriverError::NotInitialized);
-        }
-        tx.now_ms = now_ms;
-        let prev_sta_connected = tx.sta.is_connected();
 
-        // Clear ISR pending latches BEFORE polling hardware queues so interrupts
-        // arriving during draining are never lost.
-        // Previous RX pending state is cleared unconditionally before draining the RX ring.
-        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_rx_pending();
-        // Previous TX done state is cleared unconditionally before polling LMAC TX slots.
-        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_done();
-        // Previous scan done state is cleared unconditionally before polling LMAC IRQs.
-        let _ = crate::irq::WIFI_IRQ_NOTIFY.take_scan_done();
+        let tx = self.tx.get_mut();
 
         let irq = tx.lmac.poll_and_clear_irqs();
         if irq.panic_wdt {
@@ -1448,10 +1488,13 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
             crate::irq::WIFI_IRQ_NOTIFY.wake_vif_tx(VifId::Ap);
         }
 
-        let mut processed = 0usize;
         let mut recycled = 0usize;
-        let mut rx_drained_empty = isr_rx.is_some();
-        if isr_rx.is_none() {
+        if isr_rx.is_none()
+            && !self
+                .isr_rx_owned
+                .load(core::sync::atomic::Ordering::Acquire)
+        {
+            rx_drained_empty = false;
             for _ in 0..MAX_RX_PER_POLL {
                 let (ctrl, mpdu) = match self.rx_ring.as_rx_ring_mut().pop_received() {
                     RxPop::Empty => {
@@ -1687,10 +1730,13 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         }
         if tx.sta.is_connected() != prev_sta_connected {
             crate::irq::WIFI_IRQ_NOTIFY.wake_vif_link(VifId::Sta);
+            let next_coex = desired_idle_coex_state(tx.ap_active, tx.sta.is_connected());
+            self.coex
+                .set_state_for_chip::<C, B>(tx.lmac.bus_mut(), next_coex);
         }
 
         tx.drain_wmm_tx_queue();
-        if !rx_drained_empty && processed >= MAX_RX_PER_POLL {
+        if !rx_drained_empty && processed > 0 {
             crate::irq::WIFI_IRQ_NOTIFY.record_isr(crate::regs::INT_RX_MASK);
         }
         crate::irq::WIFI_IRQ_NOTIFY.wake();
@@ -1917,67 +1963,58 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                     feed_wdt_fn();
 
                     let mut recycled = 0usize;
-                    for _ in 0..MAX_RX_PER_POLL {
-                        let (ctrl, mpdu) = match self.rx_ring.as_rx_ring_mut().pop_received() {
-                            RxPop::Empty => break,
-                            RxPop::Malformed => {
-                                self.diag.rx_malformed_total =
-                                    self.diag.rx_malformed_total.saturating_add(1);
-                                if self
-                                    .rx_ring
-                                    .as_rx_ring_mut()
-                                    .recycle_current_scrub(false)
-                                    .is_ok()
-                                {
-                                    recycled += 1;
-                                    if recycled >= RX_DMA_RELOAD_BATCH {
-                                        tx.lmac.reload_rx_dma_ring(self.rx_ring.as_rx_ring());
-                                        recycled = 0;
-                                    }
-                                }
-                                continue;
-                            }
-                            RxPop::Frame(ctrl, mpdu) => (ctrl, mpdu),
-                        };
-                        self.diag.rx_popped_total = self.diag.rx_popped_total.saturating_add(1);
-
-                        let payload_no_fcs_len = usize::from(ctrl.sig_len).saturating_sub(4);
-                        if is_valid_rx_mpdu(&ctrl, mpdu, payload_no_fcs_len) {
-                            let mpdu_no_fcs = &mpdu[..payload_no_fcs_len];
-                            if let Ok(info) = crate::frames_80211::parse_beacon_or_probe_resp(
-                                mpdu_no_fcs,
-                                ctrl.rssi,
-                            ) {
-                                if !info.ssid.is_empty()
-                                    && info.ssid != exclude_ssid
-                                    && info.ssid.len() <= 32
-                                {
-                                    let entry_ch = info.channel.unwrap_or(ch);
-                                    let encrypted = info.privacy
-                                        || info.rsn_ie.is_some()
-                                        || info.wpa_ie.is_some();
-                                    if let Some(existing) = out[..count]
-                                        .iter_mut()
-                                        .find(|e| &e.ssid[..usize::from(e.ssid_len)] == info.ssid)
+                    if !self
+                        .isr_rx_owned
+                        .load(core::sync::atomic::Ordering::Acquire)
+                    {
+                        for _ in 0..MAX_RX_PER_POLL {
+                            let (ctrl, mpdu) = match self.rx_ring.as_rx_ring_mut().pop_received() {
+                                RxPop::Empty => break,
+                                RxPop::Malformed => {
+                                    self.diag.rx_malformed_total =
+                                        self.diag.rx_malformed_total.saturating_add(1);
+                                    if self
+                                        .rx_ring
+                                        .as_rx_ring_mut()
+                                        .recycle_current_scrub(false)
+                                        .is_ok()
                                     {
-                                        if info.rssi > existing.rssi {
-                                            existing.rssi = info.rssi;
-                                            existing.channel = entry_ch;
-                                            existing.encrypted = encrypted;
+                                        recycled += 1;
+                                        if recycled >= RX_DMA_RELOAD_BATCH {
+                                            tx.lmac.reload_rx_dma_ring(self.rx_ring.as_rx_ring());
+                                            recycled = 0;
                                         }
-                                    } else if count < MAX_DISCOVERED_NETWORKS {
-                                        let mut entry = DiscoveredNetwork::empty();
-                                        entry.ssid[..info.ssid.len()].copy_from_slice(info.ssid);
-                                        entry.ssid_len = info.ssid.len() as u8;
-                                        entry.channel = entry_ch;
-                                        entry.rssi = info.rssi;
-                                        entry.encrypted = encrypted;
-                                        out[count] = entry;
-                                        count += 1;
-                                    } else if let Some((weakest_idx, _)) =
-                                        out[..count].iter().enumerate().min_by_key(|(_, e)| e.rssi)
+                                    }
+                                    continue;
+                                }
+                                RxPop::Frame(ctrl, mpdu) => (ctrl, mpdu),
+                            };
+                            self.diag.rx_popped_total = self.diag.rx_popped_total.saturating_add(1);
+
+                            let payload_no_fcs_len = usize::from(ctrl.sig_len).saturating_sub(4);
+                            if is_valid_rx_mpdu(&ctrl, mpdu, payload_no_fcs_len) {
+                                let mpdu_no_fcs = &mpdu[..payload_no_fcs_len];
+                                if let Ok(info) = crate::frames_80211::parse_beacon_or_probe_resp(
+                                    mpdu_no_fcs,
+                                    ctrl.rssi,
+                                ) {
+                                    if !info.ssid.is_empty()
+                                        && info.ssid != exclude_ssid
+                                        && info.ssid.len() <= 32
                                     {
-                                        if info.rssi > out[weakest_idx].rssi {
+                                        let entry_ch = info.channel.unwrap_or(ch);
+                                        let encrypted = info.privacy
+                                            || info.rsn_ie.is_some()
+                                            || info.wpa_ie.is_some();
+                                        if let Some(existing) = out[..count].iter_mut().find(|e| {
+                                            &e.ssid[..usize::from(e.ssid_len)] == info.ssid
+                                        }) {
+                                            if info.rssi > existing.rssi {
+                                                existing.rssi = info.rssi;
+                                                existing.channel = entry_ch;
+                                                existing.encrypted = encrypted;
+                                            }
+                                        } else if count < MAX_DISCOVERED_NETWORKS {
                                             let mut entry = DiscoveredNetwork::empty();
                                             entry.ssid[..info.ssid.len()]
                                                 .copy_from_slice(info.ssid);
@@ -1985,28 +2022,44 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                                             entry.channel = entry_ch;
                                             entry.rssi = info.rssi;
                                             entry.encrypted = encrypted;
-                                            out[weakest_idx] = entry;
+                                            out[count] = entry;
+                                            count += 1;
+                                        } else if let Some((weakest_idx, _)) = out[..count]
+                                            .iter()
+                                            .enumerate()
+                                            .min_by_key(|(_, e)| e.rssi)
+                                        {
+                                            if info.rssi > out[weakest_idx].rssi {
+                                                let mut entry = DiscoveredNetwork::empty();
+                                                entry.ssid[..info.ssid.len()]
+                                                    .copy_from_slice(info.ssid);
+                                                entry.ssid_len = info.ssid.len() as u8;
+                                                entry.channel = entry_ch;
+                                                entry.rssi = info.rssi;
+                                                entry.encrypted = encrypted;
+                                                out[weakest_idx] = entry;
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
 
-                        if self
-                            .rx_ring
-                            .as_rx_ring_mut()
-                            .recycle_current_scrub(false)
-                            .is_ok()
-                        {
-                            recycled += 1;
-                            if recycled >= RX_DMA_RELOAD_BATCH {
-                                tx.lmac.reload_rx_dma_ring(self.rx_ring.as_rx_ring());
-                                recycled = 0;
+                            if self
+                                .rx_ring
+                                .as_rx_ring_mut()
+                                .recycle_current_scrub(false)
+                                .is_ok()
+                            {
+                                recycled += 1;
+                                if recycled >= RX_DMA_RELOAD_BATCH {
+                                    tx.lmac.reload_rx_dma_ring(self.rx_ring.as_rx_ring());
+                                    recycled = 0;
+                                }
                             }
                         }
-                    }
-                    if recycled > 0 {
-                        tx.lmac.reload_rx_dma_ring(self.rx_ring.as_rx_ring());
+                        if recycled > 0 {
+                            tx.lmac.reload_rx_dma_ring(self.rx_ring.as_rx_ring());
+                        }
                     }
                 }
             }
@@ -2211,89 +2264,95 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                     first_pass = false;
                     feed_wdt_fn();
                     let mut recycled = 0usize;
-                    for _ in 0..MAX_RX_PER_POLL {
-                        let (ctrl, mpdu) = match self.rx_ring.as_rx_ring_mut().pop_received() {
-                            RxPop::Empty => break,
-                            RxPop::Malformed => {
-                                self.diag.rx_malformed_total =
-                                    self.diag.rx_malformed_total.saturating_add(1);
-                                if self
-                                    .rx_ring
-                                    .as_rx_ring_mut()
-                                    .recycle_current_scrub(false)
-                                    .is_ok()
-                                {
-                                    recycled += 1;
-                                    if recycled >= RX_DMA_RELOAD_BATCH {
-                                        tx.lmac.reload_rx_dma_ring(self.rx_ring.as_rx_ring());
-                                        recycled = 0;
-                                    }
-                                }
-                                continue;
-                            }
-                            RxPop::Frame(ctrl, mpdu) => (ctrl, mpdu),
-                        };
-                        self.diag.rx_popped_total = self.diag.rx_popped_total.saturating_add(1);
-                        let payload_no_fcs_len = usize::from(ctrl.sig_len).saturating_sub(4);
-                        if is_valid_rx_mpdu(&ctrl, mpdu, payload_no_fcs_len) {
-                            let no_fcs = &mpdu[..payload_no_fcs_len];
-                            if let Ok(info) =
-                                crate::frames_80211::parse_beacon_or_probe_resp(no_fcs, ctrl.rssi)
-                            {
-                                let ssid_ok = match scan_cfg.ssid {
-                                    Some(target) => info.ssid == target,
-                                    None => scan_cfg.show_hidden || !info.ssid.is_empty(),
-                                };
-                                let bssid_ok = scan_cfg.bssid.is_none_or(|b| b == info.bssid);
-                                if ssid_ok && bssid_ok && info.ssid.len() <= 32 {
-                                    let entry_ch = info.channel.unwrap_or(ch);
-                                    let encrypted = info.privacy
-                                        || info.rsn_ie.is_some()
-                                        || info.wpa_ie.is_some();
-                                    let existing_idx =
-                                        out[..count].iter().enumerate().position(|(idx, e)| {
-                                            if info.ssid.is_empty() {
-                                                e.ssid_len == 0 && seen_bssids[idx] == info.bssid
-                                            } else {
-                                                &e.ssid[..usize::from(e.ssid_len)] == info.ssid
-                                            }
-                                        });
-                                    if let Some(idx) = existing_idx {
-                                        let existing = &mut out[idx];
-                                        if info.rssi > existing.rssi {
-                                            existing.rssi = info.rssi;
-                                            existing.channel = entry_ch;
-                                            existing.encrypted = encrypted;
+                    if !self
+                        .isr_rx_owned
+                        .load(core::sync::atomic::Ordering::Acquire)
+                    {
+                        for _ in 0..MAX_RX_PER_POLL {
+                            let (ctrl, mpdu) = match self.rx_ring.as_rx_ring_mut().pop_received() {
+                                RxPop::Empty => break,
+                                RxPop::Malformed => {
+                                    self.diag.rx_malformed_total =
+                                        self.diag.rx_malformed_total.saturating_add(1);
+                                    if self
+                                        .rx_ring
+                                        .as_rx_ring_mut()
+                                        .recycle_current_scrub(false)
+                                        .is_ok()
+                                    {
+                                        recycled += 1;
+                                        if recycled >= RX_DMA_RELOAD_BATCH {
+                                            tx.lmac.reload_rx_dma_ring(self.rx_ring.as_rx_ring());
+                                            recycled = 0;
                                         }
-                                    } else if count < MAX_DISCOVERED_NETWORKS {
-                                        let mut net = DiscoveredNetwork::empty();
-                                        net.ssid[..info.ssid.len()].copy_from_slice(info.ssid);
-                                        net.ssid_len = info.ssid.len() as u8;
-                                        net.channel = entry_ch;
-                                        net.rssi = info.rssi;
-                                        net.encrypted = encrypted;
-                                        out[count] = net;
-                                        seen_bssids[count] = info.bssid;
-                                        count += 1;
+                                    }
+                                    continue;
+                                }
+                                RxPop::Frame(ctrl, mpdu) => (ctrl, mpdu),
+                            };
+                            self.diag.rx_popped_total = self.diag.rx_popped_total.saturating_add(1);
+                            let payload_no_fcs_len = usize::from(ctrl.sig_len).saturating_sub(4);
+                            if is_valid_rx_mpdu(&ctrl, mpdu, payload_no_fcs_len) {
+                                let no_fcs = &mpdu[..payload_no_fcs_len];
+                                if let Ok(info) = crate::frames_80211::parse_beacon_or_probe_resp(
+                                    no_fcs, ctrl.rssi,
+                                ) {
+                                    let ssid_ok = match scan_cfg.ssid {
+                                        Some(target) => info.ssid == target,
+                                        None => scan_cfg.show_hidden || !info.ssid.is_empty(),
+                                    };
+                                    let bssid_ok = scan_cfg.bssid.is_none_or(|b| b == info.bssid);
+                                    if ssid_ok && bssid_ok && info.ssid.len() <= 32 {
+                                        let entry_ch = info.channel.unwrap_or(ch);
+                                        let encrypted = info.privacy
+                                            || info.rsn_ie.is_some()
+                                            || info.wpa_ie.is_some();
+                                        let existing_idx =
+                                            out[..count].iter().enumerate().position(|(idx, e)| {
+                                                if info.ssid.is_empty() {
+                                                    e.ssid_len == 0
+                                                        && seen_bssids[idx] == info.bssid
+                                                } else {
+                                                    &e.ssid[..usize::from(e.ssid_len)] == info.ssid
+                                                }
+                                            });
+                                        if let Some(idx) = existing_idx {
+                                            let existing = &mut out[idx];
+                                            if info.rssi > existing.rssi {
+                                                existing.rssi = info.rssi;
+                                                existing.channel = entry_ch;
+                                                existing.encrypted = encrypted;
+                                            }
+                                        } else if count < MAX_DISCOVERED_NETWORKS {
+                                            let mut net = DiscoveredNetwork::empty();
+                                            net.ssid[..info.ssid.len()].copy_from_slice(info.ssid);
+                                            net.ssid_len = info.ssid.len() as u8;
+                                            net.channel = entry_ch;
+                                            net.rssi = info.rssi;
+                                            net.encrypted = encrypted;
+                                            out[count] = net;
+                                            seen_bssids[count] = info.bssid;
+                                            count += 1;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        if self
-                            .rx_ring
-                            .as_rx_ring_mut()
-                            .recycle_current_scrub(false)
-                            .is_ok()
-                        {
-                            recycled += 1;
-                            if recycled >= RX_DMA_RELOAD_BATCH {
-                                tx.lmac.reload_rx_dma_ring(self.rx_ring.as_rx_ring());
-                                recycled = 0;
+                            if self
+                                .rx_ring
+                                .as_rx_ring_mut()
+                                .recycle_current_scrub(false)
+                                .is_ok()
+                            {
+                                recycled += 1;
+                                if recycled >= RX_DMA_RELOAD_BATCH {
+                                    tx.lmac.reload_rx_dma_ring(self.rx_ring.as_rx_ring());
+                                    recycled = 0;
+                                }
                             }
                         }
-                    }
-                    if recycled > 0 {
-                        tx.lmac.reload_rx_dma_ring(self.rx_ring.as_rx_ring());
+                        if recycled > 0 {
+                            tx.lmac.reload_rx_dma_ring(self.rx_ring.as_rx_ring());
+                        }
                     }
                 }
             }
@@ -2631,22 +2690,30 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         } else {
             (0, 0)
         };
-        let head_word0 = self
-            .rx_ring
-            .as_rx_ring()
-            .current_desc()
-            .map_or(0, |d| d.word0);
-        let mut eof_mask = 0u8;
-        for idx in 0..8 {
-            if self
+        let (head_word0, eof_mask) = if self
+            .isr_rx_owned
+            .load(core::sync::atomic::Ordering::Acquire)
+        {
+            (0, 0)
+        } else {
+            let head_word0 = self
                 .rx_ring
                 .as_rx_ring()
-                .desc(idx)
-                .is_some_and(|d| (d.word0 & crate::dma_ring::WifiRxDmaDesc::EOF_BIT) != 0)
-            {
-                eof_mask |= 1u8 << idx;
+                .current_desc()
+                .map_or(0, |d| d.word0);
+            let mut eof_mask = 0u8;
+            for idx in 0..8 {
+                if self
+                    .rx_ring
+                    .as_rx_ring()
+                    .desc(idx)
+                    .is_some_and(|d| (d.word0 & crate::dma_ring::WifiRxDmaDesc::EOF_BIT) != 0)
+                {
+                    eof_mask |= 1u8 << idx;
+                }
             }
-        }
+            (head_word0, eof_mask)
+        };
         (
             self.diag.rx_popped_total,
             rx_ctrl_reg,
@@ -3296,20 +3363,27 @@ mod tests {
 
         let raw_queue = Box::new(crate::irq::IsrRawRxQueue::new());
         let spill = Spill64Queue::new_boxed();
+        ctrl.set_isr_rx_owned(true);
 
         for seq in 0u8..64 {
-            let ring_idx = ctrl.rx_ring().head_index();
-            inject_rx_data_frame(ctrl.rx_ring_mut(), ring_idx, sta_mac, bssid, src_mac, seq);
-
-            let (rx_ring, tx_state) = (&mut ctrl.rx_ring as *mut _, &mut ctrl.tx);
-            let bus_ptr: *mut dyn WifiMmioBus = tx_state.get_mut().lmac.bus_mut();
-            // Simulate hardware setting INT_RX_MASK and firing ISR during 150ms app stall.
-            // SAFETY: `bus_ptr` is valid for the duration of this test.
+            let rx_ring = ctrl.rx_ring_raw_ptr();
+            // SAFETY: ISR is not running yet in this loop iteration; `rx_ring` is valid.
+            let ring_idx = unsafe { (*rx_ring).head_index() };
+            // SAFETY: ISR is not running yet in this loop iteration; `rx_ring` is valid.
             unsafe {
-                (*bus_ptr).write_reg(regs::INT_STATUS_REG, regs::INT_RX_MASK);
+                inject_rx_data_frame(&mut *rx_ring, ring_idx, sta_mac, bssid, src_mac, seq);
             }
-            // SAFETY: `rx_ring`, `raw_queue`, and `bus_ptr` remain valid for the ISR call.
-            let mut isr_ctx = unsafe { WifiIsrContext::new(rx_ring, Some(&*raw_queue), bus_ptr) };
+
+            let tx_state = &mut ctrl.tx;
+            tx_state
+                .get_mut()
+                .lmac
+                .bus_mut()
+                .write_reg(regs::INT_STATUS_REG, regs::INT_RX_MASK);
+            let isr_bus: &dyn crate::irq::IsrMmioBus = tx_state.get_ref().lmac.bus();
+            // SAFETY: `rx_ring`, `raw_queue`, and `isr_bus` remain valid for the ISR call.
+            let mut isr_ctx =
+                unsafe { WifiIsrContext::new(rx_ring, Some(&*raw_queue), Some(isr_bus)) };
             // SAFETY: `isr_ctx` pointers remain valid for the duration of the ISR call.
             unsafe {
                 wifi_mac_hard_isr(&mut isr_ctx);
@@ -3748,8 +3822,8 @@ mod tests {
 
         let (b1, l1) = make_hidden_beacon([0x02, 0xAA, 0x00, 0x00, 0x00, 0x01], 1);
         let (b2, l2) = make_hidden_beacon([0x02, 0xAA, 0x00, 0x00, 0x00, 0x02], 1);
-        ctrl.rx_ring.test_inject_hw_rx_frame(0, l1, &b1[..l1]);
-        ctrl.rx_ring.test_inject_hw_rx_frame(1, l2, &b2[..l2]);
+        ctrl.rx_ring_mut().test_inject_hw_rx_frame(0, l1, &b1[..l1]);
+        ctrl.rx_ring_mut().test_inject_hw_rx_frame(1, l2, &b2[..l2]);
 
         let scan_cfg = crate::roam_11kvr::ScanConfig {
             channel_mask: 1u16 << 0,

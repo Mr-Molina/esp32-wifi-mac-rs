@@ -2012,6 +2012,9 @@ impl Default for WifiDmaBuffers {
 /// [`crate::controller::WifiController`] or borrowed from external
 /// internal-SRAM [`WifiDmaBuffers`].
 pub trait RxRingStorage {
+    /// Returns a raw mutable pointer to the underlying RX DMA ring without
+    /// asserting `&mut` aliasing over the ring storage.
+    fn as_rx_ring_ptr(&self) -> *mut WifiRxRing<8, 1600>;
     /// Returns a shared reference to the underlying RX DMA ring.
     fn as_rx_ring(&self) -> &WifiRxRing<8, 1600>;
     /// Returns an exclusive reference to the underlying RX DMA ring.
@@ -2019,6 +2022,11 @@ pub trait RxRingStorage {
 }
 
 impl RxRingStorage for WifiRxRing<8, 1600> {
+    #[inline]
+    fn as_rx_ring_ptr(&self) -> *mut WifiRxRing<8, 1600> {
+        core::ptr::from_ref(self).cast_mut()
+    }
+
     #[inline]
     fn as_rx_ring(&self) -> &WifiRxRing<8, 1600> {
         self
@@ -2032,6 +2040,11 @@ impl RxRingStorage for WifiRxRing<8, 1600> {
 
 impl RxRingStorage for &mut WifiRxRing<8, 1600> {
     #[inline]
+    fn as_rx_ring_ptr(&self) -> *mut WifiRxRing<8, 1600> {
+        core::ptr::from_ref::<WifiRxRing<8, 1600>>(*self).cast_mut()
+    }
+
+    #[inline]
     fn as_rx_ring(&self) -> &WifiRxRing<8, 1600> {
         self
     }
@@ -2039,6 +2052,70 @@ impl RxRingStorage for &mut WifiRxRing<8, 1600> {
     #[inline]
     fn as_rx_ring_mut(&mut self) -> &mut WifiRxRing<8, 1600> {
         self
+    }
+}
+
+impl RxRingStorage for UnsafeCell<WifiRxRing<8, 1600>> {
+    #[inline]
+    fn as_rx_ring_ptr(&self) -> *mut WifiRxRing<8, 1600> {
+        self.get()
+    }
+
+    #[inline]
+    fn as_rx_ring(&self) -> &WifiRxRing<8, 1600> {
+        // JUSTIFICATION: Caller guarantees `WifiRxRing` is not concurrently
+        // mutated by `wifi_mac_hard_isr` (i.e. `!isr_rx_owned`).
+        // SAFETY: `self.get()` points to valid initialized `WifiRxRing`.
+        unsafe { &*self.get() }
+    }
+
+    #[inline]
+    fn as_rx_ring_mut(&mut self) -> &mut WifiRxRing<8, 1600> {
+        self.get_mut()
+    }
+}
+
+/// Raw-pointer handle to an externally allocated [`WifiRxRing<8, 1600>`]
+/// that avoids holding an active `&'a mut` reference across [`WifiController`](crate::controller::WifiController)
+/// while [`wifi_mac_hard_isr`](crate::irq::wifi_mac_hard_isr) owns the ring.
+#[derive(Debug)]
+pub struct ExternalRxRingPtr<'a> {
+    ptr: *mut WifiRxRing<8, 1600>,
+    _marker: core::marker::PhantomData<&'a UnsafeCell<WifiRxRing<8, 1600>>>,
+}
+
+impl<'a> ExternalRxRingPtr<'a> {
+    /// Wraps an externally allocated [`WifiRxRing<8, 1600>`] as a raw pointer.
+    #[inline]
+    #[must_use]
+    pub fn from_mut(ring: &'a mut WifiRxRing<8, 1600>) -> Self {
+        Self {
+            ptr: core::ptr::from_mut(ring),
+            _marker: core::marker::PhantomData,
+        }
+    }
+}
+
+impl RxRingStorage for ExternalRxRingPtr<'_> {
+    #[inline]
+    fn as_rx_ring_ptr(&self) -> *mut WifiRxRing<8, 1600> {
+        self.ptr
+    }
+
+    #[inline]
+    fn as_rx_ring(&self) -> &WifiRxRing<8, 1600> {
+        // JUSTIFICATION: Caller guarantees `WifiRxRing` is not concurrently
+        // mutated by `wifi_mac_hard_isr` (i.e. `!isr_rx_owned`).
+        // SAFETY: `self.ptr` was constructed from a valid `'a` `WifiRxRing`.
+        unsafe { &*self.ptr }
+    }
+
+    #[inline]
+    fn as_rx_ring_mut(&mut self) -> &mut WifiRxRing<8, 1600> {
+        // JUSTIFICATION: Caller guarantees `WifiRxRing` is not concurrently
+        // mutated by `wifi_mac_hard_isr` (i.e. `!isr_rx_owned`).
+        // SAFETY: `self.ptr` was constructed from a valid `'a` `WifiRxRing`.
+        unsafe { &mut *self.ptr }
     }
 }
 
@@ -2091,7 +2168,7 @@ pub trait WifiDmaStorage {
 pub struct InlineWifiDma;
 
 impl WifiDmaStorage for InlineWifiDma {
-    type RxRing = WifiRxRing<8, 1600>;
+    type RxRing = UnsafeCell<WifiRxRing<8, 1600>>;
     type TxSlot = WifiTxSlot<1600>;
 }
 
@@ -2102,7 +2179,7 @@ impl WifiDmaStorage for InlineWifiDma {
 pub struct ExternalWifiDma<'a>(core::marker::PhantomData<&'a mut WifiDmaBuffers>);
 
 impl<'a> WifiDmaStorage for ExternalWifiDma<'a> {
-    type RxRing = &'a mut WifiRxRing<8, 1600>;
+    type RxRing = ExternalRxRingPtr<'a>;
     type TxSlot = &'a mut WifiTxSlot<1600>;
 }
 

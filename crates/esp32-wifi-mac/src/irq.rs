@@ -16,7 +16,6 @@ use portable_atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize};
 
 use crate::dma_ring::{RxPop, WifiRxCtrl, WifiRxRing};
 use crate::lmac_mmio::VifId;
-use crate::lmac_mmio::WifiMmioBus;
 use crate::regs;
 
 /// Interrupt status bit indicating scan completion (`1 << 12`).
@@ -677,18 +676,29 @@ impl<const N: usize> Default for IsrRawRxQueue<N> {
     }
 }
 
+/// Host/test-only `&self + Sync` MMIO bus interface for [`WifiIsrContext`] so
+/// [`wifi_mac_hard_isr`] never materializes `&mut dyn WifiMmioBus` on host.
+pub trait IsrMmioBus: Sync {
+    /// Reads a 32-bit register from `addr`.
+    fn isr_read_reg(&self, addr: u32) -> u32;
+    /// Writes `val` to the 32-bit register at `addr`.
+    fn isr_write_reg(&self, addr: u32, val: u32);
+    /// Issues a memory write barrier / fence.
+    fn isr_mem_barrier(&self);
+}
+
 /// Context passed to [`wifi_mac_hard_isr`] for IRAM-only RX DMA draining,
 /// TX slot completion acknowledgement, and interrupt clearing.
 pub struct WifiIsrContext {
     rx_ring: *mut WifiRxRing<8, 1600>,
     raw_rx_ready: AtomicBool,
     raw_rx_queue: Option<NonNull<IsrRawRxQueue<ISR_RAW_RX_CAP>>>,
-    bus: *mut dyn WifiMmioBus,
+    bus: Option<NonNull<dyn IsrMmioBus>>,
 }
 
 impl WifiIsrContext {
     /// Creates a new [`WifiIsrContext`] bound to `rx_ring`, optional
-    /// `raw_rx_queue`, and MMIO `bus`.
+    /// `raw_rx_queue`, and optional host/test MMIO `bus` (`&dyn IsrMmioBus`).
     ///
     /// # Safety
     ///
@@ -699,13 +709,19 @@ impl WifiIsrContext {
     pub unsafe fn new<'a>(
         rx_ring: *mut WifiRxRing<8, 1600>,
         raw_rx_queue: Option<&'a IsrRawRxQueue<ISR_RAW_RX_CAP>>,
-        bus: *mut (dyn WifiMmioBus + 'a),
+        bus: Option<&'a (dyn IsrMmioBus + 'a)>,
     ) -> Self {
         let raw_rx_queue = raw_rx_queue.map(NonNull::from);
         let has_queue = raw_rx_queue.is_some();
-        // JUSTIFICATION: Erase lifetime on `bus` trait-object pointer for C ABI context.
-        // SAFETY: Caller guarantees `bus` outlives `WifiIsrContext`.
-        let erased_bus: *mut (dyn WifiMmioBus + 'static) = unsafe { core::mem::transmute(bus) };
+        let erased_bus = bus.map(|b| {
+            let ptr: *const (dyn IsrMmioBus + 'a) = core::ptr::from_ref(b);
+            // JUSTIFICATION: Erase lifetime on `&dyn IsrMmioBus` for C ABI context.
+            // SAFETY: Caller guarantees `bus` outlives `WifiIsrContext` and is `Sync`.
+            let static_ptr: *mut (dyn IsrMmioBus + 'static) =
+                unsafe { core::mem::transmute(ptr.cast_mut()) };
+            // SAFETY: `ptr` came from a valid reference, so it is non-null.
+            unsafe { NonNull::new_unchecked(static_ptr) }
+        });
         Self {
             rx_ring,
             raw_rx_ready: AtomicBool::new(has_queue),
@@ -740,40 +756,134 @@ impl WifiIsrContext {
     }
 }
 
-#[cfg(all(target_arch = "xtensa", feature = "esp32"))]
+#[cfg(target_os = "none")]
 #[inline(always)]
-#[link_section = ".iram1.text"]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+const fn isr_reg_map() -> &'static crate::hal::ChipRegOffsets {
+    use crate::hal::ChipLmacHal;
+    #[cfg(feature = "esp32")]
+    {
+        &crate::hal::Esp32Chip::REG_MAP
+    }
+    #[cfg(feature = "esp32s2")]
+    {
+        &crate::hal::Esp32S2Chip::REG_MAP
+    }
+    #[cfg(feature = "esp32s3")]
+    {
+        &crate::hal::Esp32S3Chip::REG_MAP
+    }
+    #[cfg(feature = "esp32c2")]
+    {
+        &crate::hal::Esp32C2Chip::REG_MAP
+    }
+    #[cfg(feature = "esp32c3")]
+    {
+        &crate::hal::Esp32C3Chip::REG_MAP
+    }
+    #[cfg(feature = "esp32c6")]
+    {
+        &crate::hal::Esp32C6Chip::REG_MAP
+    }
+}
+
+#[cfg(target_os = "none")]
+#[inline(always)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+fn isr_is_valid_read_addr(addr: u32) -> bool {
+    use crate::hal::ChipLmacHal;
+    #[cfg(feature = "esp32")]
+    {
+        crate::hal::Esp32Chip::is_valid_mmio_read_addr(addr)
+    }
+    #[cfg(feature = "esp32s2")]
+    {
+        crate::hal::Esp32S2Chip::is_valid_mmio_read_addr(addr)
+    }
+    #[cfg(feature = "esp32s3")]
+    {
+        crate::hal::Esp32S3Chip::is_valid_mmio_read_addr(addr)
+    }
+    #[cfg(feature = "esp32c2")]
+    {
+        crate::hal::Esp32C2Chip::is_valid_mmio_read_addr(addr)
+    }
+    #[cfg(feature = "esp32c3")]
+    {
+        crate::hal::Esp32C3Chip::is_valid_mmio_read_addr(addr)
+    }
+    #[cfg(feature = "esp32c6")]
+    {
+        crate::hal::Esp32C6Chip::is_valid_mmio_read_addr(addr)
+    }
+}
+
+#[cfg(target_os = "none")]
+#[inline(always)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+fn isr_is_valid_write_addr(addr: u32) -> bool {
+    use crate::hal::ChipLmacHal;
+    #[cfg(feature = "esp32")]
+    {
+        crate::hal::Esp32Chip::is_valid_mmio_write_addr(addr)
+    }
+    #[cfg(feature = "esp32s2")]
+    {
+        crate::hal::Esp32S2Chip::is_valid_mmio_write_addr(addr)
+    }
+    #[cfg(feature = "esp32s3")]
+    {
+        crate::hal::Esp32S3Chip::is_valid_mmio_write_addr(addr)
+    }
+    #[cfg(feature = "esp32c2")]
+    {
+        crate::hal::Esp32C2Chip::is_valid_mmio_write_addr(addr)
+    }
+    #[cfg(feature = "esp32c3")]
+    {
+        crate::hal::Esp32C3Chip::is_valid_mmio_write_addr(addr)
+    }
+    #[cfg(feature = "esp32c6")]
+    {
+        crate::hal::Esp32C6Chip::is_valid_mmio_write_addr(addr)
+    }
+}
+
+#[cfg(target_os = "none")]
+#[inline(always)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 fn isr_mmio_read(addr: u32) -> u32 {
-    if !regs::is_valid_wifi_mmio_read_addr(addr) {
+    if !isr_is_valid_read_addr(addr) {
         return 0;
     }
     // JUSTIFICATION: Direct IRAM MMIO read avoids `.rodata` vtable dispatch
-    // through `dyn WifiMmioBus` when SPI flash cache is disabled.
-    // SAFETY: `addr` passed `is_valid_wifi_mmio_read_addr` confirming alignment
-    // and membership in ESP32 Wi-Fi MAC MMIO space.
+    // and `&mut dyn WifiMmioBus` aliasing when SPI flash cache is disabled.
+    // SAFETY: `addr` passed chip-specific `is_valid_mmio_read_addr` confirming
+    // alignment and membership in Wi-Fi MAC MMIO space.
     unsafe { core::ptr::read_volatile(addr as *const u32) }
 }
 
-#[cfg(all(target_arch = "xtensa", feature = "esp32"))]
+#[cfg(target_os = "none")]
 #[inline(always)]
-#[link_section = ".iram1.text"]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 fn isr_mmio_write(addr: u32, val: u32) {
-    if !regs::is_valid_wifi_mmio_write_addr(addr) {
+    if !isr_is_valid_write_addr(addr) {
         return;
     }
     // JUSTIFICATION: Direct IRAM MMIO write avoids `.rodata` vtable dispatch
-    // through `dyn WifiMmioBus` when SPI flash cache is disabled.
-    // SAFETY: `addr` passed `is_valid_wifi_mmio_write_addr` confirming alignment
-    // and membership in writable ESP32 Wi-Fi MAC MMIO space.
+    // and `&mut dyn WifiMmioBus` aliasing when SPI flash cache is disabled.
+    // SAFETY: `addr` passed chip-specific `is_valid_mmio_write_addr` confirming
+    // alignment and membership in writable Wi-Fi MAC MMIO space.
     unsafe {
         core::ptr::write_volatile(addr as *mut u32, val);
     }
 }
 
-#[cfg(all(target_arch = "xtensa", feature = "esp32"))]
+#[cfg(target_os = "none")]
 #[inline(always)]
-#[link_section = ".iram1.text"]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 fn isr_mmio_barrier() {
+    #[cfg(target_arch = "xtensa")]
     // JUSTIFICATION: Drains Xtensa MMIO writes in IRAM without vtable dispatch.
     // SAFETY: `memw` only orders processor memory/MMIO transactions.
     unsafe {
@@ -783,35 +893,35 @@ fn isr_mmio_barrier() {
 }
 
 /// Reloads the hardware RX DMA descriptor pointer from IRAM using direct
-/// volatile MMIO on ESP32 Xtensa (zero `.rodata` vtable dispatch) or via `bus`
-/// on host/other targets, restarting `RX_BASE_DSCR_REG` if hardware stopped at
-/// a former null-terminated tail (`RX_NEXT_DSCR_REG == 0x3FF0_0000`).
+/// volatile MMIO on bare-metal MCU targets (zero `.rodata` vtable dispatch and
+/// zero `&mut dyn WifiMmioBus` aliasing), restarting `rx_base_dscr` if
+/// hardware stopped at a former null-terminated tail (`rx_next_dscr == 0x3FF0_0000`).
 ///
 /// Returns `true` if `RX_CTRL_BIT_RELOAD` cleared within [`ISR_MAX_RX_RELOAD_POLLS`],
 /// or `false` on timeout.
 // DEVIATION R5-1: File-wide assertion ratio in irq.rs is below 2.0 under S-5, and ISR bool helper cannot return Result. Approved by Jose Molina on 2026-12-14.
-// DEVIATION R8-8: Conditional compilation selects direct volatile Xtensa MMIO in IRAM versus generic WifiMmioBus on host/other targets. Approved by Jose Molina on 2026-12-14.
-// DEVIATION R9-6: Trait object `&mut dyn WifiMmioBus` matches cross-target ISR context bus signature with zero recursion. Approved by Jose Molina on 2026-12-14.
-#[cfg(all(target_arch = "xtensa", feature = "esp32"))]
-#[link_section = ".iram1.text"]
+// DEVIATION R8-8: Conditional compilation selects direct volatile MCU MMIO in IRAM versus `&dyn IsrMmioBus` on host targets. Approved by Jose Molina on 2026-12-14.
+#[cfg(target_os = "none")]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 fn reload_rx_dma_iram(ring: &WifiRxRing<8, 1600>) -> bool {
+    let map = isr_reg_map();
     crate::phy_bridge::with_mmio_rmw_lock(|| {
-        let r = isr_mmio_read(regs::RX_CTRL_REG);
-        isr_mmio_write(regs::RX_CTRL_REG, r | regs::RX_CTRL_BIT_RELOAD);
+        let r = isr_mmio_read(map.rx_ctrl);
+        isr_mmio_write(map.rx_ctrl, r | regs::RX_CTRL_BIT_RELOAD);
         isr_mmio_barrier();
         let mut reloaded = false;
         for _ in 0..ISR_MAX_RX_RELOAD_POLLS {
-            if (isr_mmio_read(regs::RX_CTRL_REG) & regs::RX_CTRL_BIT_RELOAD) == 0 {
+            if (isr_mmio_read(map.rx_ctrl) & regs::RX_CTRL_BIT_RELOAD) == 0 {
                 reloaded = true;
                 break;
             }
             core::hint::spin_loop();
         }
-        if isr_mmio_read(regs::RX_NEXT_DSCR_REG) == 0x3FF0_0000 {
-            let last = isr_mmio_read(regs::RX_LAST_DSCR_REG);
+        if isr_mmio_read(map.rx_next_dscr) == 0x3FF0_0000 {
+            let last = isr_mmio_read(map.rx_last_dscr);
             if let Some(restart) = ring.restart_addr_after_last_dscr(last) {
                 isr_mmio_barrier();
-                isr_mmio_write(regs::RX_BASE_DSCR_REG, restart);
+                isr_mmio_write(map.rx_base_dscr, restart);
                 isr_mmio_barrier();
             }
         }
@@ -819,34 +929,32 @@ fn reload_rx_dma_iram(ring: &WifiRxRing<8, 1600>) -> bool {
     })
 }
 
-/// Reloads the hardware RX DMA descriptor pointer via `bus` on non-ESP32 or host targets.
+/// Reloads the hardware RX DMA descriptor pointer via `&dyn IsrMmioBus` on host targets.
 ///
 /// Returns `true` if `RX_CTRL_BIT_RELOAD` cleared within [`ISR_MAX_RX_RELOAD_POLLS`],
 /// or `false` on timeout.
 // DEVIATION R5-1: File-wide assertion ratio in irq.rs is below 2.0 under S-5, and ISR bool helper cannot return Result. Approved by Jose Molina on 2026-12-14.
-// DEVIATION R8-8: Conditional compilation selects generic WifiMmioBus on non-ESP32/host targets and `.iram1.text` on Xtensa. Approved by Jose Molina on 2026-12-14.
-// DEVIATION R9-6: Trait object `&mut dyn WifiMmioBus` matches cross-target ISR context bus signature with zero recursion. Approved by Jose Molina on 2026-12-14.
-#[cfg(not(all(target_arch = "xtensa", feature = "esp32")))]
-#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
-fn reload_rx_dma_iram(bus: &mut dyn WifiMmioBus, ring: &WifiRxRing<8, 1600>) -> bool {
+// DEVIATION R8-8: Conditional compilation selects `&dyn IsrMmioBus` on host targets and direct volatile MMIO on MCU targets. Approved by Jose Molina on 2026-12-14.
+#[cfg(not(target_os = "none"))]
+fn reload_rx_dma_iram(bus: &dyn IsrMmioBus, ring: &WifiRxRing<8, 1600>) -> bool {
     crate::phy_bridge::with_mmio_rmw_lock(|| {
-        let r = bus.read_reg(regs::RX_CTRL_REG);
-        bus.write_reg(regs::RX_CTRL_REG, r | regs::RX_CTRL_BIT_RELOAD);
-        bus.mem_barrier();
+        let r = bus.isr_read_reg(regs::RX_CTRL_REG);
+        bus.isr_write_reg(regs::RX_CTRL_REG, r | regs::RX_CTRL_BIT_RELOAD);
+        bus.isr_mem_barrier();
         let mut reloaded = false;
         for _ in 0..ISR_MAX_RX_RELOAD_POLLS {
-            if (bus.read_reg(regs::RX_CTRL_REG) & regs::RX_CTRL_BIT_RELOAD) == 0 {
+            if (bus.isr_read_reg(regs::RX_CTRL_REG) & regs::RX_CTRL_BIT_RELOAD) == 0 {
                 reloaded = true;
                 break;
             }
             core::hint::spin_loop();
         }
-        if bus.read_reg(regs::RX_NEXT_DSCR_REG) == 0x3FF0_0000 {
-            let last = bus.read_reg(regs::RX_LAST_DSCR_REG);
+        if bus.isr_read_reg(regs::RX_NEXT_DSCR_REG) == 0x3FF0_0000 {
+            let last = bus.isr_read_reg(regs::RX_LAST_DSCR_REG);
             if let Some(restart) = ring.restart_addr_after_last_dscr(last) {
-                bus.mem_barrier();
-                bus.write_reg(regs::RX_BASE_DSCR_REG, restart);
-                bus.mem_barrier();
+                bus.isr_mem_barrier();
+                bus.isr_write_reg(regs::RX_BASE_DSCR_REG, restart);
+                bus.isr_mem_barrier();
             }
         }
         reloaded
@@ -898,51 +1006,53 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
     // SAFETY: Exclusive ISR access to `WifiIsrContext` checked non-null above.
     let ctx_ref = unsafe { &mut *ctx };
 
-    #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
+    #[cfg(target_os = "none")]
     let status = {
-        let st = isr_mmio_read(regs::INT_STATUS_REG);
+        let map = isr_reg_map();
+        let st = isr_mmio_read(map.int_status);
         let handled = st & regs::INT_HANDLED_MASK;
         if handled != 0 {
-            isr_mmio_write(regs::INT_CLEAR_REG, handled);
+            isr_mmio_write(map.int_clear, handled);
             isr_mmio_barrier();
-            // Read-back flushes posted INT_CLEAR_REG write across the Xtensa peripheral bridge.
-            let _ = isr_mmio_read(regs::INT_STATUS_REG);
+            // Read-back flushes posted int_clear write across the peripheral bridge.
+            let _ = isr_mmio_read(map.int_status);
         }
         if (st & (regs::INT_TX_DONE | regs::INT_TX_COLL | regs::INT_TX_TIMEOUT)) != 0 {
-            let tx_done = isr_mmio_read(regs::TX_DONE_STATUS_REG);
+            let tx_done = isr_mmio_read(map.tx_done_status);
             if tx_done != 0 {
-                isr_mmio_write(regs::TX_DONE_CLEAR_REG, tx_done);
+                isr_mmio_write(map.tx_done_clear, tx_done);
                 isr_mmio_barrier();
             }
         }
         st
     };
 
-    #[cfg(not(all(target_arch = "xtensa", feature = "esp32")))]
+    #[cfg(not(target_os = "none"))]
     let bus = {
-        if ctx_ref.bus.is_null() {
+        let Some(bus_ptr) = ctx_ref.bus else {
             return;
-        }
-        // JUSTIFICATION: `ctx_ref.bus` was checked non-null and points to a valid MMIO bus.
-        // SAFETY: Caller guarantees `bus` outlives the ISR invocation.
-        unsafe { &mut *ctx_ref.bus }
+        };
+        // JUSTIFICATION: `ctx_ref.bus` was checked `Some` and points to a `Sync` `IsrMmioBus`.
+        // SAFETY: Caller guarantees `bus` outlives the ISR invocation; shared `&dyn IsrMmioBus`
+        // never materializes `&mut`.
+        unsafe { bus_ptr.as_ref() }
     };
 
-    #[cfg(not(all(target_arch = "xtensa", feature = "esp32")))]
+    #[cfg(not(target_os = "none"))]
     let status = {
-        let st = bus.read_reg(regs::INT_STATUS_REG);
+        let st = bus.isr_read_reg(regs::INT_STATUS_REG);
         let handled = st & regs::INT_HANDLED_MASK;
         if handled != 0 {
-            bus.write_reg(regs::INT_CLEAR_REG, handled);
-            bus.mem_barrier();
+            bus.isr_write_reg(regs::INT_CLEAR_REG, handled);
+            bus.isr_mem_barrier();
             // Read-back flushes posted INT_CLEAR_REG write on the MMIO bus.
-            let _ = bus.read_reg(regs::INT_STATUS_REG);
+            let _ = bus.isr_read_reg(regs::INT_STATUS_REG);
         }
         if (st & (regs::INT_TX_DONE | regs::INT_TX_COLL | regs::INT_TX_TIMEOUT)) != 0 {
-            let tx_done = bus.read_reg(regs::TX_DONE_STATUS_REG);
+            let tx_done = bus.isr_read_reg(regs::TX_DONE_STATUS_REG);
             if tx_done != 0 {
-                bus.write_reg(regs::TX_DONE_CLEAR_REG, tx_done);
-                bus.mem_barrier();
+                bus.isr_write_reg(regs::TX_DONE_CLEAR_REG, tx_done);
+                bus.isr_mem_barrier();
             }
         }
         st
@@ -978,9 +1088,9 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
                 }
 
                 if recycled > 0 {
-                    #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
+                    #[cfg(target_os = "none")]
                     let reloaded = reload_rx_dma_iram(rx_ring);
-                    #[cfg(not(all(target_arch = "xtensa", feature = "esp32")))]
+                    #[cfg(not(target_os = "none"))]
                     let reloaded = reload_rx_dma_iram(bus, rx_ring);
                     if !reloaded {
                         WIFI_IRQ_NOTIFY
@@ -1229,30 +1339,29 @@ mod tests {
     }
 
     struct StuckReloadBus {
-        regs_status: u32,
-        reload_reads: core::cell::Cell<u32>,
+        regs_status: core::sync::atomic::AtomicU32,
+        reload_reads: core::sync::atomic::AtomicU32,
     }
 
-    impl WifiMmioBus for StuckReloadBus {
-        fn read_reg(&self, addr: u32) -> u32 {
+    impl IsrMmioBus for StuckReloadBus {
+        fn isr_read_reg(&self, addr: u32) -> u32 {
             if addr == regs::RX_CTRL_REG {
-                self.reload_reads.set(self.reload_reads.get() + 1);
+                self.reload_reads.fetch_add(1, Ordering::Relaxed);
                 return regs::RX_CTRL_BIT_RELOAD;
             }
             if addr == regs::INT_STATUS_REG {
-                return self.regs_status;
+                return self.regs_status.load(Ordering::Acquire);
             }
             0
         }
 
-        fn write_reg(&mut self, addr: u32, val: u32) {
+        fn isr_write_reg(&self, addr: u32, val: u32) {
             if addr == regs::INT_CLEAR_REG {
-                self.regs_status &= !val;
+                self.regs_status.fetch_and(!val, Ordering::Release);
             }
         }
 
-        fn delay_us(&mut self, _us: u32) {}
-        fn mem_barrier(&mut self) {}
+        fn isr_mem_barrier(&self) {}
     }
 
     #[test]
@@ -1275,13 +1384,12 @@ mod tests {
         }
 
         let raw_queue = IsrRawRxQueue::<ISR_RAW_RX_CAP>::new();
-        let mut bus = StuckReloadBus {
-            regs_status: regs::INT_RX_MASK,
-            reload_reads: core::cell::Cell::new(0),
+        let bus = StuckReloadBus {
+            regs_status: core::sync::atomic::AtomicU32::new(regs::INT_RX_MASK),
+            reload_reads: core::sync::atomic::AtomicU32::new(0),
         };
-        let bus_ptr: *mut dyn WifiMmioBus = &mut bus;
         // SAFETY: All pointers live for the ISR call.
-        let mut ctx = unsafe { WifiIsrContext::new(&mut ring, Some(&raw_queue), bus_ptr) };
+        let mut ctx = unsafe { WifiIsrContext::new(&mut ring, Some(&raw_queue), Some(&bus)) };
         // SAFETY: `ctx` pointers are valid.
         unsafe {
             wifi_mac_hard_isr(&mut ctx);
@@ -1289,7 +1397,7 @@ mod tests {
 
         assert_eq!(raw_queue.len(), 0, "nonzero rx_state frame must not queue");
         assert_eq!(WIFI_IRQ_NOTIFY.rx_reload_timeouts(), 1);
-        assert!(bus.reload_reads.get() <= ISR_MAX_RX_RELOAD_POLLS + 2);
+        assert!(bus.reload_reads.load(Ordering::Relaxed) <= ISR_MAX_RX_RELOAD_POLLS + 2);
         WIFI_IRQ_NOTIFY.reset();
     }
 }

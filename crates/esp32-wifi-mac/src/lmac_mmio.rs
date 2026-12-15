@@ -439,10 +439,8 @@ impl<C: crate::hal::ChipLmacHal> HardwareWifiMmioBus<C> {
     }
 }
 
-static REJECTED_MMIO_READS: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0);
-static REJECTED_MMIO_WRITES: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0);
+static REJECTED_MMIO_READS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static REJECTED_MMIO_WRITES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static LAST_REJECTED_MMIO_READ_ADDR: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 static LAST_REJECTED_MMIO_WRITE_ADDR: core::sync::atomic::AtomicU32 =
@@ -616,10 +614,10 @@ impl<C: crate::hal::ChipLmacHal> WifiMmioBus for HardwareWifiMmioBus<C> {
 /// trigger-gated TX completion, and records barrier/delay telemetry.
 /// Fully `#![no_std]`, zero heap allocation, and zero `unsafe`.
 #[cfg(any(test, not(target_os = "none")))]
-#[derive(Debug, Clone)]
 pub struct MockWifiMmioBus {
-    regs: [(u32, u32); 512],
-    count: usize,
+    regs: core::cell::UnsafeCell<[(u32, u32); 512]>,
+    count: core::cell::UnsafeCell<usize>,
+    lock: core::sync::atomic::AtomicBool,
     /// When `true`, `MAC_INIT_REG_3D24` returns bit 0 set once bit 1 is set.
     pub auto_init_3d24: bool,
     /// When `true`, reading `TX_DONE_STATUS_REG` returns bit 0 set while TX
@@ -661,13 +659,42 @@ impl Default for MockWifiMmioBus {
 }
 
 #[cfg(any(test, not(target_os = "none")))]
+impl Clone for MockWifiMmioBus {
+    fn clone(&self) -> Self {
+        self.with_bus_lock(|| {
+            // SAFETY: Protected by `self.lock`; no concurrent writer.
+            let (regs, count) = unsafe { (*self.regs.get(), *self.count.get()) };
+            Self {
+                regs: core::cell::UnsafeCell::new(regs),
+                count: core::cell::UnsafeCell::new(count),
+                lock: core::sync::atomic::AtomicBool::new(false),
+                auto_init_3d24: self.auto_init_3d24,
+                auto_tx_done: self.auto_tx_done,
+                auto_tx_status: self.auto_tx_status,
+                auto_tx_err: self.auto_tx_err,
+                auto_clear_tx_active_on_abort_reset: self.auto_clear_tx_active_on_abort_reset,
+                stuck_rng: self.stuck_rng,
+                rng_state: Cell::new(self.rng_state.get()),
+                write_count: self.write_count,
+                rx_ctrl_reload_count: self.rx_ctrl_reload_count,
+                last_tx_plcp0_triggered: self.last_tx_plcp0_triggered,
+                crypto_ctrl_at_tx_trigger: self.crypto_ctrl_at_tx_trigger,
+                barrier_count: self.barrier_count,
+                delay_us_total: self.delay_us_total,
+            }
+        })
+    }
+}
+
+#[cfg(any(test, not(target_os = "none")))]
 impl MockWifiMmioBus {
     /// Creates an empty [`MockWifiMmioBus`].
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            regs: [(0, 0); 512],
-            count: 0,
+            regs: core::cell::UnsafeCell::new([(0, 0); 512]),
+            count: core::cell::UnsafeCell::new(0),
+            lock: core::sync::atomic::AtomicBool::new(false),
             auto_init_3d24: false,
             auto_tx_done: false,
             auto_tx_status: 0,
@@ -684,17 +711,43 @@ impl MockWifiMmioBus {
         }
     }
 
+    fn with_bus_lock<R>(&self, f: impl FnOnce() -> R) -> R {
+        while self
+            .lock
+            .compare_exchange_weak(
+                false,
+                true,
+                core::sync::atomic::Ordering::Acquire,
+                core::sync::atomic::Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        let res = f();
+        self.lock
+            .store(false, core::sync::atomic::Ordering::Release);
+        res
+    }
+
     /// Returns the current value of the register at `addr`, or 0 if unwritten.
     #[must_use]
     pub fn reg(&self, addr: u32) -> u32 {
-        let mut idx = 0;
-        while idx < self.count {
-            if self.regs[idx].0 == addr {
-                return self.regs[idx].1;
+        self.with_bus_lock(|| {
+            // SAFETY: Protected by `self.lock`; no concurrent writer.
+            unsafe {
+                let count = *self.count.get();
+                let regs = &*self.regs.get();
+                let mut idx = 0;
+                while idx < count {
+                    if regs[idx].0 == addr {
+                        return regs[idx].1;
+                    }
+                    idx += 1;
+                }
+                0
             }
-            idx += 1;
-        }
-        0
+        })
     }
 
     /// Sets or updates the stored register value at `addr`.
@@ -703,24 +756,35 @@ impl MockWifiMmioBus {
     /// Panics if `addr` is misaligned, outside the ESP32 Wi-Fi/eFuse/DPORT
     /// MMIO allowlist, or if the 512-entry mock register table overflows.
     pub fn set_reg(&mut self, addr: u32, val: u32) {
+        self.set_reg_sync(addr, val);
+    }
+
+    fn set_reg_sync(&self, addr: u32, val: u32) {
         assert!(
             crate::hal::is_valid_any_chip_mmio_read_addr(addr),
             "MockWifiMmioBus: invalid or misaligned MMIO address 0x{addr:08X}"
         );
-        let mut idx = 0;
-        while idx < self.count {
-            if self.regs[idx].0 == addr {
-                self.regs[idx].1 = val;
-                return;
+        self.with_bus_lock(|| {
+            // SAFETY: Protected by `self.lock`; exclusive access to `regs` and `count`.
+            unsafe {
+                let count = &mut *self.count.get();
+                let regs = &mut *self.regs.get();
+                let mut idx = 0;
+                while idx < *count {
+                    if regs[idx].0 == addr {
+                        regs[idx].1 = val;
+                        return;
+                    }
+                    idx += 1;
+                }
+                assert!(
+                    *count < regs.len(),
+                    "MockWifiMmioBus register capacity (512) exceeded"
+                );
+                regs[*count] = (addr, val);
+                *count += 1;
             }
-            idx += 1;
-        }
-        assert!(
-            self.count < self.regs.len(),
-            "MockWifiMmioBus register capacity (512) exceeded"
-        );
-        self.regs[self.count] = (addr, val);
-        self.count += 1;
+        });
     }
 
     #[inline]
@@ -871,6 +935,37 @@ impl WifiMmioBus for MockWifiMmioBus {
     fn mem_barrier(&mut self) {
         self.barrier_count = self.barrier_count.saturating_add(1);
     }
+}
+
+// JUSTIFICATION: Host/test mock bus protects `regs` and `count` with
+// `with_mmio_rmw_lock`; `rng_state` is only accessed in `&mut self` `read_reg`.
+// SAFETY: `IsrMmioBus` methods synchronize register table access via `with_mmio_rmw_lock`.
+#[cfg(any(test, not(target_os = "none")))]
+unsafe impl Sync for MockWifiMmioBus {}
+
+#[cfg(any(test, not(target_os = "none")))]
+impl crate::irq::IsrMmioBus for MockWifiMmioBus {
+    fn isr_read_reg(&self, addr: u32) -> u32 {
+        self.reg(addr)
+    }
+
+    fn isr_write_reg(&self, addr: u32, val: u32) {
+        self.set_reg_sync(addr, val);
+        if addr == regs::INT_CLEAR_REG {
+            let cur = self.reg(regs::INT_STATUS_REG);
+            self.set_reg_sync(regs::INT_STATUS_REG, cur & !val);
+        } else if addr == regs::TX_DONE_CLEAR_REG {
+            let cur = self.reg(regs::TX_DONE_STATUS_REG);
+            self.set_reg_sync(regs::TX_DONE_STATUS_REG, cur & !val);
+        } else if addr == regs::TX_ERR_CLEAR_REG {
+            let cur = self.reg(regs::TX_ERR_STATUS_REG);
+            self.set_reg_sync(regs::TX_ERR_STATUS_REG, cur & !val);
+        } else if addr == regs::RX_CTRL_REG && (val & regs::RX_CTRL_BIT_RELOAD) != 0 {
+            self.set_reg_sync(regs::RX_CTRL_REG, val & !regs::RX_CTRL_BIT_RELOAD);
+        }
+    }
+
+    fn isr_mem_barrier(&self) {}
 }
 
 /// Validates a DMA descriptor address for alignment and (on Xtensa) ESP32
@@ -1252,7 +1347,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         [
             tx_err_status,
             self.bus.read_reg(C::REG_MAP.tx_pmd_slots[slot.index()]),
-            self.bus.read_reg(C::REG_MAP.tx_plcp0_trig_slots[slot.index()]),
+            self.bus
+                .read_reg(C::REG_MAP.tx_plcp0_trig_slots[slot.index()]),
             self.bus.read_reg(C::REG_MAP.tx_plcp1_slots[slot.index()]),
             self.bus.read_reg(C::REG_MAP.int_status),
             coex_prio,
@@ -1829,7 +1925,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             match bssid {
                 Some(addr) => {
                     let low = u32::from_le_bytes([addr[0], addr[1], addr[2], addr[3]]);
-                    self.bus.write_reg(C::REG_MAP.bssid_filter_low_reg(slot), low);
+                    self.bus
+                        .write_reg(C::REG_MAP.bssid_filter_low_reg(slot), low);
 
                     let high_set_cur = self.bus.read_reg(C::REG_MAP.bssid_filter_high_reg(slot));
                     let high_val = (high_set_cur & 0xFFFF_0000)
@@ -2002,7 +2099,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         let ctrl1 = C::REG_MAP.sta_mac_mask_high_ctrl_reg(1);
         let cur1 = self.bus.read_reg(ctrl1);
         self.bus.write_reg(ctrl1, cur1 & !regs::STA_MAC_BIT_ENABLE);
-        self.bus.write_reg(C::REG_MAP.sta_mac_low_reg(1), 0x0000_0001);
+        self.bus
+            .write_reg(C::REG_MAP.sta_mac_low_reg(1), 0x0000_0001);
         self.bus.write_reg(C::REG_MAP.sta_mac_high_reg(1), 0);
         self.bus
             .write_reg(C::REG_MAP.sta_mac_mask_low_reg(1), 0x0000_0001);
@@ -2734,7 +2832,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             self.configure_edca_slot_locked(slot, edca, 512);
 
             // 2. Program PLCP1 parameters.
-            self.bus.write_reg(C::REG_MAP.tx_plcp1_slots[slot.index()], plcp1);
+            self.bus
+                .write_reg(C::REG_MAP.tx_plcp1_slots[slot.index()], plcp1);
 
             // 3. Program PLCP2 antenna word directly matching `libpp.a::mac_tx_set_plcp2`.
             let plcp2_reg = C::REG_MAP.tx_plcp1_slots[slot.index()]
@@ -2853,7 +2952,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
                 }
                 // Write only this slot's W1C bit (avoid clobbering other slots).
                 self.bus.write_reg(regs::TX_DONE_CLEAR_REG, done_mask);
-                self.bus.write_reg(C::REG_MAP.tx_plcp0_trig_slots[slot.index()], 0);
+                self.bus
+                    .write_reg(C::REG_MAP.tx_plcp0_trig_slots[slot.index()], 0);
                 self.bus.mem_barrier();
                 if status == 0 {
                     return (TxPollStatus::Completed, false);
@@ -3023,8 +3123,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             (sniffer_val & !(regs::SNIFFER_CTRL_ENABLE_BIT | regs::SNIFFER_CTRL_SET_MASK))
                 | regs::SNIFFER_CTRL_CLEAR_MASK
         };
-        self.bus
-            .write_reg(C::REG_MAP.rx_sniffer_ctrl, next_sniffer);
+        self.bus.write_reg(C::REG_MAP.rx_sniffer_ctrl, next_sniffer);
 
         let pol = self.bus.read_reg(C::REG_MAP.rx_policy_base);
         let next_pol = if enable {
