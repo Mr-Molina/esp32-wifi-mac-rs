@@ -2249,8 +2249,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
     }
 
     /// Configures the 802.11r `R0KH-ID` and initializes `PMK-R0` if connected with an FT AKM.
-    pub fn set_ft_r0kh_id(&mut self, r0kh_id: &[u8]) {
-        self.tx.get_mut().sta.set_ft_r0kh_id(r0kh_id);
+    pub fn set_ft_r0kh_id(&mut self, r0kh_id: &[u8]) -> Result<(), crate::sta_fsm::StaError> {
+        self.tx.get_mut().sta.set_ft_r0kh_id(r0kh_id)
     }
 
     /// Returns the currently installed STA pairwise Temporal Key (`TK`) for tests.

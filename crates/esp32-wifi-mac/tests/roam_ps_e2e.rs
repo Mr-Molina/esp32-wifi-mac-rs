@@ -1174,7 +1174,7 @@ fn roam_80211v_btm_and_80211r_ft_seamless_roam() {
     assert_eq!(ctrl.state(), StaState::Connected);
 
     // Seed FT R0KH-ID for mobility domain, then inject 802.11v BTM Request -> AP2 (ch 6).
-    ctrl.set_ft_r0kh_id(r0kh_id);
+    ctrl.set_ft_r0kh_id(r0kh_id).expect("set_ft_r0kh_id");
     let mut btm_req = [0u8; 64];
     btm_req[0] = 0xD0;
     btm_req[4..10].copy_from_slice(&STA_MAC);
@@ -1569,7 +1569,7 @@ fn roam_80211r_ft_rejects_unauthenticated_reassoc_resp() {
     ctrl.poll(now).expect("poll M3");
     assert_eq!(ctrl.state(), StaState::Connected);
 
-    ctrl.set_ft_r0kh_id(r0kh_id);
+    ctrl.set_ft_r0kh_id(r0kh_id).expect("set_ft_r0kh_id");
     let mut btm_req = [0u8; 46];
     btm_req[0] = 0xD0;
     btm_req[4..10].copy_from_slice(&STA_MAC);

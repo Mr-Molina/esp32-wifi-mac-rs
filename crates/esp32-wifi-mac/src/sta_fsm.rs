@@ -1347,35 +1347,35 @@ impl StaMacCore {
     }
 
     /// Configures the 802.11r `R0KH-ID` and derives `PMK-R0` if connected with an FT AKM.
-    pub fn set_ft_r0kh_id(&mut self, r0kh_id: &[u8]) {
+    pub fn set_ft_r0kh_id(&mut self, r0kh_id: &[u8]) -> Result<(), StaError> {
         if self.state != StaState::Connected {
-            return;
+            return Err(StaError::NotConnected);
         }
         let Some((mdid, _)) = self.ft_mdid else {
-            return;
+            return Err(StaError::InvalidConfig);
         };
         let mut pmk = match self.active_key_mgmt {
             WPA_KEY_MGMT_FT_SAE => {
                 let Some(sae_pmk) = self.wpa.pmk().copied() else {
-                    return;
+                    return Err(StaError::InvalidConfig);
                 };
                 sae_pmk
             }
             WPA_KEY_MGMT_FT_PSK => {
                 if let Some(psk_pmk) = self.wpa.pmk().copied() {
                     psk_pmk
-                } else if self.ensure_cached_pmk().is_ok() {
-                    self.cached_pmk
                 } else {
-                    return;
+                    self.ensure_cached_pmk()?;
+                    self.cached_pmk
                 }
             }
-            _ => return,
+            _ => return Err(StaError::InvalidConfig),
         };
-        let _ = self
+        let res = self
             .ft_ctx
             .init_r0(&pmk, self.config.ssid_bytes(), mdid, r0kh_id, self.sta_mac);
         volatile_zeroize(&mut pmk);
+        res.map_err(|_| StaError::InvalidConfig)
     }
 
     /// Takes any pending `(new_channel, count)` SoftAP CSA sync request.
@@ -8276,18 +8276,18 @@ mod tests {
         let sae_pmk = [0xA5u8; 32];
         fsm.active_key_mgmt = WPA_KEY_MGMT_FT_SAE;
         fsm.wpa.set_pmk(&sae_pmk);
-        fsm.set_ft_r0kh_id(b"r0kh1");
+        assert_eq!(fsm.set_ft_r0kh_id(b"r0kh1"), Err(StaError::NotConnected));
         assert!(!fsm.ft_ctx.has_r0);
 
         // Non-FT AKM must be rejected even when Connected.
         fsm.state = StaState::Connected;
         fsm.active_key_mgmt = WPA_KEY_MGMT_PSK;
-        fsm.set_ft_r0kh_id(b"r0kh1");
+        assert_eq!(fsm.set_ft_r0kh_id(b"r0kh1"), Err(StaError::InvalidConfig));
         assert!(!fsm.ft_ctx.has_r0);
 
         // FT-SAE when Connected must derive PMK-R0 from the active SAE PMK, not cached PSK PMK.
         fsm.active_key_mgmt = WPA_KEY_MGMT_FT_SAE;
-        fsm.set_ft_r0kh_id(b"r0kh1");
+        fsm.set_ft_r0kh_id(b"r0kh1").expect("ft-sae r0kh");
         assert!(fsm.ft_ctx.has_r0);
         let (expected_r0, expected_name) =
             derive_pmk_r0(&sae_pmk, b"FtSae", mdid, b"r0kh1", sta_mac).expect("r0");
@@ -8304,6 +8304,46 @@ mod tests {
     }
 
     #[test]
+    fn test_set_ft_r0kh_id_propagates_errors() {
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let ap1 = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+        let mut fsm = StaMacCore::new(sta_mac);
+
+        // 1. Missing MDID returns InvalidConfig when Connected.
+        let cfg = StaConnectConfig::from_slices(b"FtMesh", b"pskpass123", None, -128).expect("cfg");
+        fsm.apply_connect_config(cfg).expect("apply cfg");
+        fsm.force_open_connected_for_test(ap1);
+        fsm.active_key_mgmt = WPA_KEY_MGMT_FT_PSK;
+        fsm.ft_mdid = None;
+        assert_eq!(fsm.set_ft_r0kh_id(b"r0kh1"), Err(StaError::InvalidConfig));
+
+        // 2. FT-SAE without an active SAE PMK returns InvalidConfig.
+        fsm.ft_mdid = Some(([0x12, 0x34], 0x01));
+        fsm.active_key_mgmt = WPA_KEY_MGMT_FT_SAE;
+        assert_eq!(fsm.set_ft_r0kh_id(b"r0kh1"), Err(StaError::InvalidConfig));
+
+        // 3. FT-PSK propagates ensure_cached_pmk() error (open/empty passphrase).
+        let open_cfg = StaConnectConfig::from_slices(b"FtOpen", b"", None, -128).expect("open cfg");
+        fsm.apply_connect_config(open_cfg).expect("apply open cfg");
+        fsm.force_open_connected_for_test(ap1);
+        fsm.active_key_mgmt = WPA_KEY_MGMT_FT_PSK;
+        fsm.ft_mdid = Some(([0x12, 0x34], 0x01));
+        assert_eq!(fsm.set_ft_r0kh_id(b"r0kh1"), Err(StaError::InvalidConfig));
+
+        // 4. Invalid R0KH-ID (empty or > 48 bytes) propagates init_r0() error.
+        let valid_cfg =
+            StaConnectConfig::from_slices(b"FtMesh", b"pskpass123", None, -128).expect("valid cfg");
+        fsm.apply_connect_config(valid_cfg)
+            .expect("apply valid cfg");
+        fsm.force_open_connected_for_test(ap1);
+        fsm.active_key_mgmt = WPA_KEY_MGMT_FT_PSK;
+        fsm.ft_mdid = Some(([0x12, 0x34], 0x01));
+        assert_eq!(fsm.set_ft_r0kh_id(b""), Err(StaError::InvalidConfig));
+        assert_eq!(fsm.set_ft_r0kh_id(&[0x41u8; 49]), Err(StaError::InvalidConfig));
+        assert!(!fsm.ft_ctx.has_r0);
+    }
+
+    #[test]
     fn test_ft_ctx_and_mdid_zeroized_on_disconnect_and_scan() {
         let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
         let ap1 = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
@@ -8316,7 +8356,7 @@ mod tests {
         fsm.force_open_connected_for_test(ap1);
         fsm.active_key_mgmt = WPA_KEY_MGMT_FT_PSK;
         fsm.ft_mdid = Some(([0x11, 0x22], 0x01));
-        fsm.set_ft_r0kh_id(b"r0kh1");
+        fsm.set_ft_r0kh_id(b"r0kh1").expect("r0kh1");
         assert!(fsm.ft_ctx.has_r0);
         fsm.disconnect(3, 1_000, &mut sink).expect("disconnect");
         assert!(!fsm.ft_ctx.has_r0);
@@ -8328,7 +8368,7 @@ mod tests {
         fsm.force_open_connected_for_test(ap1);
         fsm.active_key_mgmt = WPA_KEY_MGMT_FT_PSK;
         fsm.ft_mdid = Some(([0x33, 0x44], 0x01));
-        fsm.set_ft_r0kh_id(b"r0kh2");
+        fsm.set_ft_r0kh_id(b"r0kh2").expect("r0kh2");
         assert!(fsm.ft_ctx.has_r0);
         fsm.start_scan(2_000, &mut sink).expect("start_scan");
         assert!(!fsm.ft_ctx.has_r0);
