@@ -1,6 +1,7 @@
 # cargo-deny configuration for esp32-wifi-mac-rs workspace
 
 [graph]
+all-features = true
 targets = [
     { triple = "x86_64-pc-windows-msvc" },
     { triple = "x86_64-unknown-linux-gnu" },

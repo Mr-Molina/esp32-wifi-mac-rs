@@ -4,4 +4,17 @@
 # the first session, scripts/setup-dev.sh only checks and skips (~1 s).
 set -euo pipefail
 cd "${CLAUDE_PROJECT_DIR:-$(dirname "$0")/../..}"
-exec scripts/setup-dev.sh
+
+lock_file="${TMPDIR:-/tmp}/esp32-wifi-mac-rs-setup-dev.lock"
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"$lock_file"
+    flock -x 9
+    scripts/setup-dev.sh >&2
+else
+    lock_dir="${lock_file}.d"
+    while ! mkdir "$lock_dir" 2>/dev/null; do
+        sleep 0.2
+    done
+    trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
+    scripts/setup-dev.sh >&2
+fi

@@ -23,6 +23,9 @@ undocumented_unsafe_blocks = "deny"
 [patch.crates-io]
 esp-wifi-sys-esp32 = { path = "crates/esp-wifi-sys-esp32-seam" }
 esp-wifi-sys-esp32s3 = { path = "crates/esp-wifi-sys-esp32s3-seam" }
+# Note: `esp32s2`, `esp32c2`, `esp32c3`, and `esp32c6` features in `esp32-wifi-mac`
+# are preserved (Invariant 69) and currently resolve upstream `esp-wifi-sys-*`
+# until dedicated `libphy`-only seam crates are added for those SoCs.
 
 [profile.release]
 opt-level = 3

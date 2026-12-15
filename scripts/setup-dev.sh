@@ -67,7 +67,7 @@ esp_ok() {
 if ! esp_ok; then
   if ! espup --version 2>/dev/null | grep -qF " ${ESPUP_VERSION}"; then
     log "installing espup ${ESPUP_VERSION}"
-    stable cargo install --locked espup --version "${ESPUP_VERSION}"
+    stable cargo install --locked --force espup --version "${ESPUP_VERSION}"
   fi
   log "installing esp toolchain ${ESP_TOOLCHAIN_VERSION} (one-time, large download)"
   # --skip-version-parse: the version is pinned exactly, so espup need not

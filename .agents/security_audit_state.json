@@ -18,19 +18,41 @@
   "scans": {
     "cargo_audit": {
       "tool": "cargo",
-      "status": "completed",
-      "findings_count": 0,
-      "exit_code": 0,
-      "stdout_preview": "{\"database\":{\"advisory-count\":1643,\"last-commit\":\"2aa72f01d9f4cb3f1a61fc63604a78a6c08caee1\",\"last-updated\":\"2026-12-14T12:51:05+01:00\"},\"lockfile\":{\"dependency-count\":149},\"settings\":{\"target_arch\":[],\"target_os\":[],\"severity\":null,\"ignore\":[],\"informational_warnings\":[\"unmaintained\",\"unsound\",\"notice\"]},\"vulnerabilities\":{\"found\":false,\"count\":0,\"list\":[]},\"warnings\":{\"unmaintained\":[{\"kind\":\"unmaintained\",\"package\":{\"name\":\"paste\",\"version\":\"1.0.15\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"checksum\":\"57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a\",\"replace\":null},\"advisory\":{\"id\":\"RUSTSEC-2024-0436\",\"package\":\"paste\",\"title\":\"paste - no longer maintained\",\"description\":\"The creator of the crate `paste` has stated in the [`README.md`](https://github.com/dtolnay/paste/blob/master/README.md) \\nthat this project is not longer maintained as well as archived the repository\\n\\n## Possible Alternative(s)\\n\\n- [`pastey`]: a fork of paste and is aimed",
+      "status": "findings_detected",
+      "findings_count": 12,
+      "vulnerabilities_count": 0,
+      "warning_counts": {
+        "unsound": 9,
+        "yanked": 3,
+        "unmaintained": 2,
+        "notice": 1
+      },
+      "deny_reconciliation": {
+        "unsound_ignored_in_deny_toml": 9,
+        "yanked_unignored": 3,
+        "unmaintained_ignored_in_deny_toml": 2
+      },
+      "database": {
+        "advisory_count": 1650,
+        "last_commit": "e38d1f9528843c0beafa140dfd9f646e74728dec",
+        "last_updated": "2026-12-14T17:45:40-07:00"
+      },
+      "lockfile": {
+        "dependency_count": 149
+      },
+      "exit_code": 1,
       "stderr_preview": ""
     }
   },
-  "total_findings": 0,
+  "total_findings": 12,
   "scanner_errors": {},
-  "timestamp": 1797254202.1472116,
-  "scanned_at": "2026-12-14T13:16:42.147216+00:00",
-  "status": "success",
+  "timestamp": 1797349500.0,
+  "scanned_at": "2026-12-15T15:45:00+00:00",
+  "status": "findings_detected",
   "manifest_hash": "fffa85839f58fa3e0b2bcf00a98cc47d0a17b405b0344854bf832868af6321b1",
+  "advisory_db_commit": "e38d1f9528843c0beafa140dfd9f646e74728dec",
+  "cache_ttl_seconds": 86400,
+  "scan_cache_key": "fffa85839f58fa3e0b2bcf00a98cc47d0a17b405b0344854bf832868af6321b1:e38d1f9528843c0beafa140dfd9f646e74728dec",
   "manifest_hash_persisted": "/home/console-admin/Github/esp32-wifi-mac-rs/.agents/.manifest_hash",
-  "workspace_marked_scanned": true
+  "workspace_marked_scanned": false
 }

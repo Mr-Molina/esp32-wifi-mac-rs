@@ -69,10 +69,28 @@ def extract_from_disassembly(disasm: str, symbol_filter: str | None = None) -> d
     sym_re = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:$")
     l32r_re = re.compile(r"\bl32r\s+(a\d+),\s+\S+\s+<[^>]+>\s+\(([0-9a-fA-F]+)\b")
     slli_re = re.compile(r"\bslli\s+(a\d+),\s+(a\d+),\s+(\d+)\b")
-    mem_re = re.compile(r"\b(?:l32i|s32i|l16ui|l8ui|s8i|s16i)(?:\.n)?\s+\S+,\s+(a\d+),\s+(0x[0-9a-fA-F]+|\d+)\b")
+    mem_re = re.compile(
+        r"\b(l32i|s32i|l16ui|l8ui|s8i|s16i)(?:\.n)?\s+(a\d+),\s+(a\d+),\s+(0x[0-9a-fA-F]+|\d+)\b"
+    )
     lui_re = re.compile(r"\blui\s+(\w+),\s+(0x[0-9a-fA-F]+|\d+)\b")
     rv_addi_re = re.compile(r"\baddi\s+(\w+),\s+(\w+),\s+(-?(?:0x[0-9a-fA-F]+|\d+))\b")
-    rv_off_re = re.compile(r"\b(?:lw|sw|lh|sh|lb|sb|lhu|lbu)\s+\w+,\s+(-?(?:0x[0-9a-fA-F]+|\d+))\((\w+)\)")
+    rv_off_re = re.compile(
+        r"\b(lw|sw|lh|sh|lb|sb|lhu|lbu)\s+(\w+),\s+(-?(?:0x[0-9a-fA-F]+|\d+))\((\w+)\)"
+    )
+    insn_re = re.compile(r"^\s*[0-9a-fA-F]+:\s+(?:[0-9a-fA-F]{2,8}\s+)+([a-zA-Z][a-zA-Z0-9_.]*)(?:\s+(.*))?$")
+    branch_or_call_mnemonics = {
+        "j", "jx", "beqz", "bnez", "beq", "bne", "blt", "bge", "bltu", "bgeu",
+        "beqz.n", "bnez.n", "bany", "ball", "bnall", "bnone", "bbsi", "bbci",
+        "loop", "loopnez", "loopgtz",
+        "call0", "call4", "call8", "call12", "callx0", "callx4", "callx8", "callx12",
+        "ret", "ret.n", "retw", "retw.n",
+        "jal", "jalr", "jr", "c.j", "c.jal", "c.jr", "c.jalr", "c.beqz", "c.bnez",
+    }
+    store_mnemonics = {"s32i", "s32i.n", "s16i", "s8i", "sw", "sh", "sb", "c.sw", "c.swsp"}
+
+    def invalidate_reg(reg: str) -> None:
+        reg_vals.pop(reg, None)
+        lui_vals.pop(reg, None)
 
     def record(sym: str, addr: int, source: str, insn: str) -> None:
         if not is_mmio(addr):
@@ -88,10 +106,10 @@ def extract_from_disassembly(disasm: str, symbol_filter: str | None = None) -> d
         m_sym = sym_re.match(line)
         if m_sym:
             name = m_sym.group(1)
+            reg_vals.clear()
+            lui_vals.clear()
             if "-" not in name and "+" not in name:
                 cur_sym = name
-                reg_vals.clear()
-                lui_vals.clear()
             else:
                 cur_sym = None
             continue
@@ -105,6 +123,7 @@ def extract_from_disassembly(disasm: str, symbol_filter: str | None = None) -> d
         if m_l32r:
             reg, hex_val = m_l32r.group(1), m_l32r.group(2)
             val = int(hex_val, 16)
+            lui_vals.pop(reg, None)
             reg_vals[reg] = val
             if is_mmio(val):
                 record(cur_sym, val, "l32r", line)
@@ -115,23 +134,34 @@ def extract_from_disassembly(disasm: str, symbol_filter: str | None = None) -> d
             dst, src, shift = m_slli.group(1), m_slli.group(2), int(m_slli.group(3))
             if src in reg_vals:
                 shifted = (reg_vals[src] << shift) & 0xFFFF_FFFF
+                lui_vals.pop(dst, None)
                 reg_vals[dst] = shifted
                 if is_mmio(shifted):
                     record(cur_sym, shifted, f"l32r+slli({shift})", line)
+            else:
+                invalidate_reg(dst)
             continue
 
         m_mem = mem_re.search(line)
         if m_mem:
-            base_reg, off_str = m_mem.group(1), m_mem.group(2)
+            op, dst_reg, base_reg, off_str = (
+                m_mem.group(1),
+                m_mem.group(2),
+                m_mem.group(3),
+                m_mem.group(4),
+            )
             off = int(off_str, 16) if off_str.startswith("0x") else int(off_str)
             if base_reg in reg_vals and is_mmio(reg_vals[base_reg]):
                 record(cur_sym, reg_vals[base_reg] + off, f"l32r+offset(0x{off:x})", line)
+            if op.startswith("l"):
+                invalidate_reg(dst_reg)
             continue
 
         m_lui = lui_re.search(line)
         if m_lui:
             reg, imm_s = m_lui.group(1), m_lui.group(2)
             imm = int(imm_s, 16) if imm_s.startswith("0x") else int(imm_s)
+            reg_vals.pop(reg, None)
             lui_vals[reg] = (imm << 12) & 0xFFFF_FFFF
             continue
 
@@ -141,19 +171,42 @@ def extract_from_disassembly(disasm: str, symbol_filter: str | None = None) -> d
             imm = int(imm_s, 0)
             if src in lui_vals:
                 addr = (lui_vals[src] + imm) & 0xFFFF_FFFF
+                reg_vals.pop(dst, None)
                 lui_vals[dst] = addr
                 if is_mmio(addr):
                     record(cur_sym, addr, "lui+addi", line)
+            else:
+                invalidate_reg(dst)
             continue
 
         m_rv = rv_off_re.search(line)
         if m_rv:
-            off_s, base_reg = m_rv.group(1), m_rv.group(2)
+            op, dst_reg, off_s, base_reg = (
+                m_rv.group(1),
+                m_rv.group(2),
+                m_rv.group(3),
+                m_rv.group(4),
+            )
             off = int(off_s, 0)
             if base_reg in lui_vals:
                 addr = (lui_vals[base_reg] + off) & 0xFFFF_FFFF
                 if is_mmio(addr):
                     record(cur_sym, addr, "lui+offset", line)
+            if op.startswith("l"):
+                invalidate_reg(dst_reg)
+            continue
+
+        m_insn = insn_re.match(line)
+        if m_insn:
+            mnemonic = m_insn.group(1).lower()
+            operands = (m_insn.group(2) or "").strip()
+            if mnemonic in branch_or_call_mnemonics or mnemonic.startswith(("b", "j", "call")):
+                reg_vals.clear()
+                lui_vals.clear()
+            elif mnemonic not in store_mnemonics and operands:
+                first_op = operands.split(",", 1)[0].strip()
+                if re.fullmatch(r"[a-zA-Z][a-zA-Z0-9]*", first_op):
+                    invalidate_reg(first_op)
 
     return results
 

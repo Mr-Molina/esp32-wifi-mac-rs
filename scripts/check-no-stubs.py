@@ -29,15 +29,131 @@ class Finding:
 BASELINE_IDS: frozenset[str] = frozenset()
 
 
+_CHAR_LIT_RE = re.compile(r"b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\])'")
+_RAW_STR_START_RE = re.compile(r'b?r(#*)"')
+
+
+def strip_rust_comments_and_literals(lines: list[str]) -> list[str]:
+    """Replace Rust comments and string/char literals with spaces, preserving line count."""
+    sanitized: list[str] = []
+    block_comment_depth = 0
+    in_string = False
+    raw_hashes: int | None = None
+
+    for line in lines:
+        out: list[str] = []
+        i = 0
+        n = len(line)
+        while i < n:
+            if block_comment_depth > 0:
+                if line.startswith("/*", i):
+                    block_comment_depth += 1
+                    out.extend("  ")
+                    i += 2
+                elif line.startswith("*/", i):
+                    block_comment_depth -= 1
+                    out.extend("  ")
+                    i += 2
+                else:
+                    out.append(" ")
+                    i += 1
+                continue
+
+            if raw_hashes is not None:
+                if line[i] == '"' and line[i + 1 : i + 1 + raw_hashes] == "#" * raw_hashes:
+                    out.extend(" " * (1 + raw_hashes))
+                    i += 1 + raw_hashes
+                    raw_hashes = None
+                else:
+                    out.append(" ")
+                    i += 1
+                continue
+
+            if in_string:
+                if line[i] == "\\" and i + 1 < n:
+                    out.extend("  ")
+                    i += 2
+                elif line[i] == '"':
+                    out.append(" ")
+                    i += 1
+                    in_string = False
+                else:
+                    out.append(" ")
+                    i += 1
+                continue
+
+            if line.startswith("//", i):
+                out.extend(" " * (n - i))
+                break
+            if line.startswith("/*", i):
+                block_comment_depth = 1
+                out.extend("  ")
+                i += 2
+                continue
+
+            m_raw = _RAW_STR_START_RE.match(line, i)
+            if m_raw and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")):
+                raw_hashes = len(m_raw.group(1))
+                span = m_raw.end() - i
+                out.extend(" " * span)
+                i = m_raw.end()
+                continue
+
+            if line[i] == '"' or (
+                line.startswith('b"', i)
+                and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_"))
+            ):
+                if line[i] == "b":
+                    out.extend("  ")
+                    i += 2
+                else:
+                    out.append(" ")
+                    i += 1
+                in_string = True
+                continue
+
+            m_char = _CHAR_LIT_RE.match(line, i)
+            if m_char and (
+                line[i] == "'" or i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")
+            ):
+                span = m_char.end() - i
+                out.extend(" " * span)
+                i = m_char.end()
+                continue
+
+            out.append(line[i])
+            i += 1
+        sanitized.append("".join(out))
+    return sanitized
+
+
+def _split_cfg_attr_remainder(line: str, pattern: str) -> str | None:
+    """If `line` starts with `pattern`, return the remainder after its closing `]`."""
+    m = re.match(pattern, line)
+    if not m:
+        return None
+    depth = 0
+    for idx in range(m.start(), len(line)):
+        ch = line[idx]
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return line[idx + 1 :].strip()
+    return ""
+
+
 def strip_test_tail(lines: list[str]) -> list[str]:
     """Mask only `#[cfg(test)]`-annotated items while preserving production code and line numbers."""
+    sanitized = strip_rust_comments_and_literals(lines)
     out: list[str] = []
     pending_test_cfg = False
     in_test_block = False
     brace_depth = 0
 
-    for line in lines:
-        stripped = line.strip()
+    for orig_line, clean_line in zip(lines, sanitized):
+        stripped = clean_line.strip()
         if in_test_block:
             brace_depth += stripped.count("{") - stripped.count("}")
             out.append("")
@@ -46,14 +162,17 @@ def strip_test_tail(lines: list[str]) -> list[str]:
                 brace_depth = 0
             continue
 
-        if re.match(r"^\s*#\[cfg\(test\)\]", line):
+        remainder = _split_cfg_attr_remainder(stripped, r"#\[cfg\(test\)\]")
+        if remainder is not None:
             pending_test_cfg = True
-            out.append("")
-            continue
+            stripped = remainder
+            if not stripped:
+                out.append("")
+                continue
 
         if pending_test_cfg:
             out.append("")
-            if not stripped or stripped.startswith("#[") or stripped.startswith("//"):
+            if not stripped or stripped.startswith("#["):
                 continue
             if "{" in stripped:
                 depth = stripped.count("{") - stripped.count("}")
@@ -65,7 +184,7 @@ def strip_test_tail(lines: list[str]) -> list[str]:
                 pending_test_cfg = False
             continue
 
-        out.append(line)
+        out.append(orig_line)
     return out
 
 
@@ -74,18 +193,22 @@ def scan_target_cfg_discards(root: Path) -> list[Finding]:
     for rs_file in sorted((root / "crates").rglob("*.rs")):
         rel = rs_file.relative_to(root).as_posix()
         lines = strip_test_tail(rs_file.read_text(encoding="utf-8").splitlines())
+        clean_lines = strip_rust_comments_and_literals(lines)
         in_target_cfg = False
         brace_depth = 0
         pending_cfg = False
 
-        for idx, line in enumerate(lines, start=1):
-            stripped = line.strip()
-            if re.match(r"^#\[cfg\(.*target_arch.*\)\]", stripped):
+        for idx, (orig_line, clean_line) in enumerate(zip(lines, clean_lines), start=1):
+            stripped = clean_line.strip()
+            remainder = _split_cfg_attr_remainder(stripped, r"#\[cfg\(.*target_arch.*\)\]")
+            if remainder is not None:
                 pending_cfg = True
-                continue
+                stripped = remainder
+                if not stripped:
+                    continue
             opened_here = False
             if pending_cfg:
-                if not stripped or stripped.startswith("#[") or stripped.startswith("//"):
+                if not stripped or stripped.startswith("#["):
                     continue
                 if "{" in stripped:
                     in_target_cfg = True

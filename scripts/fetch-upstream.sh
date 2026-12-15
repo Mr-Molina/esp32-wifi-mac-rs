@@ -15,11 +15,16 @@ cache_dir="${repo_root}/.cache"
 mkdir -p "${cache_dir}"
 
 current_tmp=""
+lock_dir=""
 cleanup_tmp() {
   if [ -n "${current_tmp}" ] && [ -d "${current_tmp}" ]; then
     rm -rf "${current_tmp}"
   fi
   current_tmp=""
+  if [ -n "${lock_dir}" ] && [ -d "${lock_dir}" ]; then
+    rmdir "${lock_dir}" 2>/dev/null || true
+  fi
+  lock_dir=""
 }
 trap cleanup_tmp EXIT
 
@@ -28,8 +33,32 @@ fetch_one() {
   local sha256="$2"
   local url="https://static.crates.io/crates/${name}/${name}-${VERSION}.crate"
   local dest="${cache_dir}/${name}-${VERSION}"
+  local lock_file="${cache_dir}/.${name}-${VERSION}.lock"
 
   if [ -f "${dest}/src/include.rs" ]; then
+    return 0
+  fi
+
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"${lock_file}"
+    flock -x 9
+  else
+    local fallback_lock="${lock_file}.d"
+    while ! mkdir "${fallback_lock}" 2>/dev/null; do
+      sleep 0.1
+    done
+    lock_dir="${fallback_lock}"
+  fi
+
+  # Re-check after acquiring the exclusive lock in case another process populated it.
+  if [ -f "${dest}/src/include.rs" ]; then
+    if command -v flock >/dev/null 2>&1; then
+      flock -u 9
+      exec 9>&-
+    else
+      rmdir "${lock_dir}" 2>/dev/null || true
+      lock_dir=""
+    fi
     return 0
   fi
 
@@ -47,14 +76,24 @@ fetch_one() {
     echo "  expected ${sha256}" >&2
     echo "  actual   ${actual}" >&2
     cleanup_tmp
+    if command -v flock >/dev/null 2>&1; then
+      flock -u 9
+      exec 9>&-
+    fi
     return 1
   fi
 
-  # Verified; extract into a scratch dir, then move into place atomically.
+  # Verified; extract into a scratch dir, then swap into place under the lock.
   tar -xzf "${tmp}/crate.tar.gz" -C "${tmp}" --no-same-owner
-  rm -rf "${dest}"
+  if [ -e "${dest}" ]; then
+    mv "${dest}" "${tmp}/old"
+  fi
   mv "${tmp}/${name}-${VERSION}" "${dest}"
   cleanup_tmp
+  if command -v flock >/dev/null 2>&1; then
+    flock -u 9
+    exec 9>&-
+  fi
   echo "fetch-upstream: ready at ${dest}" >&2
 }
 

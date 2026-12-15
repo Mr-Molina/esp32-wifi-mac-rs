@@ -39,10 +39,18 @@ if [ -n "$SIZE_BIN" ]; then
     SIZE_OUT="$("$SIZE_BIN" --totals "$RLIB")"
     echo "$SIZE_OUT" | tail -n 5
 
-    TOTAL_LINE="$(echo "$SIZE_OUT" | grep '(TOTALS)' | tail -n 1)"
+    TOTAL_LINE="$(echo "$SIZE_OUT" | grep '(TOTALS)' | tail -n 1 || true)"
+    if [ -z "$TOTAL_LINE" ]; then
+        echo "ERROR: failed to locate '(TOTALS)' line in ${SIZE_BIN} --totals output" >&2
+        exit 1
+    fi
     TEXT_BYTES="$(echo "$TOTAL_LINE" | awk '{print $1}')"
     DATA_BYTES="$(echo "$TOTAL_LINE" | awk '{print $2}')"
     BSS_BYTES="$(echo "$TOTAL_LINE" | awk '{print $3}')"
+    if ! [[ "$TEXT_BYTES" =~ ^[0-9]+$ && "$DATA_BYTES" =~ ^[0-9]+$ && "$BSS_BYTES" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: unexpected non-numeric section sizes in '(TOTALS)' line: '${TOTAL_LINE}'" >&2
+        exit 1
+    fi
     SRAM_BYTES=$((DATA_BYTES + BSS_BYTES))
 
     echo "Flash (.text + .rodata + .iram1.text): ${TEXT_BYTES} / ${FLASH_LIMIT} bytes"
