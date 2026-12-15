@@ -2,11 +2,12 @@
   "hooks": {
     "SessionStart": [
       {
+        "matcher": "startup|resume",
         "hooks": [
           {
             "type": "command",
             "command": "if command -v bash >/dev/null 2>&1; then bash \"${CLAUDE_PROJECT_DIR:?CLAUDE_PROJECT_DIR is unset}/.claude/hooks/session-start.sh\"; fi",
-            "timeout": 1800
+            "timeout": 120
           }
         ]
       }

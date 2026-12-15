@@ -2487,11 +2487,13 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             let _ = self.bus.read_reg(C::REG_MAP.int_status);
         }
 
+        let latched_timeout = crate::irq::WIFI_IRQ_NOTIFY.take_tx_timeout();
+
         LmacIrqEvents {
             rx_ready: (status & regs::INT_RX_MASK) != 0,
             tx_done: (status & regs::INT_TX_DONE) != 0,
             tx_collision: (status & regs::INT_TX_COLL) != 0,
-            tx_timeout: (status & regs::INT_TX_TIMEOUT) != 0,
+            tx_timeout: (status & regs::INT_TX_TIMEOUT) != 0 || latched_timeout,
             panic_wdt: (status & regs::INT_PANIC_WDT) != 0,
             raw_unhandled: unhandled,
         }
@@ -2954,6 +2956,20 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
                 self.bus
                     .write_reg(C::REG_MAP.tx_plcp0_trig_slots[slot.index()], 0);
                 self.bus.mem_barrier();
+                let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(slot);
+                if status == 0 {
+                    return (TxPollStatus::Completed, false);
+                }
+                return (TxPollStatus::Error(LmacError::TxAckFailed(status)), false);
+            }
+
+            if let Some(status) = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(slot) {
+                if status != 0 {
+                    self.last_tx_err_diag = Some(self.snap_tx_diag_regs(slot));
+                }
+                self.bus
+                    .write_reg(C::REG_MAP.tx_plcp0_trig_slots[slot.index()], 0);
+                self.bus.mem_barrier();
                 if status == 0 {
                     return (TxPollStatus::Completed, false);
                 }
@@ -2964,6 +2980,12 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
                 self.last_tx_err_diag = Some(self.snap_tx_diag_regs(slot));
                 self.bus
                     .write_reg(C::REG_MAP.int_clear, regs::INT_TX_TIMEOUT);
+                let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_timeout();
+                return (TxPollStatus::Timeout, true);
+            }
+
+            if crate::irq::WIFI_IRQ_NOTIFY.take_tx_timeout() {
+                self.last_tx_err_diag = Some(self.snap_tx_diag_regs(slot));
                 return (TxPollStatus::Timeout, true);
             }
 

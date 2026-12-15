@@ -322,6 +322,9 @@ impl Default for VifWakers {
     }
 }
 
+/// Bit flag in `tx_slot_latches` indicating the hardware TX slot completed.
+const TX_SLOT_LATCH_DONE: u8 = 0x80;
+
 /// Lock-free ISR-to-task notification state for Wi-Fi MAC interrupts.
 ///
 /// Uses atomic flags and counters for event signaling alongside 3-state
@@ -331,6 +334,8 @@ pub struct WifiIrqNotify {
     rx_pending: AtomicBool,
     tx_done: AtomicBool,
     scan_done: AtomicBool,
+    tx_timeout: AtomicBool,
+    tx_slot_latches: [AtomicU8; 5],
     rx_count: AtomicU32,
     tx_count: AtomicU32,
     rx_reload_timeouts: AtomicU32,
@@ -346,6 +351,14 @@ impl WifiIrqNotify {
             rx_pending: AtomicBool::new(false),
             tx_done: AtomicBool::new(false),
             scan_done: AtomicBool::new(false),
+            tx_timeout: AtomicBool::new(false),
+            tx_slot_latches: [
+                AtomicU8::new(0),
+                AtomicU8::new(0),
+                AtomicU8::new(0),
+                AtomicU8::new(0),
+                AtomicU8::new(0),
+            ],
             rx_count: AtomicU32::new(0),
             tx_count: AtomicU32::new(0),
             rx_reload_timeouts: AtomicU32::new(0),
@@ -474,6 +487,41 @@ impl WifiIrqNotify {
         self.scan_done.swap(false, Ordering::AcqRel)
     }
 
+    /// Latches a completed hardware TX slot and its 4-bit `TX_PMD_REG` status nibble
+    /// from the hard ISR before clearing `TX_DONE_CLEAR_REG`.
+    #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    pub fn latch_tx_slot_done(&self, slot: regs::HwTxSlot, pmd_status_nibble: u8) {
+        self.tx_slot_latches[slot.index()].store(
+            TX_SLOT_LATCH_DONE | (pmd_status_nibble & 0x0F),
+            Ordering::Release,
+        );
+    }
+
+    /// Atomically consumes a latched completion and `TX_PMD_REG` status nibble for `slot`.
+    #[inline]
+    pub fn take_tx_slot_done(&self, slot: regs::HwTxSlot) -> Option<u32> {
+        let val = self.tx_slot_latches[slot.index()].swap(0, Ordering::AcqRel);
+        if (val & TX_SLOT_LATCH_DONE) != 0 {
+            Some(u32::from(val & 0x0F))
+        } else {
+            None
+        }
+    }
+
+    /// Latches an `INT_TX_TIMEOUT` event cleared by the hard ISR.
+    #[inline]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
+    pub fn latch_tx_timeout(&self) {
+        self.tx_timeout.store(true, Ordering::Release);
+    }
+
+    /// Atomically reads and clears the latched `tx_timeout` flag.
+    #[inline]
+    pub fn take_tx_timeout(&self) -> bool {
+        self.tx_timeout.swap(false, Ordering::AcqRel)
+    }
+
     /// Returns the cumulative number of RX interrupt events recorded.
     #[inline]
     #[must_use]
@@ -509,6 +557,10 @@ impl WifiIrqNotify {
         self.rx_pending.store(false, Ordering::Release);
         self.tx_done.store(false, Ordering::Release);
         self.scan_done.store(false, Ordering::Release);
+        self.tx_timeout.store(false, Ordering::Release);
+        for slot in &self.tx_slot_latches {
+            slot.store(0, Ordering::Release);
+        }
         self.rx_count.store(0, Ordering::Release);
         self.tx_count.store(0, Ordering::Release);
         self.rx_reload_timeouts.store(0, Ordering::Release);
@@ -1020,8 +1072,17 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
             let _ = isr_mmio_read(map.int_status);
         }
         if (st & (regs::INT_TX_DONE | regs::INT_TX_COLL | regs::INT_TX_TIMEOUT)) != 0 {
+            if (st & regs::INT_TX_TIMEOUT) != 0 {
+                WIFI_IRQ_NOTIFY.latch_tx_timeout();
+            }
             let tx_done = isr_mmio_read(map.tx_done_status);
             if tx_done != 0 {
+                for slot in regs::HwTxSlot::ALL {
+                    if (tx_done & regs::tx_done_slot_mask(slot)) != 0 {
+                        let pmd = isr_mmio_read(map.tx_pmd_slots[slot.index()]);
+                        WIFI_IRQ_NOTIFY.latch_tx_slot_done(slot, ((pmd >> 12) & 0x0F) as u8);
+                    }
+                }
                 isr_mmio_write(map.tx_done_clear, tx_done);
                 isr_mmio_barrier();
             }
@@ -1051,8 +1112,17 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
             let _ = bus.isr_read_reg(regs::INT_STATUS_REG);
         }
         if (st & (regs::INT_TX_DONE | regs::INT_TX_COLL | regs::INT_TX_TIMEOUT)) != 0 {
+            if (st & regs::INT_TX_TIMEOUT) != 0 {
+                WIFI_IRQ_NOTIFY.latch_tx_timeout();
+            }
             let tx_done = bus.isr_read_reg(regs::TX_DONE_STATUS_REG);
             if tx_done != 0 {
+                for slot in regs::HwTxSlot::ALL {
+                    if (tx_done & regs::tx_done_slot_mask(slot)) != 0 {
+                        let pmd = bus.isr_read_reg(regs::tx_pmd_reg(slot));
+                        WIFI_IRQ_NOTIFY.latch_tx_slot_done(slot, ((pmd >> 12) & 0x0F) as u8);
+                    }
+                }
                 bus.isr_write_reg(regs::TX_DONE_CLEAR_REG, tx_done);
                 bus.isr_mem_barrier();
             }
@@ -1400,6 +1470,85 @@ mod tests {
         assert_eq!(raw_queue.len(), 0, "nonzero rx_state frame must not queue");
         assert_eq!(WIFI_IRQ_NOTIFY.rx_reload_timeouts(), 1);
         assert!(bus.reload_reads.load(Ordering::Relaxed) <= ISR_MAX_RX_RELOAD_POLLS + 2);
+        WIFI_IRQ_NOTIFY.reset();
+    }
+
+    struct TxLatchBus {
+        int_status: core::sync::atomic::AtomicU32,
+        tx_done_status: core::sync::atomic::AtomicU32,
+        tx_pmd_vo: u32,
+        tx_pmd_be: u32,
+    }
+
+    impl IsrMmioBus for TxLatchBus {
+        fn isr_read_reg(&self, addr: u32) -> u32 {
+            if addr == regs::INT_STATUS_REG {
+                return self.int_status.load(Ordering::Acquire);
+            }
+            if addr == regs::TX_DONE_STATUS_REG {
+                return self.tx_done_status.load(Ordering::Acquire);
+            }
+            if addr == regs::tx_pmd_reg(regs::HwTxSlot::AcVo) {
+                return self.tx_pmd_vo;
+            }
+            if addr == regs::tx_pmd_reg(regs::HwTxSlot::AcBe) {
+                return self.tx_pmd_be;
+            }
+            0
+        }
+
+        fn isr_write_reg(&self, addr: u32, val: u32) {
+            if addr == regs::INT_CLEAR_REG {
+                self.int_status.fetch_and(!val, Ordering::Release);
+            } else if addr == regs::TX_DONE_CLEAR_REG {
+                self.tx_done_status.fetch_and(!val, Ordering::Release);
+            }
+        }
+
+        fn isr_mem_barrier(&self) {}
+    }
+
+    #[test]
+    fn test_hard_isr_latches_tx_slot_done_pmd_and_timeout() {
+        WIFI_IRQ_NOTIFY.reset();
+        let mut ring = WifiRxRing::<8, 1600>::new();
+        let bus = TxLatchBus {
+            int_status: core::sync::atomic::AtomicU32::new(
+                regs::INT_TX_DONE | regs::INT_TX_TIMEOUT,
+            ),
+            tx_done_status: core::sync::atomic::AtomicU32::new(
+                regs::tx_done_slot_mask(regs::HwTxSlot::AcVo)
+                    | regs::tx_done_slot_mask(regs::HwTxSlot::AcBe),
+            ),
+            tx_pmd_vo: 0x0000_0000,
+            tx_pmd_be: 0x0000_5000,
+        };
+        // SAFETY: `ring` and `bus` remain valid for the ISR invocation.
+        let mut ctx = unsafe { WifiIsrContext::new(&mut ring, None, Some(&bus)) };
+        // SAFETY: `ctx` is valid.
+        unsafe {
+            wifi_mac_hard_isr(&mut ctx);
+        }
+
+        assert_eq!(bus.tx_done_status.load(Ordering::Acquire), 0);
+        assert_eq!(
+            bus.int_status.load(Ordering::Acquire) & regs::INT_TX_TIMEOUT,
+            0
+        );
+        assert_eq!(
+            WIFI_IRQ_NOTIFY.take_tx_slot_done(regs::HwTxSlot::AcVo),
+            Some(0)
+        );
+        assert_eq!(
+            WIFI_IRQ_NOTIFY.take_tx_slot_done(regs::HwTxSlot::AcBe),
+            Some(5)
+        );
+        assert_eq!(
+            WIFI_IRQ_NOTIFY.take_tx_slot_done(regs::HwTxSlot::AcBe),
+            None
+        );
+        assert!(WIFI_IRQ_NOTIFY.take_tx_timeout());
+        assert!(!WIFI_IRQ_NOTIFY.take_tx_timeout());
         WIFI_IRQ_NOTIFY.reset();
     }
 }

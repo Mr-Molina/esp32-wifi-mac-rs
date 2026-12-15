@@ -512,6 +512,9 @@ impl EapTtlsServer {
         let mut user_ok = false;
         let mut challenge_ok = false;
         let mut auth_ok = false;
+        let mut seen_user = false;
+        let mut seen_challenge = false;
+        let mut seen_auth = false;
         let mut ms_success_avp: Option<Vec<u8>> = None;
 
         let mut ttls_ch = self
@@ -519,16 +522,29 @@ impl EapTtlsServer {
             .tls
             .export_keying_material(b"ttls challenge", None, 17)?;
 
+        let fail_auth = |ttls_ch: &mut Vec<u8>, ms_success_avp: &mut Option<Vec<u8>>| -> EapError {
+            zeroize_vec(ttls_ch);
+            if let Some(ref mut avp) = ms_success_avp {
+                zeroize_vec(avp);
+            }
+            EapError::AuthenticationFailed
+        };
+
         for avp in &avps {
             match (avp.vendor_id, avp.code) {
                 (None, AVP_USER_NAME) => {
+                    if seen_user {
+                        return Err(fail_auth(&mut ttls_ch, &mut ms_success_avp));
+                    }
+                    seen_user = true;
                     user_ok = ct_eq(avp.data, &self.expected_user);
                 }
                 (None, AVP_USER_PASSWORD) => {
-                    if self.allowed_phase2 != TtlsPhase2::Pap {
-                        zeroize_vec(&mut ttls_ch);
-                        return Err(EapError::AuthenticationFailed);
+                    if self.allowed_phase2 != TtlsPhase2::Pap || seen_auth || seen_challenge {
+                        return Err(fail_auth(&mut ttls_ch, &mut ms_success_avp));
                     }
+                    seen_auth = true;
+                    seen_challenge = true;
                     let trimmed = avp
                         .data
                         .iter()
@@ -538,17 +554,17 @@ impl EapTtlsServer {
                     challenge_ok = true;
                 }
                 (None, AVP_CHAP_CHALLENGE) => {
-                    if self.allowed_phase2 != TtlsPhase2::Chap {
-                        zeroize_vec(&mut ttls_ch);
-                        return Err(EapError::AuthenticationFailed);
+                    if self.allowed_phase2 != TtlsPhase2::Chap || seen_challenge {
+                        return Err(fail_auth(&mut ttls_ch, &mut ms_success_avp));
                     }
+                    seen_challenge = true;
                     challenge_ok = ct_eq(avp.data, &ttls_ch[..16]);
                 }
                 (None, AVP_CHAP_PASSWORD) => {
-                    if self.allowed_phase2 != TtlsPhase2::Chap {
-                        zeroize_vec(&mut ttls_ch);
-                        return Err(EapError::AuthenticationFailed);
+                    if self.allowed_phase2 != TtlsPhase2::Chap || seen_auth {
+                        return Err(fail_auth(&mut ttls_ch, &mut ms_success_avp));
                     }
+                    seen_auth = true;
                     if avp.data.len() == 17 && avp.data[0] == ttls_ch[16] {
                         let mut expected =
                             md5_vector(&[&[ttls_ch[16]], &self.expected_pass, &ttls_ch[..16]]);
@@ -557,17 +573,17 @@ impl EapTtlsServer {
                     }
                 }
                 (Some(VENDOR_MICROSOFT), AVP_MS_CHAP_CHALLENGE) => {
-                    if self.allowed_phase2 != TtlsPhase2::MschapV2 {
-                        zeroize_vec(&mut ttls_ch);
-                        return Err(EapError::AuthenticationFailed);
+                    if self.allowed_phase2 != TtlsPhase2::MschapV2 || seen_challenge {
+                        return Err(fail_auth(&mut ttls_ch, &mut ms_success_avp));
                     }
+                    seen_challenge = true;
                     challenge_ok = ct_eq(avp.data, &ttls_ch[..16]);
                 }
                 (Some(VENDOR_MICROSOFT), AVP_MS_CHAP2_RESPONSE) => {
-                    if self.allowed_phase2 != TtlsPhase2::MschapV2 {
-                        zeroize_vec(&mut ttls_ch);
-                        return Err(EapError::AuthenticationFailed);
+                    if self.allowed_phase2 != TtlsPhase2::MschapV2 || seen_auth {
+                        return Err(fail_auth(&mut ttls_ch, &mut ms_success_avp));
                     }
+                    seen_auth = true;
                     if avp.data.len() == 50 && avp.data[0] == ttls_ch[16] {
                         let mut auth_ch = [0u8; 16];
                         auth_ch.copy_from_slice(&ttls_ch[..16]);

@@ -10,11 +10,17 @@ cd -- "${repo_root}"
 lock_file="${TMPDIR:-/tmp}/esp32-wifi-mac-rs-setup-dev.lock"
 if command -v flock >/dev/null 2>&1; then
     exec 9>"$lock_file"
-    flock -x 9
+    flock -w 60 -x 9
     exec "${repo_root}/scripts/setup-dev.sh" >&2
 else
     lock_dir="${lock_file}.d"
+    attempts=0
     while ! mkdir "$lock_dir" 2>/dev/null; do
+        attempts=$((attempts + 1))
+        if [ "$attempts" -ge 300 ]; then
+            echo "session-start: timed out waiting for ${lock_dir}" >&2
+            exit 1
+        fi
         sleep 0.2
     done
     trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT

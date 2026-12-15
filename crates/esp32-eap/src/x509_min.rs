@@ -304,13 +304,15 @@ fn parse_spki<'a>(mut spki: DerReader<'a>) -> Result<SubjectPublicKey<'a>, EapEr
     let mut alg_seq = spki.read_sequence()?;
     let alg_oid = alg_seq.read_tag(TAG_OID)?.value;
     let param_oid = if !alg_seq.is_empty() {
-        alg_seq.read_tlv().ok().and_then(|t| {
-            if t.tag == TAG_OID {
-                Some(t.value)
-            } else {
-                None
-            }
-        })
+        let param = alg_seq.read_tlv()?;
+        if !alg_seq.is_empty() {
+            return Err(EapError::InvalidCertificate);
+        }
+        if param.tag == TAG_OID {
+            Some(param.value)
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -335,8 +337,8 @@ fn parse_spki<'a>(mut spki: DerReader<'a>) -> Result<SubjectPublicKey<'a>, EapEr
         if !rsa_seq.is_empty() {
             return Err(EapError::InvalidCertificate);
         }
-        let n = strip_leading_zeros(n_raw);
-        let e = strip_leading_zeros(e_raw);
+        let n = parse_der_non_negative_int(n_raw)?;
+        let e = parse_der_non_negative_int(e_raw)?;
         Ok(SubjectPublicKey::Rsa { n, e })
     } else if alg_oid == OID_EC_PUBLIC_KEY {
         match param_oid {
@@ -379,18 +381,22 @@ fn extract_cn_from_name(name_seq: &[u8]) -> Option<&str> {
     None
 }
 
-fn parse_der_non_negative_u32(bytes: &[u8]) -> Result<u32, EapError> {
+fn parse_der_non_negative_int(bytes: &[u8]) -> Result<&[u8], EapError> {
     if bytes.is_empty() || (bytes[0] & 0x80) != 0 {
         return Err(EapError::InvalidCertificate);
     }
     if bytes.len() > 1 && bytes[0] == 0x00 && (bytes[1] & 0x80) == 0 {
         return Err(EapError::InvalidCertificate);
     }
-    let stripped = if bytes.len() > 1 && bytes[0] == 0x00 {
+    Ok(if bytes.len() > 1 && bytes[0] == 0x00 {
         &bytes[1..]
     } else {
         bytes
-    };
+    })
+}
+
+fn parse_der_non_negative_u32(bytes: &[u8]) -> Result<u32, EapError> {
+    let stripped = parse_der_non_negative_int(bytes)?;
     if stripped.len() > 4 {
         return Err(EapError::InvalidCertificate);
     }

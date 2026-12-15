@@ -1541,6 +1541,7 @@ pub fn parse_dpp_action_frame(body: &[u8]) -> Result<(DppFrameType, &[u8]), DppE
         || body[1] != 9
         || body[2..5] != DPP_OUI
         || body[5] != DPP_OUI_TYPE
+        || body[6] != 1
     {
         return Err(DppError::InvalidFrame);
     }
@@ -2166,5 +2167,24 @@ mod tests {
         assert_eq!(b64_decode(b"AA==AAAA", &mut out), Err(DppError::InvalidUri));
         assert_eq!(b64_decode(b"AAA=AAAA", &mut out), Err(DppError::InvalidUri));
         assert_eq!(b64_decode(b"AAAAQQ==", &mut out), Ok(4));
+    }
+
+    #[test]
+    fn test_parse_dpp_action_frame_rejects_invalid_crypto_suite() {
+        let mut buf = [0u8; 16];
+        let len =
+            build_dpp_action_frame(DppFrameType::AuthRequest, b"hi", &mut buf).expect("build");
+        assert!(parse_dpp_action_frame(&buf[..len]).is_ok());
+
+        buf[6] = 0;
+        assert_eq!(
+            parse_dpp_action_frame(&buf[..len]),
+            Err(DppError::InvalidFrame)
+        );
+        buf[6] = 2;
+        assert_eq!(
+            parse_dpp_action_frame(&buf[..len]),
+            Err(DppError::InvalidFrame)
+        );
     }
 }

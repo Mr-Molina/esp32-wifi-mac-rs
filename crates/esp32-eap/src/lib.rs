@@ -384,9 +384,10 @@ impl EapClient {
                             validate_seed_entropy(&self.seed_entropy)?;
                             self.session_counter = self.session_counter.wrapping_add(1);
                             let mut tls_seed = self.derive_domain_seed(b"esp32-eap-tls-seed-v1");
-                            let tls_cfg = self.make_tls_config(tls_seed);
-                            let sess = EapTlsSession::new(TlsRole::Client, &tls_cfg);
+                            let mut tls_cfg = self.make_tls_config(&tls_seed);
                             zeroize_bytes(&mut tls_seed);
+                            let sess = EapTlsSession::new(TlsRole::Client, &tls_cfg);
+                            zeroize_bytes(&mut tls_cfg.seed_entropy);
                             drop(tls_cfg);
                             self.active = ActiveMethod::Tls(sess);
                         }
@@ -415,10 +416,11 @@ impl EapClient {
                                 self.derive_domain_seed(b"esp32-eap-mschapv2-peer-challenge-v1");
                             let mut ch16 = [0u8; 16];
                             ch16.copy_from_slice(&peer_ch[..16]);
-                            let tls_cfg = self.make_tls_config(tls_seed);
+                            let mut tls_cfg = self.make_tls_config(&tls_seed);
+                            zeroize_bytes(&mut tls_seed);
                             let sess =
                                 PeapClient::new(&tls_cfg, &self.username, &self.password, ch16);
-                            zeroize_bytes(&mut tls_seed);
+                            zeroize_bytes(&mut tls_cfg.seed_entropy);
                             zeroize_bytes(&mut peer_ch);
                             zeroize_bytes(&mut ch16);
                             drop(tls_cfg);
@@ -449,7 +451,8 @@ impl EapClient {
                                 self.derive_domain_seed(b"esp32-eap-mschapv2-peer-challenge-v1");
                             let mut ch16 = [0u8; 16];
                             ch16.copy_from_slice(&peer_ch[..16]);
-                            let tls_cfg = self.make_tls_config(tls_seed);
+                            let mut tls_cfg = self.make_tls_config(&tls_seed);
+                            zeroize_bytes(&mut tls_seed);
                             let sess = EapTtlsClient::new(
                                 &tls_cfg,
                                 self.ttls_phase2,
@@ -457,7 +460,7 @@ impl EapClient {
                                 &self.password,
                                 ch16,
                             );
-                            zeroize_bytes(&mut tls_seed);
+                            zeroize_bytes(&mut tls_cfg.seed_entropy);
                             zeroize_bytes(&mut peer_ch);
                             zeroize_bytes(&mut ch16);
                             drop(tls_cfg);
@@ -498,7 +501,7 @@ impl EapClient {
         }
     }
 
-    fn make_tls_config(&self, tls_seed: [u8; 32]) -> TlsConfig<'_> {
+    fn make_tls_config(&self, tls_seed: &[u8; 32]) -> TlsConfig<'_> {
         TlsConfig {
             ca_cert_der: self.ca_cert_der.as_deref(),
             cert_der: self.client_cert_der.as_deref(),
@@ -509,19 +512,20 @@ impl EapClient {
             now_unix: self.now_unix,
             require_client_cert: false,
             suite_b_192: self.suite_b_192,
-            seed_entropy: tls_seed,
+            seed_entropy: *tls_seed,
         }
     }
 
     fn sync_msk(&mut self) {
-        let msk = match &self.active {
-            ActiveMethod::Tls(s) => s.msk().copied(),
-            ActiveMethod::Peap(s) => s.msk().copied(),
-            ActiveMethod::Ttls(s) => s.msk().copied(),
+        let msk_ref = match &self.active {
+            ActiveMethod::Tls(s) => s.msk(),
+            ActiveMethod::Peap(s) => s.msk(),
+            ActiveMethod::Ttls(s) => s.msk(),
             ActiveMethod::None => None,
         };
-        if msk.is_some() {
-            self.msk = msk;
+        if let Some(src) = msk_ref {
+            let dst = self.msk.get_or_insert([0u8; 64]);
+            dst.copy_from_slice(src);
         }
     }
 

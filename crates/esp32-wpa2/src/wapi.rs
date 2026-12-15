@@ -487,11 +487,15 @@ enum WapiState {
 
 /// KD-HMAC-SHA256 key derivation per GB 15629.11.
 pub fn wapi_kd_hmac_sha256(key: &[u8], label: &[u8], context: &[u8], out: &mut [u8]) {
+    if out.len() > 255 * 32 {
+        zeroize_bytes(out);
+        return;
+    }
     let mut counter = 1u8;
     let mut offset = 0;
     let mut prev = [0u8; 32];
     while offset < out.len() {
-        let block = if counter == 1 {
+        let mut block = if counter == 1 {
             hmac_sha256_vector(key, &[label, context, &[counter]])
         } else {
             hmac_sha256_vector(key, &[&prev, label, context, &[counter]])
@@ -499,8 +503,12 @@ pub fn wapi_kd_hmac_sha256(key: &[u8], label: &[u8], context: &[u8], out: &mut [
         prev = block;
         let take = (out.len() - offset).min(32);
         out[offset..offset + take].copy_from_slice(&block[..take]);
+        zeroize_bytes(&mut block);
         offset += take;
-        counter = counter.wrapping_add(1);
+        let Some(next) = counter.checked_add(1) else {
+            break;
+        };
+        counter = next;
     }
     zeroize_bytes(&mut prev);
 }

@@ -1940,12 +1940,8 @@ impl ApMacCore {
             FrameType::Mgmt => 0x80 | (parsed.subtype & 0x0F),
             _ => 0xFF,
         };
-        self.dup_cache.check_and_insert(
-            parsed.addr2,
-            tid_or_nonqos,
-            parsed.seq_ctrl,
-            is_retry,
-        )
+        self.dup_cache
+            .check_and_insert(parsed.addr2, tid_or_nonqos, parsed.seq_ctrl, is_retry)
     }
 
     fn handle_mgmt_frame(
@@ -2102,6 +2098,9 @@ impl ApMacCore {
             )
         {
             if auth_seq == 1 {
+                if status_code != STATUS_SUCCESS && status_code != 126 {
+                    return;
+                }
                 if self.trigger_pmf_sa_query_if_protected(&parsed.addr2, now_ms, sink) {
                     return;
                 }
@@ -5345,5 +5344,29 @@ mod tests {
         ap.handle_rx_mpdu(&auth_req[..downgrade_len], 235, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 0);
         assert!(ap.is_authorized(&victim_auth));
+    }
+
+    #[test]
+    fn sae_commit_rejects_invalid_status_code() {
+        let mut cfg =
+            ApConfig::new_wpa2(AP_MAC, b"SAE-Status-Guard", b"correcthorsebatterystaple", 6);
+        cfg.security = ApSecurity::Wpa3Sae;
+        let mut ap = ApMacCore::new(cfg).expect("sae ap");
+        let mut sink = RecordingSink::new();
+        let mut eth_out = [0u8; 256];
+        let sta_mac = [0x02, 0x77, 0x00, 0x00, 0x00, 0x01];
+
+        let pwe = derive_pwe_hp(&AP_MAC, &sta_mac, b"correcthorsebatterystaple").expect("hp pwe");
+        let mut sae = SaeState::new(pwe);
+        let commit = sae
+            .build_commit(&[0x11u8; 32], &[0x22u8; 32])
+            .expect("commit");
+        let mut sae_buf = [0u8; 200];
+        let len =
+            build_sae_commit_frame(&mut sae_buf, AP_MAC, sta_mac, AP_MAC, 1, 77, None, &commit)
+                .expect("build sae commit");
+        ap.handle_rx_mpdu(&sae_buf[..len], 100, &mut sink, &mut eth_out);
+        assert_eq!(sink.count, 0);
+        assert!(ap.find_client_slot(&sta_mac).is_none());
     }
 }

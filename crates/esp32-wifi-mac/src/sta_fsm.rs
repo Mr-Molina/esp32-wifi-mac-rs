@@ -2338,10 +2338,20 @@ impl StaMacCore {
             WPA_KEY_MGMT_IEEE8021X_SHA256
         } else if eap_enabled && (ap_akms & WPA_KEY_MGMT_IEEE8021X) != 0 {
             WPA_KEY_MGMT_IEEE8021X
-        } else if self.config.passphrase_len == 0 && (ap_akms & WPA_KEY_MGMT_OWE) != 0 {
+        } else if self.config.passphrase_len == 0
+            && (ap_akms & WPA_KEY_MGMT_OWE) != 0
+            && self
+                .config
+                .auth_threshold
+                .allows_rsn(WPA_KEY_MGMT_OWE, WPA_CIPHER_CCMP)
+        {
             WPA_KEY_MGMT_OWE
         } else if self.config.passphrase_len > 0
             && (ap_akms & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE)) != 0
+            && self.config.auth_threshold.allows_rsn(
+                ap_akms & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE),
+                WPA_CIPHER_CCMP,
+            )
         {
             if (ap_akms & WPA_KEY_MGMT_FT_SAE) != 0 {
                 WPA_KEY_MGMT_FT_SAE

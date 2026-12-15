@@ -46,7 +46,7 @@ confidence-threshold = 0.8
 
 [bans]
 multiple-versions = "warn"
-wildcards = "warn"
+wildcards = "deny"
 allow-wildcard-paths = true
 deny = [
     { crate = "heapless@<0.9.0", wrappers = ["embassy-sync"], reason = "Block direct workspace use of heapless <0.9.0 (RUSTSEC-2026-0574..0582); transitive-only via embassy-sync/esp-sync." },

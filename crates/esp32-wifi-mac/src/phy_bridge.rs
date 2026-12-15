@@ -129,6 +129,8 @@ pub enum PhyBridgeError {
     PhySessionInactive,
     /// PHY control operation is not implemented for the compiled bare-metal silicon target.
     UnsupportedTarget,
+    /// `libphy.a::phy_change_channel` returned a non-zero error code.
+    ChannelSwitchFailed(i32),
 }
 
 impl fmt::Display for PhyBridgeError {
@@ -143,6 +145,9 @@ impl fmt::Display for PhyBridgeError {
             }
             Self::UnsupportedTarget => {
                 f.write_str("PHY bridge operation is unsupported on this bare-metal target")
+            }
+            Self::ChannelSwitchFailed(code) => {
+                write!(f, "libphy channel switch failed with status {code}")
             }
         }
     }
@@ -1405,21 +1410,27 @@ pub fn phy_switch_channel(
     {
         ensure_phy(is_phy_session_active(), PhyBridgeError::PhySessionInactive)?;
         let bw_val = bw as u8;
-        with_mmio_rmw_lock(|| {
-            XTENSA_CHANNEL.store(primary, Ordering::SeqCst);
-            XTENSA_BANDWIDTH.store(bw_val, Ordering::SeqCst);
+        let rc = with_mmio_rmw_lock(|| {
             // JUSTIFICATION: ESP32-S3 `libphy.a::phy_change_channel` requires MHz
             // center frequency and `wl_chm.o` secondary-channel code under AGC guard.
             // SAFETY: Serialized via `with_mmio_rmw_lock`; PHY session is active
             // and `(freq_mhz, sec_chan)` are validated within `2412..=2484` MHz.
             // DEVIATION R9-1: Calling ESP32-S3 `libphy.a` extern C RF synthesizer functions requires unsafe. Approved by Jose Molina on 2026-12-14.
-            unsafe {
+            let rc = unsafe {
                 ram_disable_wifi_agc();
-                // Validated MHz channel switch return code does not alter AGC restore.
-                let _ = phy_change_channel(freq_mhz, 1, 0, sec_chan);
+                let rc = phy_change_channel(freq_mhz, 1, 0, sec_chan);
                 ram_enable_wifi_agc();
+                rc
+            };
+            if rc == 0 {
+                XTENSA_CHANNEL.store(primary, Ordering::SeqCst);
+                XTENSA_BANDWIDTH.store(bw_val, Ordering::SeqCst);
             }
+            rc
         });
+        if rc != 0 {
+            return Err(PhyBridgeError::ChannelSwitchFailed(rc));
+        }
     }
 
     // DEVIATION R8-8: Target-conditional Ok completion for supported host/Xtensa builds. Approved by Jose Molina on 2026-12-14.

@@ -35,10 +35,7 @@ pub fn force_rf_clock_link() -> usize {
 /// `ptr` must be non-null and point to readable memory up to the first `NUL`
 /// byte or `N` bytes, whichever comes first.
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
-unsafe fn read_bounded_sanitized<const N: usize>(
-    ptr: *const c_char,
-    buf: &mut [u8; N],
-) -> &str {
+unsafe fn read_bounded_sanitized<const N: usize>(ptr: *const c_char, buf: &mut [u8; N]) -> &str {
     let mut raw = [0u8; N];
     let mut raw_len = 0usize;
     while raw_len < N {
@@ -192,6 +189,7 @@ mod tests {
     fn read_bounded_sanitized_substitutes_invalid_utf8_and_control_bytes() {
         let raw: [u8; 10] = [b'p', b'h', b'y', 0x07, 0xff, b'o', b'k', 0x7f, b'!', 0];
         let mut out = [0u8; MAX_TAG_LEN];
+        // JUSTIFICATION: Exercises bounded C-string sanitization against a test buffer.
         // SAFETY: `raw` is NUL-terminated within `MAX_TAG_LEN`.
         let s = unsafe { read_bounded_sanitized(raw.as_ptr().cast::<c_char>(), &mut out) };
         assert_eq!(s, "phy??ok?!");
@@ -201,12 +199,14 @@ mod tests {
     fn read_bounded_sanitized_caps_unterminated_input() {
         let raw = [b'A'; MAX_MSG_LEN + 16];
         let mut tag_out = [0u8; MAX_TAG_LEN];
+        // JUSTIFICATION: Exercises bounded C-string sanitization against an unterminated test buffer.
         // SAFETY: `raw` has at least `MAX_TAG_LEN` readable bytes.
         let tag = unsafe { read_bounded_sanitized(raw.as_ptr().cast::<c_char>(), &mut tag_out) };
         assert_eq!(tag.len(), MAX_TAG_LEN);
         assert!(tag.bytes().all(|b| b == b'A'));
 
         let mut msg_out = [0u8; MAX_MSG_LEN];
+        // JUSTIFICATION: Exercises bounded C-string sanitization against an unterminated test buffer.
         // SAFETY: `raw` has at least `MAX_MSG_LEN` readable bytes.
         let msg = unsafe { read_bounded_sanitized(raw.as_ptr().cast::<c_char>(), &mut msg_out) };
         assert_eq!(msg.len(), MAX_MSG_LEN);
