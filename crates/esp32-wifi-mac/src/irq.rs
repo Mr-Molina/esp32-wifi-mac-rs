@@ -889,6 +889,8 @@ fn isr_mmio_barrier() {
     unsafe {
         core::arch::asm!("memw", options(nostack, preserves_flags));
     }
+    #[cfg(target_arch = "riscv32")]
+    crate::hal::riscv_memory_fence();
     core::sync::atomic::fence(Ordering::SeqCst);
 }
 

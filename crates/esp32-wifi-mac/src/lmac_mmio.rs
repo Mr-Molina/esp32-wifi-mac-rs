@@ -12,7 +12,6 @@ use crate::dma_ring::WifiTxSlot;
 use crate::regs;
 use crate::regs::WifiPhyRate;
 #[cfg(any(test, not(target_os = "none")))]
-use core::cell::Cell;
 use core::fmt;
 #[cfg(target_has_atomic = "32")]
 use core::sync::atomic::AtomicBool;
@@ -615,9 +614,8 @@ impl<C: crate::hal::ChipLmacHal> WifiMmioBus for HardwareWifiMmioBus<C> {
 /// Fully `#![no_std]`, zero heap allocation, and zero `unsafe`.
 #[cfg(any(test, not(target_os = "none")))]
 pub struct MockWifiMmioBus {
-    regs: core::cell::UnsafeCell<[(u32, u32); 512]>,
-    count: core::cell::UnsafeCell<usize>,
-    lock: core::sync::atomic::AtomicBool,
+    regs: [(core::sync::atomic::AtomicU32, core::sync::atomic::AtomicU32); 512],
+    count: core::sync::atomic::AtomicUsize,
     /// When `true`, `MAC_INIT_REG_3D24` returns bit 0 set once bit 1 is set.
     pub auto_init_3d24: bool,
     /// When `true`, reading `TX_DONE_STATUS_REG` returns bit 0 set while TX
@@ -636,7 +634,7 @@ pub struct MockWifiMmioBus {
     /// stuck-at RNG health checks. When `None`, reads yield a varying sequence.
     pub stuck_rng: Option<u32>,
     /// Internal PRNG state for varying `WDEV_RND_REG` mock reads.
-    rng_state: Cell<u32>,
+    rng_state: core::sync::atomic::AtomicU32,
     /// Count of write operations recorded by the mock bus.
     pub write_count: usize,
     /// Count of `RX_CTRL_BIT_RELOAD` pulses observed on `RX_CTRL_REG`.
@@ -661,28 +659,45 @@ impl Default for MockWifiMmioBus {
 #[cfg(any(test, not(target_os = "none")))]
 impl Clone for MockWifiMmioBus {
     fn clone(&self) -> Self {
-        self.with_bus_lock(|| {
-            // SAFETY: Protected by `self.lock`; no concurrent writer.
-            let (regs, count) = unsafe { (*self.regs.get(), *self.count.get()) };
-            Self {
-                regs: core::cell::UnsafeCell::new(regs),
-                count: core::cell::UnsafeCell::new(count),
-                lock: core::sync::atomic::AtomicBool::new(false),
-                auto_init_3d24: self.auto_init_3d24,
-                auto_tx_done: self.auto_tx_done,
-                auto_tx_status: self.auto_tx_status,
-                auto_tx_err: self.auto_tx_err,
-                auto_clear_tx_active_on_abort_reset: self.auto_clear_tx_active_on_abort_reset,
-                stuck_rng: self.stuck_rng,
-                rng_state: Cell::new(self.rng_state.get()),
-                write_count: self.write_count,
-                rx_ctrl_reload_count: self.rx_ctrl_reload_count,
-                last_tx_plcp0_triggered: self.last_tx_plcp0_triggered,
-                crypto_ctrl_at_tx_trigger: self.crypto_ctrl_at_tx_trigger,
-                barrier_count: self.barrier_count,
-                delay_us_total: self.delay_us_total,
-            }
-        })
+        let count = self
+            .count
+            .load(core::sync::atomic::Ordering::Acquire)
+            .min(self.regs.len());
+        let regs = [const {
+            (
+                core::sync::atomic::AtomicU32::new(0),
+                core::sync::atomic::AtomicU32::new(0),
+            )
+        }; 512];
+        for (idx, slot) in self.regs[..count].iter().enumerate() {
+            regs[idx].0.store(
+                slot.0.load(core::sync::atomic::Ordering::Acquire),
+                core::sync::atomic::Ordering::Relaxed,
+            );
+            regs[idx].1.store(
+                slot.1.load(core::sync::atomic::Ordering::Acquire),
+                core::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        Self {
+            regs,
+            count: core::sync::atomic::AtomicUsize::new(count),
+            auto_init_3d24: self.auto_init_3d24,
+            auto_tx_done: self.auto_tx_done,
+            auto_tx_status: self.auto_tx_status,
+            auto_tx_err: self.auto_tx_err,
+            auto_clear_tx_active_on_abort_reset: self.auto_clear_tx_active_on_abort_reset,
+            stuck_rng: self.stuck_rng,
+            rng_state: core::sync::atomic::AtomicU32::new(
+                self.rng_state.load(core::sync::atomic::Ordering::Acquire),
+            ),
+            write_count: self.write_count,
+            rx_ctrl_reload_count: self.rx_ctrl_reload_count,
+            last_tx_plcp0_triggered: self.last_tx_plcp0_triggered,
+            crypto_ctrl_at_tx_trigger: self.crypto_ctrl_at_tx_trigger,
+            barrier_count: self.barrier_count,
+            delay_us_total: self.delay_us_total,
+        }
     }
 }
 
@@ -692,16 +707,20 @@ impl MockWifiMmioBus {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            regs: core::cell::UnsafeCell::new([(0, 0); 512]),
-            count: core::cell::UnsafeCell::new(0),
-            lock: core::sync::atomic::AtomicBool::new(false),
+            regs: [const {
+                (
+                    core::sync::atomic::AtomicU32::new(0),
+                    core::sync::atomic::AtomicU32::new(0),
+                )
+            }; 512],
+            count: core::sync::atomic::AtomicUsize::new(0),
             auto_init_3d24: false,
             auto_tx_done: false,
             auto_tx_status: 0,
             auto_tx_err: 0,
             auto_clear_tx_active_on_abort_reset: false,
             stuck_rng: None,
-            rng_state: Cell::new(0xA5A5_5A5A),
+            rng_state: core::sync::atomic::AtomicU32::new(0xA5A5_5A5A),
             write_count: 0,
             rx_ctrl_reload_count: 0,
             last_tx_plcp0_triggered: 0,
@@ -711,43 +730,19 @@ impl MockWifiMmioBus {
         }
     }
 
-    fn with_bus_lock<R>(&self, f: impl FnOnce() -> R) -> R {
-        while self
-            .lock
-            .compare_exchange_weak(
-                false,
-                true,
-                core::sync::atomic::Ordering::Acquire,
-                core::sync::atomic::Ordering::Relaxed,
-            )
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        let res = f();
-        self.lock
-            .store(false, core::sync::atomic::Ordering::Release);
-        res
-    }
-
     /// Returns the current value of the register at `addr`, or 0 if unwritten.
     #[must_use]
     pub fn reg(&self, addr: u32) -> u32 {
-        self.with_bus_lock(|| {
-            // SAFETY: Protected by `self.lock`; no concurrent writer.
-            unsafe {
-                let count = *self.count.get();
-                let regs = &*self.regs.get();
-                let mut idx = 0;
-                while idx < count {
-                    if regs[idx].0 == addr {
-                        return regs[idx].1;
-                    }
-                    idx += 1;
-                }
-                0
+        let count = self
+            .count
+            .load(core::sync::atomic::Ordering::Acquire)
+            .min(self.regs.len());
+        for slot in &self.regs[..count] {
+            if slot.0.load(core::sync::atomic::Ordering::Acquire) == addr {
+                return slot.1.load(core::sync::atomic::Ordering::Acquire);
             }
-        })
+        }
+        0
     }
 
     /// Sets or updates the stored register value at `addr`.
@@ -764,27 +759,29 @@ impl MockWifiMmioBus {
             crate::hal::is_valid_any_chip_mmio_read_addr(addr),
             "MockWifiMmioBus: invalid or misaligned MMIO address 0x{addr:08X}"
         );
-        self.with_bus_lock(|| {
-            // SAFETY: Protected by `self.lock`; exclusive access to `regs` and `count`.
-            unsafe {
-                let count = &mut *self.count.get();
-                let regs = &mut *self.regs.get();
-                let mut idx = 0;
-                while idx < *count {
-                    if regs[idx].0 == addr {
-                        regs[idx].1 = val;
-                        return;
-                    }
-                    idx += 1;
-                }
-                assert!(
-                    *count < regs.len(),
-                    "MockWifiMmioBus register capacity (512) exceeded"
-                );
-                regs[*count] = (addr, val);
-                *count += 1;
+        let count = self
+            .count
+            .load(core::sync::atomic::Ordering::Acquire)
+            .min(self.regs.len());
+        for slot in &self.regs[..count] {
+            if slot.0.load(core::sync::atomic::Ordering::Acquire) == addr {
+                slot.1.store(val, core::sync::atomic::Ordering::Release);
+                return;
             }
-        });
+        }
+        let idx = self
+            .count
+            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        assert!(
+            idx < self.regs.len(),
+            "MockWifiMmioBus register capacity (512) exceeded"
+        );
+        self.regs[idx]
+            .1
+            .store(val, core::sync::atomic::Ordering::Release);
+        self.regs[idx]
+            .0
+            .store(addr, core::sync::atomic::Ordering::Release);
     }
 
     #[inline]
@@ -841,19 +838,27 @@ impl WifiMmioBus for MockWifiMmioBus {
                 return fixed;
             }
             let seeded = self.reg(regs::WDEV_RND_REG);
-            let mut x = self.rng_state.get();
-            if seeded != 0 && x == 0xA5A5_5A5A {
-                x = seeded;
-            }
-            // xorshift32 for non-stuck varying mock entropy words.
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            if x == 0 {
-                x = 0x6D2B_79F5;
-            }
-            self.rng_state.set(x);
-            return x;
+            let mut next = 0u32;
+            let _ = self.rng_state.fetch_update(
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+                |cur| {
+                    let mut x = cur;
+                    if seeded != 0 && x == 0xA5A5_5A5A {
+                        x = seeded;
+                    }
+                    // xorshift32 for non-stuck varying mock entropy words.
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    if x == 0 {
+                        x = 0x6D2B_79F5;
+                    }
+                    next = x;
+                    Some(x)
+                },
+            );
+            return next;
         }
 
         let mut val = self.reg(addr);
@@ -936,12 +941,6 @@ impl WifiMmioBus for MockWifiMmioBus {
         self.barrier_count = self.barrier_count.saturating_add(1);
     }
 }
-
-// JUSTIFICATION: Host/test mock bus protects `regs` and `count` with
-// `with_mmio_rmw_lock`; `rng_state` is only accessed in `&mut self` `read_reg`.
-// SAFETY: `IsrMmioBus` methods synchronize register table access via `with_mmio_rmw_lock`.
-#[cfg(any(test, not(target_os = "none")))]
-unsafe impl Sync for MockWifiMmioBus {}
 
 #[cfg(any(test, not(target_os = "none")))]
 impl crate::irq::IsrMmioBus for MockWifiMmioBus {
