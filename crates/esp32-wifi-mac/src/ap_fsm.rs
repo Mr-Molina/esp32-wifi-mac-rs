@@ -1928,13 +1928,13 @@ impl ApMacCore {
             return false;
         }
         let is_retry = (raw_mpdu[1] & 0x08) != 0;
-        let tid_or_nonqos = if parsed.frame_type == FrameType::Data
-            && parsed.subtype == 0x08
-            && raw_mpdu.len() >= 26
-        {
-            raw_mpdu[24] & 0x0F
-        } else {
-            0xFF
+        let tid_or_nonqos = match parsed.frame_type {
+            FrameType::Data if parsed.subtype == 0x08 && raw_mpdu.len() >= 26 => {
+                raw_mpdu[24] & 0x0F
+            }
+            FrameType::Data => 0xFE,
+            FrameType::Mgmt => 0x80 | (parsed.subtype & 0x0F),
+            _ => 0xFF,
         };
         self.dup_cache.check_and_insert(
             parsed.addr2,
@@ -1952,7 +1952,7 @@ impl ApMacCore {
         sink: &mut impl ApTxSink,
     ) {
         match parsed.subtype {
-            0x04 => self.handle_probe_req(raw_mpdu, parsed, now_ms, sink),
+            0x04 => self.handle_probe_req(parsed, now_ms, sink),
             0x0B => self.handle_auth_req(raw_mpdu, parsed, now_ms, sink),
             0x00 => self.handle_assoc_req(raw_mpdu, parsed, now_ms, sink, false),
             0x02 => self.handle_assoc_req(raw_mpdu, parsed, now_ms, sink, true),
@@ -1965,7 +1965,6 @@ impl ApMacCore {
     // DEVIATION R5-1: File-wide assertion ratio in ap_fsm.rs is below 2.0 under S-5, and void handler cannot use ? assertions. Approved by Jose Molina on 2026-12-14.
     fn handle_probe_req(
         &mut self,
-        raw_mpdu: &[u8],
         parsed: &crate::frames_80211::ParsedFrame<'_>,
         now_ms: u64,
         sink: &mut impl ApTxSink,
@@ -1982,9 +1981,6 @@ impl ApMacCore {
             .ssid
             .is_some_and(|req_ssid| req_ssid != self.config.ssid_bytes())
         {
-            return;
-        }
-        if parsed.addr1 == self.config.ap_mac && self.check_and_insert_dup(raw_mpdu, parsed) {
             return;
         }
         self.stats.probe_req_rx = self.stats.probe_req_rx.saturating_add(1);
@@ -2087,9 +2083,6 @@ impl ApMacCore {
         if parsed.payload.len() < 6 {
             return;
         }
-        if self.check_and_insert_dup(raw_mpdu, parsed) {
-            return;
-        }
         let auth_alg = u16::from_le_bytes([parsed.payload[0], parsed.payload[1]]);
         let auth_seq = u16::from_le_bytes([parsed.payload[2], parsed.payload[3]]);
         let status_code = u16::from_le_bytes([parsed.payload[4], parsed.payload[5]]);
@@ -2159,6 +2152,9 @@ impl ApMacCore {
                     }
                     2
                 };
+                if self.check_and_insert_dup(raw_mpdu, parsed) {
+                    return;
+                }
 
                 let mut peer_commit = SaeCommit {
                     scalar: [0u8; 32],
@@ -2280,6 +2276,9 @@ impl ApMacCore {
                 let Some(slot_idx) = self.find_client_slot(&parsed.addr2) else {
                     return;
                 };
+                if self.check_and_insert_dup(raw_mpdu, parsed) {
+                    return;
+                }
                 enum ConfirmOutcome {
                     Normal(SaeConfirm),
                     ReplaceFromPending {
@@ -2392,6 +2391,9 @@ impl ApMacCore {
         if self.trigger_pmf_sa_query_if_protected(&parsed.addr2, now_ms, sink) {
             return;
         }
+        if self.check_and_insert_dup(raw_mpdu, parsed) {
+            return;
+        }
 
         if self.config.security != ApSecurity::Open {
             if let Some(idx) = self.find_client_slot(&parsed.addr2) {
@@ -2490,10 +2492,10 @@ impl ApMacCore {
         let Some(slot_idx) = self.find_client_slot(&parsed.addr2) else {
             return;
         };
-        if self.check_and_insert_dup(raw_mpdu, parsed) {
+        if self.trigger_pmf_sa_query_if_protected(&parsed.addr2, now_ms, sink) {
             return;
         }
-        if self.trigger_pmf_sa_query_if_protected(&parsed.addr2, now_ms, sink) {
+        if self.check_and_insert_dup(raw_mpdu, parsed) {
             return;
         }
 
@@ -2673,7 +2675,8 @@ impl ApMacCore {
         }
         if let Some(idx) = self.find_client_slot(&parsed.addr2) {
             let mut was_authorized = false;
-            if let Some(client) = self.clients[idx].as_mut() {
+            let mut new_mgmt_rx_pn: Option<u64> = None;
+            if let Some(client) = self.clients[idx].as_ref() {
                 if client.state.is_authorized() && client.pmf_active {
                     let mut plain = [0u8; 64];
                     let dec_res = decrypt_protected_mgmt_ccmp(&client.ptk.tk, raw_mpdu, &mut plain);
@@ -2684,7 +2687,7 @@ impl ApMacCore {
                     if plen < 2 || pn <= client.mgmt_rx_pn {
                         return;
                     }
-                    client.mgmt_rx_pn = pn;
+                    new_mgmt_rx_pn = Some(pn);
                 } else if parse_deauth_or_disassoc(raw_mpdu).is_err() {
                     return;
                 }
@@ -2692,6 +2695,11 @@ impl ApMacCore {
             }
             if self.check_and_insert_dup(raw_mpdu, parsed) {
                 return;
+            }
+            if let Some(pn) = new_mgmt_rx_pn {
+                if let Some(client) = self.clients[idx].as_mut() {
+                    client.mgmt_rx_pn = pn;
+                }
             }
             self.clients[idx] = None;
             if let Some(slot) = self.release_hw_key_slot(&parsed.addr2) {
@@ -2828,6 +2836,10 @@ impl ApMacCore {
             zeroize_bytes(&mut pt_buf[..pt_len]);
             return None;
         }
+        if self.check_and_insert_dup(raw_mpdu, parsed) {
+            zeroize_bytes(&mut pt_buf[..pt_len]);
+            return None;
+        }
         let qos_tid = if (parsed.subtype & 0x08) != 0 && raw_mpdu.len() >= 26 {
             Some(raw_mpdu[24] & 0x0F)
         } else {
@@ -2850,10 +2862,6 @@ impl ApMacCore {
                     client.rx_pn = pn;
                 }
             }
-        }
-        if self.check_and_insert_dup(raw_mpdu, parsed) {
-            zeroize_bytes(&mut pt_buf[..pt_len]);
-            return None;
         }
 
         if pt_len < 8 || pt_buf[0..6] != LLC_SNAP_HDR {
@@ -2959,42 +2967,36 @@ impl ApMacCore {
         if parsed.is_protected {
             let mut plain = [0u8; 128];
             let mut plen = 0usize;
-            let decrypted = if let Some(idx) = self.find_client_slot(&parsed.addr2) {
-                if let Some(client) = self.clients[idx].as_mut() {
+            let mut verified_slot: Option<(usize, u64)> = None;
+            if let Some(idx) = self.find_client_slot(&parsed.addr2) {
+                if let Some(client) = self.clients[idx].as_ref() {
                     if client.state.is_authorized() && client.ptk_cipher.is_some() {
                         if let Ok((len, pn)) =
                             decrypt_protected_mgmt_ccmp(&client.ptk.tk, raw_mpdu, &mut plain)
                         {
                             if pn > client.mgmt_rx_pn {
-                                client.mgmt_rx_pn = pn;
                                 plen = len;
-                                if let Some((SA_QUERY_ACTION_RESP, rx_tx_id)) =
-                                    parse_sa_query(&plain[..len])
-                                {
-                                    if client.sa_query_tx_id == Some(rx_tx_id) {
-                                        client.sa_query_tx_id = None;
-                                        client.last_seen_ms = now_ms;
-                                    }
-                                }
-                                true
-                            } else {
-                                false
+                                verified_slot = Some((idx, pn));
                             }
-                        } else {
-                            false
                         }
-                    } else {
-                        false
                     }
-                } else {
-                    false
                 }
-            } else {
-                false
-            };
+            }
+            let decrypted = verified_slot.is_some();
             if decrypted && self.check_and_insert_dup(raw_mpdu, parsed) {
                 zeroize_bytes(&mut plain);
                 return;
+            }
+            if let Some((idx, pn)) = verified_slot {
+                if let Some(client) = self.clients[idx].as_mut() {
+                    client.mgmt_rx_pn = pn;
+                    if let Some((SA_QUERY_ACTION_RESP, rx_tx_id)) = parse_sa_query(&plain[..plen]) {
+                        if client.sa_query_tx_id == Some(rx_tx_id) {
+                            client.sa_query_tx_id = None;
+                            client.last_seen_ms = now_ms;
+                        }
+                    }
+                }
             }
             if decrypted && plen >= 6 && plain[0] == 3 {
                 match plain[1] {
