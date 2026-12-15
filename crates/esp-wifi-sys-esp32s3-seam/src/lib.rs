@@ -40,13 +40,43 @@ pub mod coexist_ffi {
         ///   `coex_bt_request` call. Not re-entrant.
         pub fn coex_core_init() -> i32;
     }
-}
 
-/// No-op `btdm_rf_bb_reg_init` shim when `libcoexist` is enabled without `btdm`
-/// so standalone `libcoexist.a` links cleanly without pulling in BTDM archives.
-#[cfg(all(target_arch = "xtensa", feature = "libcoexist", not(feature = "btdm")))]
-#[no_mangle]
-pub extern "C" fn btdm_rf_bb_reg_init() {}
+    /// Registers `funcs`, runs `coex_pre_init()`, and initializes the binary
+    /// coexistence core via `coex_init()` in the required order so
+    /// `g_coa_funcs_p` is non-null.
+    ///
+    /// # Safety
+    /// - `funcs` must contain valid function pointers and magic/version fields
+    ///   expected by `libcoexist.a` and remain valid for `'static`.
+    /// - Must be called once during single-threaded radio initialization.
+    pub unsafe fn coex_init_checked(
+        funcs: &'static mut crate::include::coex_adapter_funcs_t,
+    ) -> Result<(), crate::include::esp_err_t> {
+        // JUSTIFICATION: Delegates to ESP-IDF coexistence initialization C FFI in required order.
+        // SAFETY: `funcs` is `'static` and caller guarantees its callback table is valid.
+        let reg = unsafe { esp_coex_adapter_register(&raw mut *funcs) };
+        if reg != 0 {
+            return Err(reg);
+        }
+        // SAFETY: Adapter table was registered above; single-threaded init guaranteed by caller.
+        let pre = unsafe { coex_pre_init() };
+        if pre != 0 {
+            return Err(pre);
+        }
+        // SAFETY: `esp_coex_adapter_register` and `coex_pre_init` both succeeded.
+        let init = unsafe { coex_init() };
+        if init != 0 {
+            return Err(init);
+        }
+        Ok(())
+    }
+
+    /// No-op `btdm_rf_bb_reg_init` shim when `libcoexist` is enabled without
+    /// `btdm` so standalone `libcoexist.a` links cleanly without BTDM archives.
+    #[cfg(not(feature = "btdm"))]
+    #[no_mangle]
+    pub extern "C" fn btdm_rf_bb_reg_init() {}
+}
 
 /// Non-`Copy` wrapper around [`include::esp_now_peer_info_t`] that zeroizes the
 /// 16-byte ESP-NOW Local Master Key (`lmk`) on drop via volatile writes.

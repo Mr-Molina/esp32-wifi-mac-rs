@@ -348,6 +348,13 @@ impl ChipRegOffsets {
     pub const fn bssid_mask_high_ctrl_reg(&self, slot: usize) -> u32 {
         self.bssid_mask_base_high_ctrl + (slot as u32) * self.bssid_filter_stride
     }
+
+    /// Returns the RX policy register for `slot`.
+    #[inline]
+    #[must_use]
+    pub const fn rx_policy_reg(&self, slot: usize) -> u32 {
+        self.rx_policy_base + (slot as u32) * 4
+    }
 }
 
 /// Sealed silicon-specific LMAC hardware abstraction trait.

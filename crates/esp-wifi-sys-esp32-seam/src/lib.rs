@@ -95,11 +95,28 @@ impl ZeroizingEspNowPeerInfo {
         Self(unsafe { core::mem::zeroed() })
     }
 
-    /// Wraps an existing [`include::esp_now_peer_info_t`] so its `lmk` key
-    /// material is scrubbed when dropped.
-    #[must_use]
-    pub const fn new(inner: include::esp_now_peer_info_t) -> Self {
-        Self(inner)
+    /// Initializes a [`ZeroizingEspNowPeerInfo`] in place inside `slot` without
+    /// copying an intermediate `esp_now_peer_info_t` (and its `lmk` key) on
+    /// the caller's stack.
+    pub fn init_in_place<'a>(
+        slot: &'a mut core::mem::MaybeUninit<Self>,
+        init: impl FnOnce(&mut include::esp_now_peer_info_t),
+    ) -> &'a mut Self {
+        let ptr = slot.as_mut_ptr();
+        // JUSTIFICATION: Zero-initializes `ZeroizingEspNowPeerInfo` in place
+        // before passing `&mut esp_now_peer_info_t` to `init` to avoid `Copy` stack leaks.
+        // SAFETY: `ptr` is valid for writes of `Self`, and all-zero bits are
+        // valid for `esp_now_peer_info_t`.
+        unsafe {
+            core::ptr::write_bytes(ptr, 0, 1);
+            init(&mut (*ptr).0);
+            slot.assume_init_mut()
+        }
+    }
+
+    /// Writes the 16-byte ESP-NOW Local Master Key (`lmk`) in place.
+    pub fn set_lmk(&mut self, lmk: &[u8; 16]) {
+        self.0.lmk.copy_from_slice(lmk);
     }
 
     /// Returns a const C FFI pointer to the underlying peer info struct.
@@ -187,10 +204,10 @@ mod tests {
 
     #[test]
     fn zeroizing_esp_now_peer_info_scrubs_lmk_on_drop() {
-        let mut slot = core::mem::MaybeUninit::new(ZeroizingEspNowPeerInfo::zeroed());
-        // SAFETY: `slot` was initialized with `ZeroizingEspNowPeerInfo::zeroed()`.
-        let peer_ref = unsafe { slot.assume_init_mut() };
-        peer_ref.as_mut().lmk = [0xA5; 16];
+        let mut slot = core::mem::MaybeUninit::uninit();
+        let peer_ref = ZeroizingEspNowPeerInfo::init_in_place(&mut slot, |peer| {
+            peer.lmk = [0xA5; 16];
+        });
         assert_eq!(peer_ref.as_ref().lmk, [0xA5; 16]);
         // SAFETY: `slot` is initialized and will not be dropped again.
         unsafe {

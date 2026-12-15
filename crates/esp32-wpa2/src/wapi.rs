@@ -469,6 +469,7 @@ pub enum WaiAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WapiState {
     Init,
+    WaitAccessAuthResp,
     WaitUnicastReq,
     WaitUnicastConfirm,
     WaitMulticastNotif,
@@ -642,7 +643,8 @@ impl WapiStaStateMachine {
                 if self.mode != WapiAuthMode::Cert || self.state != WapiState::Init {
                     return Err(WapiError::InvalidState);
                 }
-                if body.is_empty() {
+                // Body: flags(1) + auth_id(32) [+ optional AE identity/ECDH parameters]
+                if body.len() < 33 {
                     return Err(WapiError::InvalidLength);
                 }
                 // Cert mode AuthActive -> send AccessAuthReq with STA nonce & BKID.
@@ -653,21 +655,26 @@ impl WapiStaStateMachine {
                 req[49..54].copy_from_slice(&[0x00, 0x14, 0x72, 0x01, 0x00]); // WAI suite
                 self.sta_challenge = *sta_nonce;
                 let n = build_wai_packet(WaiSubtype::AccessAuthReq, self.next_seq(), &req, out)?;
-                self.state = WapiState::WaitUnicastReq;
+                self.state = WapiState::WaitAccessAuthResp;
                 Ok(WaiAction::SendWai(n))
             }
             WaiSubtype::AccessAuthResp => {
-                if self.mode != WapiAuthMode::Cert
-                    || !matches!(self.state, WapiState::Init | WapiState::WaitUnicastReq)
-                {
+                if self.mode != WapiAuthMode::Cert || self.state != WapiState::WaitAccessAuthResp {
                     return Err(WapiError::InvalidState);
                 }
-                // Body: flags(1) + bkid(16) + auth_result(1) [+ optional attributes]
-                if body.len() < 18 {
+                // Body: flags(1) + bkid(16) + sta_challenge(32) + auth_result(1) + mic(20)
+                if body.len() < 70 {
                     return Err(WapiError::InvalidLength);
                 }
-                if !ct_eq(&body[1..17], &self.bkaid) || body[17] != 0 {
+                if !ct_eq(&body[1..17], &self.bkaid)
+                    || !ct_eq(&body[17..49], &self.sta_challenge)
+                    || body[49] != 0
+                {
                     return Err(WapiError::InvalidFrame);
+                }
+                let expected_mic = hmac_sha256_vector(&self.bk, &[&body[..50]]);
+                if !ct_eq(&body[50..70], &expected_mic[..20]) {
+                    return Err(WapiError::MicMismatch);
                 }
                 self.state = WapiState::WaitUnicastReq;
                 Ok(WaiAction::Ignore)
@@ -1230,5 +1237,97 @@ mod tests {
             let got = tau(word).to_be_bytes();
             assert_eq!(got, REF_SBOX[base..base + 4]);
         }
+    }
+
+    #[test]
+    fn test_wapi_cert_auth_active_and_access_auth_resp_validation() {
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let ap_mac = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+        let bk = [0x77u8; 16];
+        let bkid_hash = sha256_vector(&[&bk, &ap_mac, &sta_mac]);
+        let sta_nonce = [0x11u8; 32];
+        let mut pkt = [0u8; 256];
+        let mut out = [0u8; 256];
+
+        // PSK mode must reject AuthActive and AccessAuthResp.
+        let mut psk_sta = WapiStaStateMachine::from_psk(b"passphrase", sta_mac, ap_mac);
+        let aa_len = build_wai_packet(WaiSubtype::AuthActive, 1, &[0u8; 33], &mut pkt).expect("aa");
+        assert_eq!(
+            psk_sta.on_rx_wai(&pkt[..aa_len], &sta_nonce, &mut out),
+            Err(WapiError::InvalidState)
+        );
+        let aar_len =
+            build_wai_packet(WaiSubtype::AccessAuthResp, 2, &[0u8; 70], &mut pkt).expect("aar");
+        assert_eq!(
+            psk_sta.on_rx_wai(&pkt[..aar_len], &sta_nonce, &mut out),
+            Err(WapiError::InvalidState)
+        );
+
+        // Cert mode must reject AccessAuthResp in Init before AuthActive.
+        let mut sta = WapiStaStateMachine::from_cert_bk(bk, sta_mac, ap_mac);
+        assert_eq!(
+            sta.on_rx_wai(&pkt[..aar_len], &sta_nonce, &mut out),
+            Err(WapiError::InvalidState)
+        );
+
+        // Valid AuthActive transitions to WaitAccessAuthResp, not WaitUnicastReq.
+        let aa_len = build_wai_packet(WaiSubtype::AuthActive, 1, &[0u8; 33], &mut pkt).expect("aa");
+        let action = sta
+            .on_rx_wai(&pkt[..aa_len], &sta_nonce, &mut out)
+            .expect("auth active");
+        assert!(matches!(action, WaiAction::SendWai(_)));
+
+        // UnicastKeyNegReq must be rejected before AccessAuthResp succeeds.
+        let mut ureq = [0u8; 62];
+        ureq[1..17].copy_from_slice(&bkid_hash[..16]);
+        ureq[18..24].copy_from_slice(&ap_mac);
+        ureq[24..30].copy_from_slice(&sta_mac);
+        let ulen =
+            build_wai_packet(WaiSubtype::UnicastKeyNegReq, 3, &ureq, &mut pkt).expect("ureq");
+        assert_eq!(
+            sta.on_rx_wai(&pkt[..ulen], &sta_nonce, &mut out),
+            Err(WapiError::InvalidState)
+        );
+
+        // Build valid AccessAuthResp body and verify tamper/mismatch rejections.
+        let mut resp = [0u8; 70];
+        resp[1..17].copy_from_slice(&bkid_hash[..16]);
+        resp[17..49].copy_from_slice(&sta_nonce);
+        resp[49] = 0;
+        let mic = hmac_sha256_vector(&bk, &[&resp[..50]]);
+        resp[50..70].copy_from_slice(&mic[..20]);
+
+        let mut bad_mic = resp;
+        bad_mic[50] ^= 0xFF;
+        let blen =
+            build_wai_packet(WaiSubtype::AccessAuthResp, 4, &bad_mic, &mut pkt).expect("bad mic");
+        assert_eq!(
+            sta.on_rx_wai(&pkt[..blen], &sta_nonce, &mut out),
+            Err(WapiError::MicMismatch)
+        );
+
+        let mut bad_nonce = resp;
+        bad_nonce[17] ^= 0x01;
+        let bnlen = build_wai_packet(WaiSubtype::AccessAuthResp, 5, &bad_nonce, &mut pkt)
+            .expect("bad nonce");
+        assert_eq!(
+            sta.on_rx_wai(&pkt[..bnlen], &sta_nonce, &mut out),
+            Err(WapiError::InvalidFrame)
+        );
+
+        let vlen =
+            build_wai_packet(WaiSubtype::AccessAuthResp, 6, &resp, &mut pkt).expect("valid resp");
+        assert_eq!(
+            sta.on_rx_wai(&pkt[..vlen], &sta_nonce, &mut out),
+            Ok(WaiAction::Ignore)
+        );
+
+        // Now UnicastKeyNegReq is accepted.
+        let ulen2 =
+            build_wai_packet(WaiSubtype::UnicastKeyNegReq, 7, &ureq, &mut pkt).expect("ureq2");
+        assert!(matches!(
+            sta.on_rx_wai(&pkt[..ulen2], &sta_nonce, &mut out),
+            Ok(WaiAction::SendWai(_))
+        ));
     }
 }
