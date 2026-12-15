@@ -1912,6 +1912,10 @@ impl<const SLOTS: usize, const DESC_PER_SLOT: usize> WifiTxRing<SLOTS, DESC_PER_
     pub fn slot_descs(&self, slot: crate::regs::HwTxSlot) -> (WifiTxDmaDesc, WifiTxDmaDesc) {
         const {
             assert!(
+                SLOTS >= crate::regs::HwTxSlot::COUNT,
+                "WifiTxRing::slot_descs requires SLOTS >= HwTxSlot::COUNT"
+            );
+            assert!(
                 DESC_PER_SLOT >= 2,
                 "WifiTxRing::slot_descs requires DESC_PER_SLOT >= 2"
             );
@@ -1939,9 +1943,15 @@ impl<const SLOTS: usize, const DESC_PER_SLOT: usize> WifiTxRing<SLOTS, DESC_PER_
     }
 
     /// Returns the physical 32-bit addresses `(desc0, desc1)` of `slot`.
+    ///
+    /// Returns `0` for any descriptor address that fails [`validate_dma_ptr`].
     #[must_use]
     pub fn slot_desc_addrs(&self, slot: crate::regs::HwTxSlot) -> (u32, u32) {
         const {
+            assert!(
+                SLOTS >= crate::regs::HwTxSlot::COUNT,
+                "WifiTxRing::slot_desc_addrs requires SLOTS >= HwTxSlot::COUNT"
+            );
             assert!(
                 DESC_PER_SLOT >= 2,
                 "WifiTxRing::slot_desc_addrs requires DESC_PER_SLOT >= 2"
@@ -1952,7 +1962,9 @@ impl<const SLOTS: usize, const DESC_PER_SLOT: usize> WifiTxRing<SLOTS, DESC_PER_
         // JUSTIFICATION: Pointer arithmetic within `[WifiTxDmaDesc; DESC_PER_SLOT]`.
         // SAFETY: Guaranteed in-bounds by `const { assert!(DESC_PER_SLOT >= 2) }`.
         let d1 = unsafe { base.add(1) };
-        (base as usize as u32, d1 as usize as u32)
+        let addr0 = validate_dma_ptr(base as usize).unwrap_or(0);
+        let addr1 = validate_dma_ptr(d1 as usize).unwrap_or(0);
+        (addr0, addr1)
     }
 }
 
@@ -3091,6 +3103,34 @@ mod tests {
             ring.mark_slot_completed(crate::regs::HwTxSlot::AcVo);
         }
         assert!(ring.is_slot_ready(crate::regs::HwTxSlot::AcVo));
+    }
+
+    #[test]
+    fn test_tx_ring_slot_descs_and_addrs_all_hw_slots() {
+        let mut ring = WifiTxRing::<6, 3>::new();
+        for slot in crate::regs::HwTxSlot::ALL {
+            assert!(ring.is_slot_ready(slot));
+            // JUSTIFICATION: Stack-pinned local ring for unit test.
+            // SAFETY: `ring` is not moved while prepared.
+            let head_addr =
+                unsafe { ring.prepare_chained(slot, &[0x08; 24], &[0x5A; 16]) }
+                    .expect("prepare_chained");
+            let (addr0, addr1) = ring.slot_desc_addrs(slot);
+            assert_ne!(addr0, 0);
+            assert_ne!(addr1, 0);
+            assert_eq!(addr0 & 0x3, 0);
+            assert_eq!(addr1 & 0x3, 0);
+            assert_eq!(head_addr, addr0);
+            let (d0, d1) = ring.slot_descs(slot);
+            assert_eq!(d0.next_desc, addr1);
+            assert_eq!(d1.next_desc, 0);
+            // JUSTIFICATION: Simulated TX completion in host unit test.
+            // SAFETY: No hardware DMA is active.
+            unsafe {
+                ring.mark_slot_completed(slot);
+            }
+            assert!(ring.is_slot_ready(slot));
+        }
     }
 
     #[test]

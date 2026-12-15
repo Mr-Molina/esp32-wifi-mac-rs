@@ -1761,6 +1761,7 @@ pub struct DppConfigurator {
     ke: [u8; 32],
     peer_boot_pub: [u8; 33],
     authenticated: bool,
+    config_ctr: u64,
 }
 
 impl Drop for DppConfigurator {
@@ -1788,6 +1789,7 @@ impl DppConfigurator {
             ke: [0u8; 32],
             peer_boot_pub: peer.pub_key_compressed,
             authenticated: false,
+            config_ctr: 0,
         })
     }
 
@@ -1804,6 +1806,7 @@ impl DppConfigurator {
     /// Processes DPP Auth Response and builds DPP Auth Confirm (`[i_auth(32)]`).
     pub fn handle_auth_resp(&mut self, resp: &[u8], out: &mut [u8]) -> Result<usize, DppError> {
         self.authenticated = false;
+        self.config_ctr = 0;
         zeroize_bytes(&mut self.ke);
         if resp.len() < 81 || out.len() < 32 {
             return Err(DppError::InvalidFrame);
@@ -1843,7 +1846,7 @@ impl DppConfigurator {
     /// Processes DPP Config Request and returns encrypted and authenticated
     /// Config Response (`[iv(16) || aes_128_cbc_ct || hmac_sha256(32)]`) with `cfg`.
     pub fn handle_config_req(
-        &self,
+        &mut self,
         req: &[u8],
         cfg: &DppConfigObject,
         out: &mut [u8],
@@ -1851,6 +1854,7 @@ impl DppConfigurator {
         if !self.authenticated {
             return Err(DppError::InvalidState);
         }
+        let next_ctr = self.config_ctr.checked_add(1).ok_or(DppError::InvalidState)?;
         if req.len() < 16 || !ct_eq(&req[..16], &self.r_nonce) {
             return Err(DppError::InvalidFrame);
         }
@@ -1865,7 +1869,8 @@ impl DppConfigurator {
         plain[2 + cfg.ssid_len..plain_len].copy_from_slice(cfg.passphrase_bytes());
 
         let (mut enc_key, mut mac_key) = dpp_derive_cfg_keys(&self.ke);
-        let mut iv_full = sha256_vector(&[&self.ke, &self.r_nonce, b"dpp_cfg_iv"]);
+        let ctr_bytes = self.config_ctr.to_le_bytes();
+        let mut iv_full = sha256_vector(&[&self.ke, &self.r_nonce, &ctr_bytes, b"dpp_cfg_iv"]);
         let mut iv = [0u8; 16];
         iv.copy_from_slice(&iv_full[..16]);
         zeroize_bytes(&mut iv_full);
@@ -1892,6 +1897,7 @@ impl DppConfigurator {
         zeroize_bytes(&mut mac_key);
         out[elen..total].copy_from_slice(&tag);
         zeroize_bytes(&mut tag);
+        self.config_ctr = next_ctr;
         Ok(total)
     }
 }
@@ -2202,5 +2208,59 @@ mod tests {
             parse_dpp_action_frame(&buf[..len]),
             Err(DppError::InvalidFrame)
         );
+    }
+
+    #[test]
+    fn test_dpp_config_req_unique_iv_per_response() {
+        let mut enr = DppEnrollee::new(&[0x11; 32], &[0x22; 32]).expect("dpp enr");
+        let boot = enr.bootstrap_info(Some([0xAA, 0xBB, 0xCC, 0x01, 0x02, 0x03]), 6);
+        let mut conf = DppConfigurator::new(&[0x55; 32], &boot).expect("conf");
+        let mut f1 = [0u8; 256];
+        let mut f2 = [0u8; 256];
+        let req_len = conf.build_auth_req(&mut f1).expect("auth req");
+        let resp_len = enr
+            .handle_auth_req(&f1[..req_len], &mut f2)
+            .expect("auth resp");
+        let conf_len = conf
+            .handle_auth_resp(&f2[..resp_len], &mut f1)
+            .expect("auth conf");
+        enr.handle_auth_confirm(&f1[..conf_len])
+            .expect("verify conf");
+
+        let creq_len = enr.build_config_req(&mut f1).expect("cfg req");
+        let cfg_src = DppConfigObject {
+            ssid: {
+                let mut s = [0u8; 32];
+                s[..9].copy_from_slice(b"EasyConAP");
+                s
+            },
+            ssid_len: 9,
+            passphrase: {
+                let mut p = [0u8; 64];
+                p[..10].copy_from_slice(b"dpppass123");
+                p
+            },
+            passphrase_len: 10,
+        };
+
+        let mut r1 = [0u8; 256];
+        let mut r2 = [0u8; 256];
+        let l1 = conf
+            .handle_config_req(&f1[..creq_len], &cfg_src, &mut r1)
+            .expect("cfg resp 1");
+        let l2 = conf
+            .handle_config_req(&f1[..creq_len], &cfg_src, &mut r2)
+            .expect("cfg resp 2");
+
+        // Repeated Config Responses must use distinct IVs and ciphertexts.
+        assert_ne!(r1[..16], r2[..16]);
+        assert_ne!(r1[16..l1 - 32], r2[16..l2 - 32]);
+
+        let got1 = enr.handle_config_resp(&r1[..l1]).expect("parse cfg 1");
+        let got2 = enr.handle_config_resp(&r2[..l2]).expect("parse cfg 2");
+        assert_eq!(got1.ssid_bytes(), b"EasyConAP");
+        assert_eq!(got2.ssid_bytes(), b"EasyConAP");
+        assert_eq!(got1.passphrase_bytes(), b"dpppass123");
+        assert_eq!(got2.passphrase_bytes(), b"dpppass123");
     }
 }

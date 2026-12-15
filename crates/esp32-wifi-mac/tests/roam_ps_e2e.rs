@@ -682,6 +682,21 @@ fn build_null_data_pm(bssid: [u8; 6], sta: [u8; 6], seq: u16, pm: bool) -> [u8; 
     buf
 }
 
+fn build_ccmp_null_data_pm(
+    bssid: [u8; 6],
+    sta: [u8; 6],
+    seq: u16,
+    pm: bool,
+    tk: &[u8; 16],
+    pn: u64,
+) -> ([u8; 64], usize) {
+    let mut hdr = build_null_data_pm(bssid, sta, seq, pm);
+    hdr[1] |= 0x40;
+    let mut out = [0u8; 64];
+    let len = ccmp_encrypt_mpdu(tk, 0, pn, &hdr, &[], &mut out).expect("CCMP encrypt null data");
+    (out, len)
+}
+
 fn build_eth_frame_bytes(
     da: [u8; 6],
     sa: [u8; 6],
@@ -837,9 +852,10 @@ fn softap_client_power_save_e2e() {
     now += 5;
     ctrl.poll(now).expect("poll m4");
 
-    // Phone enters power-save sleep via Null-Data (PM=1).
-    let null_pm1 = build_null_data_pm(AP_BSSID, PHONE_MAC, 5, true);
-    ctrl.push_mock_rx_mpdu(&null_pm1, -40)
+    // Phone enters power-save sleep via CCMP-encrypted Null-Data (PM=1).
+    let (null_pm1, null_pm1_len) =
+        build_ccmp_null_data_pm(AP_BSSID, PHONE_MAC, 5, true, &ptk.tk, 1);
+    ctrl.push_mock_rx_mpdu(&null_pm1[..null_pm1_len], -40)
         .expect("push null pm=1");
     now += 5;
     ctrl.poll(now).expect("poll null pm=1");
@@ -953,11 +969,12 @@ fn softap_client_power_save_dtim_beacon_and_arp_sequence() {
     let mut ap = esp32_wifi_mac::ApMacCore::new(cfg).expect("ApMacCore::new");
     let mut sink = RecordingSink { frames: Vec::new() };
     ap.poll_tick(0, &mut sink);
-    ap.install_authorized_client_for_test(PHONE_MAC, [0x11u8; 16], &mut sink);
+    let tk = [0x11u8; 16];
+    ap.install_authorized_client_for_test(PHONE_MAC, tk, &mut sink);
 
     let mut discard = [0u8; 128];
-    let null_pm1 = build_null_data_pm(AP_BSSID, PHONE_MAC, 1, true);
-    ap.handle_rx_mpdu(&null_pm1, 20, &mut sink, &mut discard);
+    let (null_pm1, null_pm1_len) = build_ccmp_null_data_pm(AP_BSSID, PHONE_MAC, 1, true, &tk, 1);
+    ap.handle_rx_mpdu(&null_pm1[..null_pm1_len], 20, &mut sink, &mut discard);
 
     let (arp, arp_len) = build_eth_frame_bytes([0xFF; 6], AP_BSSID, 0x0806, b"arp-bcast");
     sink.frames.clear();

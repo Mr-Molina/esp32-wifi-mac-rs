@@ -29,8 +29,6 @@ use crate::frames_80211::eth_to_80211_data_hw_ccmp_tid;
 use crate::frames_80211::eth_to_80211_data_tid;
 use crate::frames_80211::eth_to_80211_data_tid_with_key;
 use crate::frames_80211::parse_80211_header;
-use crate::frames_80211::parse_addba_req;
-use crate::frames_80211::parse_addba_resp;
 use crate::frames_80211::parse_assoc_resp;
 use crate::frames_80211::parse_assoc_resp_owe_dh;
 use crate::frames_80211::parse_auth_frame;
@@ -39,7 +37,6 @@ use crate::frames_80211::parse_bar;
 use crate::frames_80211::parse_beacon_or_probe_resp;
 use crate::frames_80211::parse_compressed_block_ack;
 use crate::frames_80211::parse_deauth_or_disassoc;
-use crate::frames_80211::parse_delba;
 use crate::frames_80211::parse_reassoc_resp_with_ies;
 use crate::frames_80211::parse_tim_ie;
 use crate::frames_80211::rx_80211_data_decapsulate_with_keys;
@@ -3442,15 +3439,14 @@ impl StaMacCore {
             13 if self.state == StaState::Connected && parsed.addr1 == self.sta_mac => {
                 if parsed.is_protected {
                     if let Some(ref ptk) = self.ptk {
-                        let mut plain = [0u8; 128];
+                        let mut plain = [0u8; 512];
                         if let Ok((plen, pn)) =
                             decrypt_protected_mgmt_ccmp(ptk.as_bytes(), raw_mpdu, &mut plain)
                         {
                             if pn > self.mgmt_rx_pn {
                                 self.mgmt_rx_pn = pn;
-                                if let Some((SA_QUERY_ACTION_REQ, tx_id)) =
-                                    parse_sa_query(&plain[..plen])
-                                {
+                                let body = &plain[..plen];
+                                if let Some((SA_QUERY_ACTION_REQ, tx_id)) = parse_sa_query(body) {
                                     if let Some(cand) = self.selected_candidate {
                                         if parsed.addr2 == cand.bssid {
                                             self.send_protected_sa_query_resp(
@@ -3458,187 +3454,28 @@ impl StaMacCore {
                                             )?;
                                         }
                                     }
+                                } else {
+                                    self.handle_connected_action_body(
+                                        parsed.addr2,
+                                        body,
+                                        now_ms,
+                                        sink,
+                                    )?;
                                 }
                             }
                         }
                     }
                 } else if self.pmf_active()
-                    && parsed.payload.first().copied() == Some(ACTION_CAT_SA_QUERY)
+                    && is_robust_mgmt_action_category(parsed.payload.first().copied())
                 {
-                    // Drop unprotected SA Query frames when PMF is active.
-                } else if let Ok((dialog_token, tid_param_set, _, start_seq)) =
-                    parse_addba_req(raw_mpdu)
-                {
-                    if let Some(cand) = self.selected_candidate {
-                        if parsed.addr2 == cand.bssid {
-                            let tid = ((tid_param_set >> 2) & 0x0F) as u8;
-                            let req_win =
-                                ((tid_param_set >> 6) & 0x03FF).clamp(1, STA_BA_WIN as u16) as u8;
-                            let seq = self.next_seq();
-                            let can_accept_tid = cand.ht_capable
-                                && (!self.rx_ba.is_active() || self.rx_ba.tid() == tid);
-                            let mut accepted_ba = false;
-                            let len = if can_accept_tid
-                                && sink
-                                    .on_enable_rx_ba(0, cand.bssid, tid, start_seq, req_win)
-                                    .is_ok()
-                            {
-                                accepted_ba = true;
-                                build_addba_resp(
-                                    &mut self.tx_buf,
-                                    cand.bssid,
-                                    self.sta_mac,
-                                    dialog_token,
-                                    tid_param_set,
-                                    0,
-                                    u16::from(req_win),
-                                    seq,
-                                )?
-                            } else {
-                                build_addba_decline(
-                                    &mut self.tx_buf,
-                                    cand.bssid,
-                                    self.sta_mac,
-                                    dialog_token,
-                                    tid_param_set,
-                                    seq,
-                                )?
-                            };
-                            if sink
-                                .send_mpdu(
-                                    &self.tx_buf[..len],
-                                    self.rate_ctrl.mgmt_rate(),
-                                    true,
-                                    now_ms,
-                                )
-                                .is_ok()
-                            {
-                                if accepted_ba {
-                                    self.rx_ba.start(tid, start_seq, req_win);
-                                }
-                            } else if accepted_ba {
-                                // Rollback result does not change recovery when ADDBA Response TX slot is busy.
-                                let _ = sink.on_disable_rx_ba(0);
-                            }
-                        }
-                    }
-                } else if let Some(csa) = parse_csa_action(parsed.payload) {
-                    if let Some(cand) = self.selected_candidate {
-                        if parsed.addr2 == cand.bssid {
-                            self.pending_ap_csa = Some((csa.new_channel, csa.count));
-                            if let Some(new_ch) = self.csa_state.arm(csa) {
-                                self.current_channel = new_ch;
-                                self.last_connected_channel = Some(new_ch);
-                                sink.on_channel_switch(new_ch)?;
-                            }
-                        }
-                    }
-                } else if let Some((_, count)) = self
-                    .selected_candidate
-                    .filter(|cand| parsed.addr2 == cand.bssid)
-                    .and_then(|_| parse_neighbor_report_resp(parsed.payload, &mut self.neighbors))
-                {
-                    self.neighbor_count = count;
-                } else if let Some(btm) = parse_btm_req(parsed.payload) {
-                    if let Some(cand) = self.selected_candidate {
-                        if parsed.addr2 == cand.bssid {
-                            let btm_target = (btm.candidate_count > 0).then(|| btm.candidates[0]);
-                            let seq = self.next_seq();
-                            let resp_len = build_btm_resp(
-                                &mut self.tx_buf,
-                                cand.bssid,
-                                self.sta_mac,
-                                btm.dialog_token,
-                                if btm_target.is_some() { 0 } else { 1 },
-                                0,
-                                btm_target.map(|t| t.bssid),
-                                seq,
-                            )?;
-                            // Best-effort 802.11v BTM Response TX before roaming to the target AP.
-                            let _ = sink.send_mpdu(
-                                &self.tx_buf[..resp_len],
-                                self.rate_ctrl.mgmt_rate(),
-                                true,
-                                now_ms,
-                            );
-                            if let Some(t) = btm_target {
-                                if self.ft_ctx.has_r0 {
-                                    if let Some((mdid, ft_capab)) = self.ft_mdid {
-                                        let mut r0kh = [0u8; 48];
-                                        let r0_len = self.ft_ctx.r0kh_id_len;
-                                        r0kh[..r0_len]
-                                            .copy_from_slice(&self.ft_ctx.r0kh_id[..r0_len]);
-                                        let mut snonce = [0u8; 32];
-                                        for chunk in snonce.as_chunks_mut::<4>().0 {
-                                            chunk.copy_from_slice(
-                                                &sink.hw_random_u32()?.to_le_bytes(),
-                                            );
-                                        }
-                                        self.ft_snonce = snonce;
-                                        let (mgmt_group_supp, rsn_caps) =
-                                            self.pmf_params_for_akm(self.active_key_mgmt);
-                                        let mut rsn_buf = [0u8; 32];
-                                        let rsn_len = esp32_wpa2::ie::gen_wpa_ie(
-                                            WPA_PROTO_RSN,
-                                            WPA_CIPHER_CCMP,
-                                            WPA_CIPHER_CCMP,
-                                            self.active_key_mgmt,
-                                            rsn_caps,
-                                            mgmt_group_supp,
-                                            &mut rsn_buf,
-                                        )
-                                        .unwrap_or(0);
-                                        let auth_seq = self.next_seq();
-                                        let auth_len = build_ft_auth_req(
-                                            &mut self.tx_buf,
-                                            t.bssid,
-                                            self.sta_mac,
-                                            auth_seq,
-                                            &rsn_buf[..rsn_len],
-                                            mdid,
-                                            ft_capab,
-                                            &self.ft_snonce,
-                                            &r0kh[..r0_len],
-                                        )?;
-                                        if t.channel != 0 {
-                                            sink.on_channel_switch(t.channel)?;
-                                        }
-                                        sink.send_mpdu(
-                                            &self.tx_buf[..auth_len],
-                                            self.rate_ctrl.mgmt_rate(),
-                                            true,
-                                            now_ms,
-                                        )?;
-                                        self.ft_target_bssid = Some(t.bssid);
-                                        self.ft_target_channel = t.channel;
-                                        self.state = StaState::FtAuthWait;
-                                        self.state_entered_ms = now_ms;
-                                        self.last_mgmt_tx_ms = now_ms;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else if let Ok((dialog_token, status, ba_param_set, _timeout)) =
-                    parse_addba_resp(raw_mpdu)
-                {
-                    if let Some(cand) = self.selected_candidate {
-                        if parsed.addr2 == cand.bssid {
-                            self.tx_ba.on_addba_resp(dialog_token, status, ba_param_set);
-                        }
-                    }
-                } else if let Ok((tid, initiator, _reason)) = parse_delba(raw_mpdu) {
-                    if let Some(cand) = self.selected_candidate {
-                        if parsed.addr2 == cand.bssid {
-                            if initiator && self.rx_ba.is_active() && tid == self.rx_ba.tid() {
-                                self.rx_ba.stop();
-                                // Hardware RX BA slot 0 teardown error does not block software reorder flush.
-                                let _ = sink.on_disable_rx_ba(0);
-                            } else if !initiator && tid == self.tx_ba.tid() {
-                                self.tx_ba.stop();
-                            }
-                        }
-                    }
+                    // Drop unprotected Robust Management Action frames when PMF is active.
+                } else {
+                    self.handle_connected_action_body(
+                        parsed.addr2,
+                        parsed.payload,
+                        now_ms,
+                        sink,
+                    )?;
                 }
             }
             _ => {}
@@ -4643,6 +4480,185 @@ impl StaMacCore {
         }
     }
 
+    fn handle_connected_action_body(
+        &mut self,
+        addr2: [u8; 6],
+        body: &[u8],
+        now_ms: u64,
+        sink: &mut dyn StaTxSink,
+    ) -> Result<(), StaError> {
+        if let Some((dialog_token, tid_param_set, _, start_seq)) = parse_addba_req_body(body) {
+            if let Some(cand) = self.selected_candidate {
+                if addr2 == cand.bssid {
+                    let tid = ((tid_param_set >> 2) & 0x0F) as u8;
+                    let req_win =
+                        ((tid_param_set >> 6) & 0x03FF).clamp(1, STA_BA_WIN as u16) as u8;
+                    let seq = self.next_seq();
+                    let can_accept_tid = cand.ht_capable
+                        && (!self.rx_ba.is_active() || self.rx_ba.tid() == tid);
+                    let mut accepted_ba = false;
+                    let len = if can_accept_tid
+                        && sink
+                            .on_enable_rx_ba(0, cand.bssid, tid, start_seq, req_win)
+                            .is_ok()
+                    {
+                        accepted_ba = true;
+                        build_addba_resp(
+                            &mut self.tx_buf,
+                            cand.bssid,
+                            self.sta_mac,
+                            dialog_token,
+                            tid_param_set,
+                            0,
+                            u16::from(req_win),
+                            seq,
+                        )?
+                    } else {
+                        build_addba_decline(
+                            &mut self.tx_buf,
+                            cand.bssid,
+                            self.sta_mac,
+                            dialog_token,
+                            tid_param_set,
+                            seq,
+                        )?
+                    };
+                    if sink
+                        .send_mpdu(
+                            &self.tx_buf[..len],
+                            self.rate_ctrl.mgmt_rate(),
+                            true,
+                            now_ms,
+                        )
+                        .is_ok()
+                    {
+                        if accepted_ba {
+                            self.rx_ba.start(tid, start_seq, req_win);
+                        }
+                    } else if accepted_ba {
+                        // Rollback result does not change recovery when ADDBA Response TX slot is busy.
+                        let _ = sink.on_disable_rx_ba(0);
+                    }
+                }
+            }
+        } else if let Some(csa) = parse_csa_action(body) {
+            if let Some(cand) = self.selected_candidate {
+                if addr2 == cand.bssid {
+                    self.pending_ap_csa = Some((csa.new_channel, csa.count));
+                    if let Some(new_ch) = self.csa_state.arm(csa) {
+                        self.current_channel = new_ch;
+                        self.last_connected_channel = Some(new_ch);
+                        sink.on_channel_switch(new_ch)?;
+                    }
+                }
+            }
+        } else if let Some((_, count)) = self
+            .selected_candidate
+            .filter(|cand| addr2 == cand.bssid)
+            .and_then(|_| parse_neighbor_report_resp(body, &mut self.neighbors))
+        {
+            self.neighbor_count = count;
+        } else if let Some(btm) = parse_btm_req(body) {
+            if let Some(cand) = self.selected_candidate {
+                if addr2 == cand.bssid {
+                    let btm_target = (btm.candidate_count > 0).then(|| btm.candidates[0]);
+                    let seq = self.next_seq();
+                    let resp_len = build_btm_resp(
+                        &mut self.tx_buf,
+                        cand.bssid,
+                        self.sta_mac,
+                        btm.dialog_token,
+                        if btm_target.is_some() { 0 } else { 1 },
+                        0,
+                        btm_target.map(|t| t.bssid),
+                        seq,
+                    )?;
+                    // Best-effort 802.11v BTM Response TX before roaming to the target AP.
+                    let _ = sink.send_mpdu(
+                        &self.tx_buf[..resp_len],
+                        self.rate_ctrl.mgmt_rate(),
+                        true,
+                        now_ms,
+                    );
+                    if let Some(t) = btm_target {
+                        if self.ft_ctx.has_r0 {
+                            if let Some((mdid, ft_capab)) = self.ft_mdid {
+                                let mut r0kh = [0u8; 48];
+                                let r0_len = self.ft_ctx.r0kh_id_len;
+                                r0kh[..r0_len].copy_from_slice(&self.ft_ctx.r0kh_id[..r0_len]);
+                                let mut snonce = [0u8; 32];
+                                for chunk in snonce.as_chunks_mut::<4>().0 {
+                                    chunk.copy_from_slice(&sink.hw_random_u32()?.to_le_bytes());
+                                }
+                                self.ft_snonce = snonce;
+                                let (mgmt_group_supp, rsn_caps) =
+                                    self.pmf_params_for_akm(self.active_key_mgmt);
+                                let mut rsn_buf = [0u8; 32];
+                                let rsn_len = esp32_wpa2::ie::gen_wpa_ie(
+                                    WPA_PROTO_RSN,
+                                    WPA_CIPHER_CCMP,
+                                    WPA_CIPHER_CCMP,
+                                    self.active_key_mgmt,
+                                    rsn_caps,
+                                    mgmt_group_supp,
+                                    &mut rsn_buf,
+                                )
+                                .unwrap_or(0);
+                                let auth_seq = self.next_seq();
+                                let auth_len = build_ft_auth_req(
+                                    &mut self.tx_buf,
+                                    t.bssid,
+                                    self.sta_mac,
+                                    auth_seq,
+                                    &rsn_buf[..rsn_len],
+                                    mdid,
+                                    ft_capab,
+                                    &self.ft_snonce,
+                                    &r0kh[..r0_len],
+                                )?;
+                                if t.channel != 0 {
+                                    sink.on_channel_switch(t.channel)?;
+                                }
+                                sink.send_mpdu(
+                                    &self.tx_buf[..auth_len],
+                                    self.rate_ctrl.mgmt_rate(),
+                                    true,
+                                    now_ms,
+                                )?;
+                                self.ft_target_bssid = Some(t.bssid);
+                                self.ft_target_channel = t.channel;
+                                self.state = StaState::FtAuthWait;
+                                self.state_entered_ms = now_ms;
+                                self.last_mgmt_tx_ms = now_ms;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some((dialog_token, status, ba_param_set, _timeout)) =
+            parse_addba_resp_body(body)
+        {
+            if let Some(cand) = self.selected_candidate {
+                if addr2 == cand.bssid {
+                    self.tx_ba.on_addba_resp(dialog_token, status, ba_param_set);
+                }
+            }
+        } else if let Some((tid, initiator, _reason)) = parse_delba_body(body) {
+            if let Some(cand) = self.selected_candidate {
+                if addr2 == cand.bssid {
+                    if initiator && self.rx_ba.is_active() && tid == self.rx_ba.tid() {
+                        self.rx_ba.stop();
+                        // Hardware RX BA slot 0 teardown error does not block software reorder flush.
+                        let _ = sink.on_disable_rx_ba(0);
+                    } else if !initiator && tid == self.tx_ba.tid() {
+                        self.tx_ba.stop();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn send_protected_sa_query_resp(
         &mut self,
         bssid: [u8; 6],
@@ -4800,6 +4816,46 @@ const fn hex_nibble(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+const fn is_robust_mgmt_action_category(category: Option<u8>) -> bool {
+    matches!(
+        category,
+        Some(0 | 1 | 2 | 3 | 5 | 6 | 7 | ACTION_CAT_SA_QUERY | 9 | 10)
+    )
+}
+
+fn parse_addba_req_body(body: &[u8]) -> Option<(u8, u16, u16, u16)> {
+    if body.len() < 9 || body[0] != 3 || body[1] != 0 {
+        return None;
+    }
+    let dialog_token = body[2];
+    let ba_param_set = u16::from_le_bytes([body[3], body[4]]);
+    let ba_timeout = u16::from_le_bytes([body[5], body[6]]);
+    let start_seq = u16::from_le_bytes([body[7], body[8]]) >> 4;
+    Some((dialog_token, ba_param_set, ba_timeout, start_seq))
+}
+
+fn parse_addba_resp_body(body: &[u8]) -> Option<(u8, u16, u16, u16)> {
+    if body.len() < 9 || body[0] != 3 || body[1] != 1 {
+        return None;
+    }
+    let dialog_token = body[2];
+    let status = u16::from_le_bytes([body[3], body[4]]);
+    let ba_param_set = u16::from_le_bytes([body[5], body[6]]);
+    let ba_timeout = u16::from_le_bytes([body[7], body[8]]);
+    Some((dialog_token, status, ba_param_set, ba_timeout))
+}
+
+fn parse_delba_body(body: &[u8]) -> Option<(u8, bool, u16)> {
+    if body.len() < 6 || body[0] != 3 || body[1] != 2 {
+        return None;
+    }
+    let delba_param = u16::from_le_bytes([body[2], body[3]]);
+    let initiator = (delba_param & (1 << 11)) != 0;
+    let tid = ((delba_param >> 12) & 0x0F) as u8;
+    let reason = u16::from_le_bytes([body[4], body[5]]);
+    Some((tid, initiator, reason))
 }
 
 fn encode_hex_pmk(pmk: &[u8; 32], out: &mut [u8; 64]) {
@@ -7384,5 +7440,198 @@ mod tests {
         fsm.handle_rx_mpdu(&no_igtk[..no_igtk_len], -45, 9_100, &mut sink, |_| {})
             .expect("handle missing igtk");
         assert_eq!(fsm.state(), StaState::Disconnected);
+    }
+
+    fn setup_pmf_connected_sta(
+        sta_mac: [u8; 6],
+        bssid: [u8; 6],
+        ptk_bytes: [u8; 16],
+    ) -> StaMacCore {
+        let mut fsm = StaMacCore::new(sta_mac);
+        fsm.config.pmf = PmfConfig::Required;
+        fsm.force_open_connected_for_test(bssid);
+        fsm.selected_candidate = Some(ScanCandidate {
+            bssid,
+            channel: 1,
+            rssi: -45,
+            score: 100,
+            ht_capable: true,
+            ..EMPTY_CANDIDATE
+        });
+        fsm.active_key_mgmt = WPA_KEY_MGMT_PSK_SHA256;
+        fsm.wpa.on_ft_roam_completed(
+            bssid,
+            WPA_KEY_MGMT_PSK_SHA256,
+            None,
+            PmfConfig::Required.rsn_caps(),
+            &[0u8; 16],
+            &[0u8; 16],
+            &ptk_bytes,
+            None,
+            None,
+        );
+        fsm.ptk = Some(InstalledCipherKey::new(&ptk_bytes));
+        assert!(fsm.pmf_active());
+        fsm
+    }
+
+    fn build_unprotected_action_mpdu(
+        da: [u8; 6],
+        sa: [u8; 6],
+        bssid: [u8; 6],
+        body: &[u8],
+        out: &mut [u8],
+    ) -> usize {
+        out[0] = 0xD0;
+        out[1] = 0x00;
+        out[2..4].copy_from_slice(&[0x00, 0x00]);
+        out[4..10].copy_from_slice(&da);
+        out[10..16].copy_from_slice(&sa);
+        out[16..22].copy_from_slice(&bssid);
+        out[22..24].copy_from_slice(&[0x00, 0x00]);
+        out[24..24 + body.len()].copy_from_slice(body);
+        24 + body.len()
+    }
+
+    fn build_protected_action_mpdu(
+        da: [u8; 6],
+        sa: [u8; 6],
+        bssid: [u8; 6],
+        ptk: &[u8; 16],
+        pn: u64,
+        body: &[u8],
+        out: &mut [u8],
+    ) -> usize {
+        let mut hdr = [0u8; 24];
+        hdr[0] = 0xD0;
+        hdr[1] = 0x40;
+        hdr[4..10].copy_from_slice(&da);
+        hdr[10..16].copy_from_slice(&sa);
+        hdr[16..22].copy_from_slice(&bssid);
+        encrypt_protected_mgmt_ccmp(ptk, pn, &hdr, body, out).expect("encrypt action")
+    }
+
+    #[test]
+    fn test_pmf_drops_unprotected_robust_action_frames() {
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+        let ptk = [0x55u8; 16];
+        let mut fsm = setup_pmf_connected_sta(sta_mac, bssid, ptk);
+        let mut sink = MockSink::new();
+        let mut buf = [0u8; 128];
+
+        // 1. Unprotected ADDBA Request (Cat 3, Act 0) must be dropped.
+        let addba_req = [3, 0, 1, 0x02, 0x04, 0x00, 0x00, 0x10, 0x00];
+        let len = build_unprotected_action_mpdu(sta_mac, bssid, bssid, &addba_req, &mut buf);
+        fsm.handle_rx_mpdu(&buf[..len], -45, 1_000, &mut sink, |_| {})
+            .expect("unprotected addba req");
+        assert!(!fsm.rx_ba.is_active());
+        assert_eq!(sink.sent_frames, 0);
+
+        // 2. Unprotected DELBA (Cat 3, Act 2) must not tear down an active RX BA session.
+        fsm.rx_ba.start(0, 1, 16);
+        let delba = [3, 2, 0x00, 0x08, 0x01, 0x00]; // initiator=1, tid=0
+        let len = build_unprotected_action_mpdu(sta_mac, bssid, bssid, &delba, &mut buf);
+        fsm.handle_rx_mpdu(&buf[..len], -45, 1_100, &mut sink, |_| {})
+            .expect("unprotected delba");
+        assert!(fsm.rx_ba.is_active());
+
+        // 3. Unprotected Spectrum Management CSA (Cat 0, Act 4) must be dropped.
+        let csa = [0, 4, 37, 3, 1, 6, 3];
+        let len = build_unprotected_action_mpdu(sta_mac, bssid, bssid, &csa, &mut buf);
+        fsm.handle_rx_mpdu(&buf[..len], -45, 1_200, &mut sink, |_| {})
+            .expect("unprotected csa");
+        assert_eq!(fsm.pending_ap_csa, None);
+
+        // 4. Unprotected Radio Measurement Neighbor Report Resp (Cat 5, Act 5) must be dropped.
+        let nr_body = [
+            5, 5, 1, 52, 13, 0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02, 0, 0, 0, 0, 81, 6, 7,
+        ];
+        let len = build_unprotected_action_mpdu(sta_mac, bssid, bssid, &nr_body, &mut buf);
+        fsm.handle_rx_mpdu(&buf[..len], -45, 1_300, &mut sink, |_| {})
+            .expect("unprotected neighbor report");
+        assert_eq!(fsm.neighbor_count, 0);
+
+        // 5. Unprotected WNM BTM Request (Cat 10, Act 7) must be dropped.
+        let btm = [10, 7, 1, 0x00, 0x00, 0x00, 10];
+        let len = build_unprotected_action_mpdu(sta_mac, bssid, bssid, &btm, &mut buf);
+        fsm.handle_rx_mpdu(&buf[..len], -45, 1_400, &mut sink, |_| {})
+            .expect("unprotected btm req");
+        assert_eq!(sink.sent_frames, 0);
+
+        // 6. Unprotected SA Query Request (Cat 8, Act 0) must be dropped.
+        let sa_q = [ACTION_CAT_SA_QUERY, SA_QUERY_ACTION_REQ, 0x12, 0x34];
+        let len = build_unprotected_action_mpdu(sta_mac, bssid, bssid, &sa_q, &mut buf);
+        fsm.handle_rx_mpdu(&buf[..len], -45, 1_500, &mut sink, |_| {})
+            .expect("unprotected sa query");
+        assert_eq!(sink.sent_frames, 0);
+
+        // 7. Unprotected Public Action Extended CSA (Cat 4, Act 4) is non-robust and still accepted.
+        let ext_csa = [4, 4, 1, 81, 11, 2];
+        let len = build_unprotected_action_mpdu(sta_mac, bssid, bssid, &ext_csa, &mut buf);
+        fsm.handle_rx_mpdu(&buf[..len], -45, 1_600, &mut sink, |_| {})
+            .expect("unprotected ext csa");
+        assert_eq!(fsm.pending_ap_csa, Some((11, 2)));
+    }
+
+    #[test]
+    fn test_pmf_accepts_protected_robust_action_frames_and_rejects_replay() {
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+        let ptk = [0x55u8; 16];
+        let mut fsm = setup_pmf_connected_sta(sta_mac, bssid, ptk);
+        let mut sink = MockSink::new();
+        let mut buf = [0u8; 160];
+
+        // 1. Protected ADDBA Request (pn = 1) is decrypted and accepted.
+        let addba_req = [3, 0, 1, 0x02, 0x04, 0x00, 0x00, 0x10, 0x00];
+        let len =
+            build_protected_action_mpdu(sta_mac, bssid, bssid, &ptk, 1, &addba_req, &mut buf);
+        fsm.handle_rx_mpdu(&buf[..len], -45, 2_000, &mut sink, |_| {})
+            .expect("protected addba req");
+        assert!(fsm.rx_ba.is_active());
+        assert_eq!(fsm.mgmt_rx_pn, 1);
+        assert_eq!(sink.sent_frames, 1);
+
+        // 2. Replayed Protected DELBA (pn = 1 <= mgmt_rx_pn) is rejected.
+        let delba = [3, 2, 0x00, 0x08, 0x01, 0x00];
+        let len = build_protected_action_mpdu(sta_mac, bssid, bssid, &ptk, 1, &delba, &mut buf);
+        fsm.handle_rx_mpdu(&buf[..len], -45, 2_100, &mut sink, |_| {})
+            .expect("replayed delba");
+        assert!(fsm.rx_ba.is_active());
+        assert_eq!(fsm.mgmt_rx_pn, 1);
+
+        // 3. Protected CSA Action (pn = 2) is decrypted and accepted.
+        let csa = [0, 4, 37, 3, 1, 6, 3];
+        let len = build_protected_action_mpdu(sta_mac, bssid, bssid, &ptk, 2, &csa, &mut buf);
+        fsm.handle_rx_mpdu(&buf[..len], -45, 2_200, &mut sink, |_| {})
+            .expect("protected csa");
+        assert_eq!(fsm.pending_ap_csa, Some((6, 3)));
+        assert_eq!(fsm.mgmt_rx_pn, 2);
+
+        // 4. Protected Neighbor Report Resp (pn = 3) is decrypted and accepted.
+        let nr_body = [
+            5, 5, 1, 52, 13, 0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02, 0, 0, 0, 0, 81, 6, 7,
+        ];
+        let len = build_protected_action_mpdu(sta_mac, bssid, bssid, &ptk, 3, &nr_body, &mut buf);
+        fsm.handle_rx_mpdu(&buf[..len], -45, 2_300, &mut sink, |_| {})
+            .expect("protected neighbor report");
+        assert_eq!(fsm.neighbor_count, 1);
+        assert_eq!(fsm.mgmt_rx_pn, 3);
+
+        // 5. Protected BTM Request (pn = 4) is decrypted and sends BTM Response.
+        let btm = [10, 7, 1, 0x00, 0x00, 0x00, 10];
+        let len = build_protected_action_mpdu(sta_mac, bssid, bssid, &ptk, 4, &btm, &mut buf);
+        fsm.handle_rx_mpdu(&buf[..len], -45, 2_400, &mut sink, |_| {})
+            .expect("protected btm req");
+        assert_eq!(sink.sent_frames, 2);
+        assert_eq!(fsm.mgmt_rx_pn, 4);
+
+        // 6. Protected DELBA with fresh PN (pn = 5) tears down RX BA.
+        let len = build_protected_action_mpdu(sta_mac, bssid, bssid, &ptk, 5, &delba, &mut buf);
+        fsm.handle_rx_mpdu(&buf[..len], -45, 2_500, &mut sink, |_| {})
+            .expect("protected delba");
+        assert!(!fsm.rx_ba.is_active());
+        assert_eq!(fsm.mgmt_rx_pn, 5);
     }
 }

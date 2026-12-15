@@ -971,18 +971,19 @@ impl XtensaPhySession {
                     .load(&mut cal_buf)
                     .filter(|&len| len >= CAL_PAYLOAD_LEN)
             };
-            if loaded.is_some() {
+            let set_cal_ok = if loaded.is_some() {
                 let mut raw_1904 = [0u8; CAL_PAYLOAD_LEN];
                 raw_1904.copy_from_slice(&cal_buf[..CAL_PAYLOAD_LEN]);
-                let _ = esp_phy::set_phy_calibration_data(&raw_1904);
-            }
+                esp_phy::set_phy_calibration_data(&raw_1904).is_ok()
+            } else {
+                false
+            };
             let init_guard = esp_phy::enable_phy();
-            if loaded.is_none()
-                || matches!(
-                    esp_phy::last_calibration_result(),
-                    Some(esp_phy::CalibrationResult::DataCheckFailed)
-                )
-            {
+            let data_check_failed = matches!(
+                esp_phy::last_calibration_result(),
+                Some(esp_phy::CalibrationResult::DataCheckFailed)
+            );
+            if Self::should_backup_non_esp32_calibration(loaded, set_cal_ok, data_check_failed) {
                 let mut fresh_1904 = [0u8; CAL_PAYLOAD_LEN];
                 if esp_phy::backup_phy_calibration_data(&mut fresh_1904).is_ok() {
                     cal_buf[..CAL_PAYLOAD_LEN].copy_from_slice(&fresh_1904);
@@ -996,6 +997,23 @@ impl XtensaPhySession {
                 _clock_guard: clock_guard,
             }
         }
+    }
+
+    /// Returns `true` when non-ESP32 bare-metal PHY calibration must be backed up and saved.
+    #[cfg(any(
+        test,
+        all(
+            target_os = "none",
+            not(all(target_arch = "xtensa", feature = "esp32"))
+        )
+    ))]
+    #[inline]
+    const fn should_backup_non_esp32_calibration(
+        loaded: Option<usize>,
+        set_cal_ok: bool,
+        data_check_failed: bool,
+    ) -> bool {
+        loaded.is_none() || !set_cal_ok || data_check_failed
     }
 
     #[cfg(all(target_arch = "xtensa", feature = "esp32"))]
@@ -2505,5 +2523,32 @@ mod tests {
             channel_to_libphy_freq_and_ext(0, HtSecondaryOffset::None, 13),
             Err(PhyBridgeError::InvalidChannel(0))
         );
+    }
+
+    #[test]
+    fn test_should_backup_non_esp32_calibration() {
+        // Missing cached calibration forces backup/save.
+        assert!(XtensaPhySession::should_backup_non_esp32_calibration(
+            None, false, false
+        ));
+        // Failed `set_phy_calibration_data` forces backup/save even when cache was loaded
+        // and `DataCheckFailed` was not reported.
+        assert!(XtensaPhySession::should_backup_non_esp32_calibration(
+            Some(1904),
+            false,
+            false
+        ));
+        // `DataCheckFailed` forces backup/save even when `set_phy_calibration_data` succeeded.
+        assert!(XtensaPhySession::should_backup_non_esp32_calibration(
+            Some(1904),
+            true,
+            true
+        ));
+        // Valid cached calibration applied without check failure skips backup/save.
+        assert!(!XtensaPhySession::should_backup_non_esp32_calibration(
+            Some(1904),
+            true,
+            false
+        ));
     }
 }

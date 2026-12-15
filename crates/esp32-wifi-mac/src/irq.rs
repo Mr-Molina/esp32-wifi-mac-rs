@@ -1101,7 +1101,7 @@ unsafe fn copy_bytes_iram(dst: *mut u8, src: *const u8, len: usize) {
 // DEVIATION R8-8: Conditional compilation selects direct volatile Xtensa MMIO in `.iram1.text` versus `WifiMmioBus` on host tests. Approved by Jose Molina on 2026-12-14.
 // DEVIATION R9-1: C ABI interrupt handler dereferences raw context pointers and constructs initialized staging slices via `unsafe`. Approved by Jose Molina on 2026-12-14.
 // DEVIATION R9-2: C ABI interrupt entry point receives `*mut WifiIsrContext` and reads raw staging buffer pointer. Approved by Jose Molina on 2026-12-14.
-// DEVIATION R9-6: Context holds trait-object pointers (`WifiMmioBus` and `ExternalRxSpillQueue`) with an acyclic call graph. Approved by Jose Molina on 2026-12-14.
+// DEVIATION R9-6: Context holds host/test trait-object pointer (`IsrMmioBus`) and concrete IRAM-resident `IsrRawRxQueue` with an acyclic call graph. Approved by Jose Molina on 2026-12-14.
 // DEVIATION R10-8: Retains C ABI ISR signature and lint posture required by hardware interrupt vector registration. Approved by Jose Molina on 2026-12-14.
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
 pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
@@ -1720,6 +1720,65 @@ mod tests {
         );
         assert!(WIFI_IRQ_NOTIFY.take_tx_timeout());
         assert!(!WIFI_IRQ_NOTIFY.take_tx_timeout());
+        WIFI_IRQ_NOTIFY.reset();
+    }
+
+    struct RxReloadOkBus {
+        int_status: core::sync::atomic::AtomicU32,
+    }
+
+    impl IsrMmioBus for RxReloadOkBus {
+        fn isr_read_reg(&self, addr: u32) -> u32 {
+            if addr == regs::INT_STATUS_REG {
+                return self.int_status.load(Ordering::Acquire);
+            }
+            0
+        }
+
+        fn isr_write_reg(&self, addr: u32, val: u32) {
+            if addr == regs::INT_CLEAR_REG {
+                self.int_status.fetch_and(!val, Ordering::Release);
+            }
+        }
+
+        fn isr_mem_barrier(&self) {}
+    }
+
+    #[test]
+    fn test_hard_isr_drains_rx_to_concrete_iram_queue_with_flash_cache_disabled() {
+        WIFI_IRQ_NOTIFY.reset();
+        let mut ring = WifiRxRing::<8, 1600>::new();
+        // SAFETY: `ring` stays pinned on stack for the test lifetime.
+        assert_eq!(unsafe { ring.arm_ring() }, Ok(()));
+
+        let mut mpdu = [0u8; 40];
+        mpdu[0] = 0x08;
+        mpdu[1] = 0x02;
+        mpdu[24..30].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
+        mpdu[30..32].copy_from_slice(&[0x08, 0x00]);
+        ring.test_inject_hw_rx_frame(0, 40, &mpdu);
+
+        let raw_queue = IsrRawRxQueue::<ISR_RAW_RX_CAP>::new();
+        let bus = RxReloadOkBus {
+            int_status: core::sync::atomic::AtomicU32::new(regs::INT_RX_MASK),
+        };
+        // SAFETY: All pointers live for the ISR call.
+        let mut ctx = unsafe { WifiIsrContext::new(&mut ring, Some(&raw_queue), Some(&bus)) };
+
+        set_flash_cache_disabled(true);
+        // SAFETY: `ctx` pointers are valid.
+        unsafe {
+            wifi_mac_hard_isr(&mut ctx);
+        }
+        set_flash_cache_disabled(false);
+
+        assert_eq!(raw_queue.len(), 1);
+        let mut out = [0u8; 64];
+        let (ctrl, len) = raw_queue.pop(&mut out).expect("queued frame");
+        assert_eq!(ctrl.rx_state, 0);
+        assert_eq!(len, 40);
+        assert_eq!(&out[..len], &mpdu);
+        assert_eq!(WIFI_IRQ_NOTIFY.rx_reload_timeouts(), 0);
         WIFI_IRQ_NOTIFY.reset();
     }
 }

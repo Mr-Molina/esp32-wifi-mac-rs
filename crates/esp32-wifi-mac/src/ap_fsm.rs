@@ -2710,6 +2710,28 @@ impl ApMacCore {
         }
     }
 
+    fn update_client_pm_state(
+        &mut self,
+        slot_idx: usize,
+        raw_mpdu: &[u8],
+        sink: &mut impl ApTxSink,
+    ) {
+        let pm_bit = (raw_mpdu[1] & 0x10) != 0;
+        let was_sleeping = self.clients[slot_idx]
+            .as_ref()
+            .is_some_and(|c| c.pm_sleeping);
+        if pm_bit {
+            if let Some(entry) = &mut self.clients[slot_idx] {
+                entry.pm_sleeping = true;
+            }
+        } else if was_sleeping {
+            if let Some(entry) = &mut self.clients[slot_idx] {
+                entry.pm_sleeping = false;
+            }
+            self.drain_client_ps_queue(slot_idx, sink);
+        }
+    }
+
     fn handle_data_frame(
         &mut self,
         raw_mpdu: &[u8],
@@ -2738,21 +2760,8 @@ impl ApMacCore {
             return None;
         }
 
-        if client_state.is_authorized() {
-            let pm_bit = (raw_mpdu[1] & 0x10) != 0;
-            let was_sleeping = self.clients[slot_idx]
-                .as_ref()
-                .is_some_and(|c| c.pm_sleeping);
-            if pm_bit {
-                if let Some(entry) = &mut self.clients[slot_idx] {
-                    entry.pm_sleeping = true;
-                }
-            } else if was_sleeping {
-                if let Some(entry) = &mut self.clients[slot_idx] {
-                    entry.pm_sleeping = false;
-                }
-                self.drain_client_ps_queue(slot_idx, sink);
-            }
+        if self.config.security == ApSecurity::Open && client_state.is_authorized() {
+            self.update_client_pm_state(slot_idx, raw_mpdu, sink);
         }
 
         // Null Data / QoS Null keepalive refreshes authorized station activity.
@@ -2862,6 +2871,8 @@ impl ApMacCore {
                 }
             }
         }
+
+        self.update_client_pm_state(slot_idx, raw_mpdu, sink);
 
         if pt_len < 8 || pt_buf[0..6] != LLC_SNAP_HDR {
             zeroize_bytes(&mut pt_buf[..pt_len]);
@@ -5451,5 +5462,115 @@ mod tests {
         assert!(ap.clients[slot]
             .as_ref()
             .is_some_and(|c| c.pending_sae.is_none() && c.sae.is_none()));
+    }
+
+    #[test]
+    fn wpa2_pm_state_defers_until_ccmp_and_replay_succeed() {
+        let cfg = ApConfig::new_wpa2(AP_MAC, b"PM-Guard", b"correcthorse", 1);
+        let mut ap = ApMacCore::new(cfg).expect("ap");
+        let mut sink = RecordingSink::new();
+        let mut eth_out = [0u8; 1536];
+        let sta = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x44];
+        let (tk, _gtk) = run_wpa2_4way_handshake(&mut ap, &mut sink, sta, b"correcthorse", 100);
+        let slot = ap.find_client_slot(&sta).expect("slot");
+
+        let mut pt = [0u8; 16];
+        pt[0..6].copy_from_slice(&LLC_SNAP_HDR);
+        pt[6..8].copy_from_slice(&[0x08, 0x00]);
+        pt[8..16].copy_from_slice(b"pm-data!");
+
+        let build_hdr = |pm_sleep: bool, protected: bool, seq_num: u16| -> [u8; 24] {
+            let mut hdr = [0u8; 24];
+            hdr[0] = 0x08;
+            hdr[1] = 0x01
+                | if pm_sleep { 0x10 } else { 0x00 }
+                | if protected { 0x40 } else { 0x00 };
+            hdr[4..10].copy_from_slice(&AP_MAC);
+            hdr[10..16].copy_from_slice(&sta);
+            hdr[16..22].copy_from_slice(&AP_MAC);
+            let seq_ctrl = seq_num << 4;
+            hdr[22..24].copy_from_slice(&seq_ctrl.to_le_bytes());
+            hdr
+        };
+
+        // 1. Unencrypted frame with PM=1 MUST NOT set pm_sleeping.
+        let hdr_unenc_pm1 = build_hdr(true, false, 1);
+        let mut unenc_mpdu = [0u8; 40];
+        unenc_mpdu[..24].copy_from_slice(&hdr_unenc_pm1);
+        unenc_mpdu[24..40].copy_from_slice(&pt);
+        assert_eq!(
+            ap.handle_rx_mpdu(&unenc_mpdu, 100, &mut sink, &mut eth_out),
+            None
+        );
+        assert!(!ap.clients[slot].as_ref().expect("client").pm_sleeping);
+
+        // 2. Bad-MIC CCMP frame with PM=1 MUST NOT set pm_sleeping.
+        let hdr_pm1 = build_hdr(true, true, 2);
+        let mut bad_ccmp = [0u8; 128];
+        let bad_len = ccmp_encrypt_mpdu(&tk, 0, 1, &hdr_pm1, &pt, &mut bad_ccmp).expect("enc");
+        bad_ccmp[bad_len - 1] ^= 0xFF;
+        assert_eq!(
+            ap.handle_rx_mpdu(&bad_ccmp[..bad_len], 110, &mut sink, &mut eth_out),
+            None
+        );
+        assert!(!ap.clients[slot].as_ref().expect("client").pm_sleeping);
+
+        // 3. Valid CCMP frame with PM=1 and PN=1 sets pm_sleeping = true.
+        let mut enc_pm1 = [0u8; 128];
+        let enc_pm1_len =
+            ccmp_encrypt_mpdu(&tk, 0, 1, &hdr_pm1, &pt, &mut enc_pm1).expect("enc pm1");
+        assert!(ap
+            .handle_rx_mpdu(&enc_pm1[..enc_pm1_len], 120, &mut sink, &mut eth_out)
+            .is_some());
+        assert!(ap.clients[slot].as_ref().expect("client").pm_sleeping);
+
+        // Buffer a downlink Ethernet frame while client is sleeping.
+        let mut eth_tx = [0u8; 24];
+        eth_tx[0..6].copy_from_slice(&sta);
+        eth_tx[6..12].copy_from_slice(&AP_MAC);
+        eth_tx[12..14].copy_from_slice(&[0x08, 0x00]);
+        eth_tx[14..24].copy_from_slice(b"buffered!!");
+        sink.clear();
+        ap.transmit_eth(&eth_tx, &mut sink).expect("buffered tx");
+        assert_eq!(sink.count, 0);
+
+        // 4. Unencrypted frame with PM=0 MUST NOT wake client or drain PS queue.
+        let hdr_unenc_pm0 = build_hdr(false, false, 3);
+        unenc_mpdu[..24].copy_from_slice(&hdr_unenc_pm0);
+        assert_eq!(
+            ap.handle_rx_mpdu(&unenc_mpdu, 130, &mut sink, &mut eth_out),
+            None
+        );
+        assert!(ap.clients[slot].as_ref().expect("client").pm_sleeping);
+        assert_eq!(sink.count, 0);
+
+        // 5. Replayed CCMP frame (PN=1) with PM=0 MUST NOT wake client or drain PS queue.
+        let hdr_pm0_replay = build_hdr(false, true, 4);
+        let mut enc_pm0_replay = [0u8; 128];
+        let enc_pm0_replay_len =
+            ccmp_encrypt_mpdu(&tk, 0, 1, &hdr_pm0_replay, &pt, &mut enc_pm0_replay)
+                .expect("enc pm0 replay");
+        assert_eq!(
+            ap.handle_rx_mpdu(
+                &enc_pm0_replay[..enc_pm0_replay_len],
+                140,
+                &mut sink,
+                &mut eth_out
+            ),
+            None
+        );
+        assert!(ap.clients[slot].as_ref().expect("client").pm_sleeping);
+        assert_eq!(sink.count, 0);
+
+        // 6. Valid CCMP frame with PM=0 and PN=2 clears pm_sleeping and drains PS queue.
+        let hdr_pm0 = build_hdr(false, true, 5);
+        let mut enc_pm0 = [0u8; 128];
+        let enc_pm0_len =
+            ccmp_encrypt_mpdu(&tk, 0, 2, &hdr_pm0, &pt, &mut enc_pm0).expect("enc pm0");
+        assert!(ap
+            .handle_rx_mpdu(&enc_pm0[..enc_pm0_len], 150, &mut sink, &mut eth_out)
+            .is_some());
+        assert!(!ap.clients[slot].as_ref().expect("client").pm_sleeping);
+        assert_eq!(sink.count, 1);
     }
 }

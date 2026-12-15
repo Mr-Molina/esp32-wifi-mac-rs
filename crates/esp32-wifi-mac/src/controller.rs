@@ -3547,6 +3547,60 @@ mod tests {
     }
 
     #[test]
+    fn multicast_preserves_softap_slot1_in_ap_sta_mode() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let sta_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
+        let ap_mac = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+
+        let mut slot = Box::new(MaybeUninit::<
+            WifiController<crate::hal::Esp32Chip, MockWifiMmioBus>,
+        >::uninit());
+        let ctrl = WifiController::init_in_place(&mut slot, bus);
+        // SAFETY: `slot` is heap-allocated and not moved until drop.
+        unsafe { Pin::new_unchecked(&mut *ctrl) }
+            .init_pinned(Some(sta_mac))
+            .expect("init_pinned");
+
+        let ap_cfg = crate::ap_fsm::ApConfig::new(ap_mac, b"test-ap", 6);
+        ctrl.enter_ap_sta_mode(ap_cfg, 100)
+            .expect("enter_ap_sta_mode");
+
+        let groups: [[u8; 6]; 2] = [
+            [0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB],
+            [0x33, 0x33, 0x00, 0x00, 0x00, 0xFB],
+        ];
+        ctrl.set_multicast_groups(&groups)
+            .expect("set_multicast_groups in AP+STA mode");
+
+        // Slot 1 must remain reserved for VifId::Ap MAC; slot 2 must carry multicast-accept.
+        assert_eq!(
+            ctrl.tx_mut().lmac.bus().multicast_filter_slot(0),
+            Some(ap_mac)
+        );
+        assert_eq!(
+            ctrl.tx_mut().lmac.bus().reg(regs::sta_mac_low_reg(2)),
+            0x0000_0001
+        );
+        assert_eq!(
+            ctrl.tx_mut().lmac.bus().reg(regs::sta_mac_mask_low_reg(2)),
+            0x0000_0001
+        );
+        assert!(ctrl.lmac().accepts_multicast_dst(&groups[0]));
+        assert!(ctrl.lmac().accepts_multicast_dst(&groups[1]));
+        assert!(
+            !ctrl
+                .lmac()
+                .accepts_multicast_dst(&[0x01, 0x00, 0x5E, 0x01, 0x02, 0x03])
+        );
+    }
+
+    #[test]
     fn multicast_and_tsf_read_tsf_and_arm_tbtt_timer() {
         let mut bus = MockWifiMmioBus::new();
         let expected_tsf: u64 = 0x0000_0123_4567_89AB;
