@@ -3438,37 +3438,42 @@ impl StaMacCore {
             // Action/ADDBA Request, DELBA, or SA Query is unicast-only and valid only when Connected.
             13 if self.state == StaState::Connected && parsed.addr1 == self.sta_mac => {
                 if parsed.is_protected {
-                    if let Some(ref ptk) = self.ptk {
-                        let mut plain = [0u8; 512];
-                        if let Ok((plen, pn)) =
-                            decrypt_protected_mgmt_ccmp(ptk.as_bytes(), raw_mpdu, &mut plain)
-                        {
-                            if pn > self.mgmt_rx_pn {
-                                self.mgmt_rx_pn = pn;
-                                let body = &plain[..plen];
-                                if let Some((SA_QUERY_ACTION_REQ, tx_id)) = parse_sa_query(body) {
-                                    if let Some(cand) = self.selected_candidate {
-                                        if parsed.addr2 == cand.bssid {
+                    if self
+                        .selected_candidate
+                        .is_some_and(|cand| parsed.addr2 == cand.bssid)
+                    {
+                        if let Some(ref ptk) = self.ptk {
+                            let mut plain = [0u8; 512];
+                            if let Ok((plen, pn)) =
+                                decrypt_protected_mgmt_ccmp(ptk.as_bytes(), raw_mpdu, &mut plain)
+                            {
+                                if pn > self.mgmt_rx_pn {
+                                    self.mgmt_rx_pn = pn;
+                                    let body = &plain[..plen];
+                                    if let Some((SA_QUERY_ACTION_REQ, tx_id)) = parse_sa_query(body)
+                                    {
+                                        if let Some(cand) = self.selected_candidate {
                                             self.send_protected_sa_query_resp(
                                                 cand.bssid, tx_id, now_ms, sink,
                                             )?;
                                         }
+                                    } else {
+                                        self.handle_connected_action_body(
+                                            parsed.addr2,
+                                            body,
+                                            now_ms,
+                                            sink,
+                                        )?;
                                     }
-                                } else {
-                                    self.handle_connected_action_body(
-                                        parsed.addr2,
-                                        body,
-                                        now_ms,
-                                        sink,
-                                    )?;
                                 }
                             }
                         }
                     }
                 } else if self.pmf_active()
-                    && is_robust_mgmt_action_category(parsed.payload.first().copied())
+                    && is_unprotected_disallowed_action_when_pmf_active(parsed.payload)
                 {
-                    // Drop unprotected Robust Management Action frames when PMF is active.
+                    // Drop unprotected Robust Management Action frames and Public Action
+                    // frames with a Protected Dual when PMF is active.
                 } else {
                     self.handle_connected_action_body(
                         parsed.addr2,
@@ -4541,7 +4546,13 @@ impl StaMacCore {
                     }
                 }
             }
-        } else if let Some(csa) = parse_csa_action(body) {
+        } else if let Some(csa) = parse_csa_action(body).or_else(|| {
+            if body.len() >= 2 && body[0] == 9 && body[1] == 4 {
+                crate::roam_11kvr::parse_ext_csa_ie(&body[2..])
+            } else {
+                None
+            }
+        }) {
             if let Some(cand) = self.selected_candidate {
                 if addr2 == cand.bssid {
                     self.pending_ap_csa = Some((csa.new_channel, csa.count));
@@ -4821,8 +4832,29 @@ const fn hex_nibble(b: u8) -> Option<u8> {
 const fn is_robust_mgmt_action_category(category: Option<u8>) -> bool {
     matches!(
         category,
-        Some(0 | 1 | 2 | 3 | 5 | 6 | 7 | ACTION_CAT_SA_QUERY | 9 | 10)
+        Some(
+            0 | 1
+                | 2
+                | 3
+                | 5
+                | 6
+                | ACTION_CAT_SA_QUERY
+                | 9
+                | 10
+                | 13
+                | 14
+                | 18
+                | 19
+                | 23..=26
+                | 31
+                | 126
+        )
     )
+}
+
+fn is_unprotected_disallowed_action_when_pmf_active(body: &[u8]) -> bool {
+    is_robust_mgmt_action_category(body.first().copied())
+        || (body.len() >= 2 && body[0] == 4 && matches!(body[1], 0..=4 | 7 | 10..=14))
 }
 
 fn parse_addba_req_body(body: &[u8]) -> Option<(u8, u16, u16, u16)> {
@@ -7566,12 +7598,12 @@ mod tests {
             .expect("unprotected sa query");
         assert_eq!(sink.sent_frames, 0);
 
-        // 7. Unprotected Public Action Extended CSA (Cat 4, Act 4) is non-robust and still accepted.
+        // 7. Unprotected Public Action Extended CSA (Cat 4, Act 4) has a Protected Dual (Cat 9) and must be dropped under PMF.
         let ext_csa = [4, 4, 1, 81, 11, 2];
         let len = build_unprotected_action_mpdu(sta_mac, bssid, bssid, &ext_csa, &mut buf);
         fsm.handle_rx_mpdu(&buf[..len], -45, 1_600, &mut sink, |_| {})
             .expect("unprotected ext csa");
-        assert_eq!(fsm.pending_ap_csa, Some((11, 2)));
+        assert_eq!(fsm.pending_ap_csa, None);
     }
 
     #[test]
@@ -7633,5 +7665,21 @@ mod tests {
             .expect("protected delba");
         assert!(!fsm.rx_ba.is_active());
         assert_eq!(fsm.mgmt_rx_pn, 5);
+
+        // 7. Protected Dual Extended CSA (Cat 9, Act 4, pn = 6) is decrypted and accepted.
+        let prot_ext_csa = [9, 4, 1, 81, 11, 2];
+        let len = build_protected_action_mpdu(
+            sta_mac,
+            bssid,
+            bssid,
+            &ptk,
+            6,
+            &prot_ext_csa,
+            &mut buf,
+        );
+        fsm.handle_rx_mpdu(&buf[..len], -45, 2_600, &mut sink, |_| {})
+            .expect("protected ext csa");
+        assert_eq!(fsm.pending_ap_csa, Some((11, 2)));
+        assert_eq!(fsm.mgmt_rx_pn, 6);
     }
 }

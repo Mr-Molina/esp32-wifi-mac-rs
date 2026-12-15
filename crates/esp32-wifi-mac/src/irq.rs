@@ -846,9 +846,9 @@ impl WifiIsrContext {
     ///   before calling this method.
     /// - If `Some`, `raw_rx_queue` must remain valid for the entire duration it
     ///   stays attached to this [`WifiIsrContext`].
-    pub unsafe fn set_raw_rx_queue<'a>(
+    pub unsafe fn set_raw_rx_queue(
         &mut self,
-        raw_rx_queue: Option<&'a IsrRawRxQueue<ISR_RAW_RX_CAP>>,
+        raw_rx_queue: Option<&IsrRawRxQueue<ISR_RAW_RX_CAP>>,
     ) {
         let next = raw_rx_queue.map(NonNull::from);
         let has_queue = next.is_some();
@@ -863,31 +863,31 @@ impl WifiIsrContext {
 #[cfg(target_os = "none")]
 #[inline(always)]
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
-const fn isr_reg_map() -> &'static crate::hal::ChipRegOffsets {
+const fn isr_reg_map() -> crate::hal::ChipRegOffsets {
     use crate::hal::ChipLmacHal;
     #[cfg(feature = "esp32")]
     {
-        &crate::hal::Esp32Chip::REG_MAP
+        crate::hal::Esp32Chip::REG_MAP
     }
     #[cfg(feature = "esp32s2")]
     {
-        &crate::hal::Esp32S2Chip::REG_MAP
+        crate::hal::Esp32S2Chip::REG_MAP
     }
     #[cfg(feature = "esp32s3")]
     {
-        &crate::hal::Esp32S3Chip::REG_MAP
+        crate::hal::Esp32S3Chip::REG_MAP
     }
     #[cfg(feature = "esp32c2")]
     {
-        &crate::hal::Esp32C2Chip::REG_MAP
+        crate::hal::Esp32C2Chip::REG_MAP
     }
     #[cfg(feature = "esp32c3")]
     {
-        &crate::hal::Esp32C3Chip::REG_MAP
+        crate::hal::Esp32C3Chip::REG_MAP
     }
     #[cfg(feature = "esp32c6")]
     {
-        &crate::hal::Esp32C6Chip::REG_MAP
+        crate::hal::Esp32C6Chip::REG_MAP
     }
 }
 
@@ -1746,7 +1746,12 @@ mod tests {
 
     #[test]
     fn test_hard_isr_drains_rx_to_concrete_iram_queue_with_flash_cache_disabled() {
+        let _guard = FlashCacheTestGuard::acquire();
         WIFI_IRQ_NOTIFY.reset();
+        let wakes = AtomicUsize::new(0);
+        let waker = make_test_waker(&wakes);
+        WIFI_IRQ_NOTIFY.register_waker(&waker);
+
         let mut ring = WifiRxRing::<8, 1600>::new();
         // SAFETY: `ring` stays pinned on stack for the test lifetime.
         assert_eq!(unsafe { ring.arm_ring() }, Ok(()));
@@ -1770,7 +1775,11 @@ mod tests {
         unsafe {
             wifi_mac_hard_isr(&mut ctx);
         }
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
         set_flash_cache_disabled(false);
+        WIFI_IRQ_NOTIFY.drain_deferred_wakes();
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
 
         assert_eq!(raw_queue.len(), 1);
         let mut out = [0u8; 64];

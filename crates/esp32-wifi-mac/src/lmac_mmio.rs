@@ -1709,15 +1709,13 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             }
         });
 
-        // 8. Program STA MAC address in hardware slot 0
-        let mac_low = u32::from_le_bytes([sta_mac[0], sta_mac[1], sta_mac[2], sta_mac[3]]);
-        let mac_high = u32::from(sta_mac[4]) | (u32::from(sta_mac[5]) << 8);
-        self.bus.write_reg(C::REG_MAP.sta_mac_low_reg(0), mac_low);
-        self.bus.write_reg(C::REG_MAP.sta_mac_high_reg(0), mac_high);
-        self.bus
-            .write_reg(C::REG_MAP.sta_mac_mask_low_reg(0), 0xFFFF_FFFF);
-        self.bus
-            .write_reg(C::REG_MAP.sta_mac_mask_high_ctrl_reg(0), 0x0001_FFFF);
+        // 8. Program STA MAC address in hardware slot 0 and clear slots 1..=2
+        crate::phy_bridge::with_mmio_rmw_lock(|| {
+            self.write_sta_mac_slot_locked(0, Some(sta_mac), 0xFFFF_FFFF, 0x0001_FFFF);
+            for slot in 1..regs::STA_MAC_SLOT_COUNT {
+                self.write_sta_mac_slot_locked(slot, None, 0, 0);
+            }
+        });
 
         // 9. Arm RX DMA BEFORE enabling operational interrupts (M-165).
         crate::phy_bridge::with_mmio_rmw_lock(|| {
@@ -2139,6 +2137,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
     pub fn set_multicast_filter(&mut self, addrs: &[[u8; 6]]) -> Result<(), LmacError> {
         crate::phy_bridge::with_mmio_rmw_lock(|| {
             self.set_multicast_filter_locked(addrs)?;
+            self.multicast_filter.clear();
             self.saved_multicast_len = addrs.len();
             self.saved_multicast_groups[..addrs.len()].copy_from_slice(addrs);
             Ok(())
@@ -2275,18 +2274,20 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         if !valid_slot || slot >= C::KEY_SLOT_COUNT {
             return;
         }
-        let slot_mask = self.bus.read_reg(C::REG_MAP.hw_crypto_disable_end);
-        self.bus.write_reg(
-            C::REG_MAP.hw_crypto_disable_end,
-            slot_mask & !(1u32 << u32::from(slot)),
-        );
-        let slot_base = C::KEY_TABLE_BASE + u32::from(slot) * C::KEY_SLOT_STRIDE;
-        let mut word_idx = 0u32;
-        while word_idx < 10 {
-            self.bus.write_reg(slot_base + word_idx * 4, 0);
-            word_idx += 1;
-        }
-        self.bus.mem_barrier();
+        crate::phy_bridge::with_mmio_rmw_lock(|| {
+            let slot_mask = self.bus.read_reg(C::REG_MAP.hw_crypto_disable_end);
+            self.bus.write_reg(
+                C::REG_MAP.hw_crypto_disable_end,
+                slot_mask & !(1u32 << u32::from(slot)),
+            );
+            let slot_base = C::KEY_TABLE_BASE + u32::from(slot) * C::KEY_SLOT_STRIDE;
+            let mut word_idx = 0u32;
+            while word_idx < 10 {
+                self.bus.write_reg(slot_base + word_idx * 4, 0);
+                word_idx += 1;
+            }
+            self.bus.mem_barrier();
+        });
     }
 
     /// Clears hardware CCMP key slots belonging to `vif`:
@@ -3263,42 +3264,48 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         if !C::is_esp32_classic() {
             return;
         }
-        let r309c = self.bus.read_reg(regs::MAC_RX_REG_309C);
-        let next_309c = if enable {
-            r309c | regs::MAC_RX_CSI_ENABLE_BIT
-        } else {
-            r309c & !regs::MAC_RX_CSI_ENABLE_BIT
-        };
-        self.bus.write_reg(regs::MAC_RX_REG_309C, next_309c);
+        crate::phy_bridge::with_mmio_rmw_lock(|| {
+            let r309c = self.bus.read_reg(regs::MAC_RX_REG_309C);
+            let next_309c = if enable {
+                r309c | regs::MAC_RX_CSI_ENABLE_BIT
+            } else {
+                r309c & !regs::MAC_RX_CSI_ENABLE_BIT
+            };
+            self.bus.write_reg(regs::MAC_RX_REG_309C, next_309c);
 
-        let r30f8 = self.bus.read_reg(regs::MAC_RX_REG_30F8);
-        let next_30f8 = if enable && dump_ack {
-            r30f8 | regs::MAC_RX_CSI_DUMP_ACK_BIT
-        } else {
-            r30f8 & !regs::MAC_RX_CSI_DUMP_ACK_BIT
-        };
-        self.bus.write_reg(regs::MAC_RX_REG_30F8, next_30f8);
+            let r30f8 = self.bus.read_reg(regs::MAC_RX_REG_30F8);
+            let next_30f8 = if enable && dump_ack {
+                r30f8 | regs::MAC_RX_CSI_DUMP_ACK_BIT
+            } else {
+                r30f8 & !regs::MAC_RX_CSI_DUMP_ACK_BIT
+            };
+            self.bus.write_reg(regs::MAC_RX_REG_30F8, next_30f8);
 
-        let r30fc = self.bus.read_reg(regs::MAC_RX_REG_30FC);
-        let next_30fc = if enable && dump_ack {
-            r30fc | regs::MAC_RX_CSI_DUMP_ACK_BIT
-        } else {
-            r30fc & !regs::MAC_RX_CSI_DUMP_ACK_BIT
-        };
-        self.bus.write_reg(regs::MAC_RX_REG_30FC, next_30fc);
-        self.bus.mem_barrier();
+            let r30fc = self.bus.read_reg(regs::MAC_RX_REG_30FC);
+            let next_30fc = if enable && dump_ack {
+                r30fc | regs::MAC_RX_CSI_DUMP_ACK_BIT
+            } else {
+                r30fc & !regs::MAC_RX_CSI_DUMP_ACK_BIT
+            };
+            self.bus.write_reg(regs::MAC_RX_REG_30FC, next_30fc);
+            self.bus.mem_barrier();
+        });
     }
 
     /// Latches the STA hardware TSF counter (`TSF_CTRL_REG`) and returns the
     /// timestamp scaled to picoseconds for FTM timing.
     #[cfg(feature = "csi-ftm")]
     pub fn latch_ftm_timestamp_ps(&mut self) -> u64 {
-        let ctrl = self.bus.read_reg(C::REG_MAP.tsf_ctrl);
-        self.bus
-            .write_reg(C::REG_MAP.tsf_ctrl, ctrl | regs::TSF_CTRL_LATCH_STA);
-        self.bus.mem_barrier();
-        let lo = u64::from(self.bus.read_reg(C::REG_MAP.tsf_lo));
-        let hi = u64::from(self.bus.read_reg(C::REG_MAP.tsf_hi));
+        let (lo, hi) = crate::phy_bridge::with_mmio_rmw_lock(|| {
+            let ctrl = self.bus.read_reg(C::REG_MAP.tsf_ctrl);
+            self.bus
+                .write_reg(C::REG_MAP.tsf_ctrl, ctrl | regs::TSF_CTRL_LATCH_STA);
+            self.bus.mem_barrier();
+            (
+                u64::from(self.bus.read_reg(C::REG_MAP.tsf_lo)),
+                u64::from(self.bus.read_reg(C::REG_MAP.tsf_hi)),
+            )
+        });
         ((hi << 32) | lo).saturating_mul(1_000_000)
     }
 }
@@ -4507,6 +4514,25 @@ mod tests {
         hal.set_vif_bssid(VifId::Ap, None);
         assert_eq!(hal.bus().multicast_filter_slot(0), Some(m1));
         assert_eq!(hal.bus().multicast_filter_slot(1), Some(m2));
+    }
+
+    #[test]
+    fn test_set_multicast_filter_clears_stale_sw_multicast_table() {
+        let mut hal = LmacHal::new(MockWifiMmioBus::new());
+        let g1 = [0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB];
+        let g2 = [0x33, 0x33, 0x00, 0x00, 0x00, 0x01];
+        let g3 = [0x01, 0x00, 0x5E, 0x7F, 0xFF, 0xFA];
+        let g_new = [0x01, 0x00, 0x5E, 0x01, 0x02, 0x03];
+
+        // Activate software FNV-1a table with 3 groups.
+        assert_eq!(hal.set_multicast_groups(&[g1, g2, g3]), Ok(()));
+        assert!(!hal.accepts_multicast_dst(&g_new));
+
+        // Direct set_multicast_filter must clear stale software filter state.
+        assert_eq!(hal.set_multicast_filter(&[g_new]), Ok(()));
+        assert_eq!(hal.bus().multicast_filter_slot(0), Some(g_new));
+        assert_eq!(hal.bus().multicast_filter_slot(1), None);
+        assert!(hal.accepts_multicast_dst(&g_new));
     }
 
     #[test]
