@@ -510,13 +510,13 @@ impl WifiIrqNotify {
     pub fn record_isr(&self, irq_bits: u32) {
         if (irq_bits & regs::INT_RX_MASK) != 0 {
             self.rx_pending.store(true, Ordering::Release);
-            self.rx_count.fetch_add(1, Ordering::Relaxed);
+            let _ = self.rx_count.fetch_add(1, Ordering::Relaxed);
             self.vifs[0].rx_waker.wake();
             self.vifs[1].rx_waker.wake();
         }
         if (irq_bits & (regs::INT_TX_DONE | regs::INT_TX_COLL | regs::INT_TX_TIMEOUT)) != 0 {
             self.tx_done.store(true, Ordering::Release);
-            self.tx_count.fetch_add(1, Ordering::Relaxed);
+            let _ = self.tx_count.fetch_add(1, Ordering::Relaxed);
             self.vifs[0].tx_waker.wake();
             self.vifs[1].tx_waker.wake();
         }
@@ -1230,7 +1230,7 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
                     #[cfg(not(target_os = "none"))]
                     let reloaded = reload_rx_dma_iram(bus, rx_ring);
                     if !reloaded {
-                        WIFI_IRQ_NOTIFY
+                        let _ = WIFI_IRQ_NOTIFY
                             .rx_reload_timeouts
                             .fetch_add(1, Ordering::Relaxed);
                     }
@@ -1260,14 +1260,14 @@ mod tests {
         // JUSTIFICATION: Test waker increments a caller-owned `AtomicUsize`.
         // SAFETY: `ptr` points to a live `AtomicUsize` for the test's lifetime.
         let counter = unsafe { &*ptr.cast::<AtomicUsize>() };
-        counter.fetch_add(1, Ordering::SeqCst);
+        let _ = counter.fetch_add(1, Ordering::SeqCst);
     }
 
     unsafe fn raw_wake_by_ref(ptr: *const ()) {
         // JUSTIFICATION: Test waker increments a caller-owned `AtomicUsize`.
         // SAFETY: `ptr` points to a live `AtomicUsize` for the test's lifetime.
         let counter = unsafe { &*ptr.cast::<AtomicUsize>() };
-        counter.fetch_add(1, Ordering::SeqCst);
+        let _ = counter.fetch_add(1, Ordering::SeqCst);
     }
 
     unsafe fn raw_drop(_ptr: *const ()) {}
@@ -1528,14 +1528,14 @@ mod tests {
         unsafe fn hook_clone(data: *const ()) -> RawWaker {
             // SAFETY: `data` points to a live `HookCtx` for the test duration.
             let ctx = unsafe { &*(data as *const HookCtx<'_>) };
-            ctx.slot.state.fetch_or(STATE_WAKING, Ordering::AcqRel);
+            let _ = ctx.slot.state.fetch_or(STATE_WAKING, Ordering::AcqRel);
             set_flash_cache_disabled(true);
             RawWaker::new(data, &HOOK_VTABLE)
         }
         unsafe fn hook_wake(data: *const ()) {
             // SAFETY: `data` points to a live `HookCtx` for the test duration.
             let ctx = unsafe { &*(data as *const HookCtx<'_>) };
-            ctx.wakes.fetch_add(1, Ordering::SeqCst);
+            let _ = ctx.wakes.fetch_add(1, Ordering::SeqCst);
         }
         unsafe fn hook_wake_by_ref(data: *const ()) {
             // SAFETY: `data` points to a live `HookCtx` for the test duration.
@@ -1592,13 +1592,13 @@ mod tests {
         unsafe fn new_clone(data: *const ()) -> RawWaker {
             // SAFETY: `data` points to a live `NewCtx` for the test duration.
             let ctx = unsafe { &*(data as *const NewCtx<'_>) };
-            ctx.slot.state.fetch_or(STATE_WAKING, Ordering::AcqRel);
+            let _ = ctx.slot.state.fetch_or(STATE_WAKING, Ordering::AcqRel);
             RawWaker::new(data, &NEW_VTABLE)
         }
         unsafe fn new_wake(data: *const ()) {
             // SAFETY: `data` points to a live `NewCtx` for the test duration.
             let ctx = unsafe { &*(data as *const NewCtx<'_>) };
-            ctx.wakes.fetch_add(1, Ordering::SeqCst);
+            let _ = ctx.wakes.fetch_add(1, Ordering::SeqCst);
         }
         unsafe fn new_wake_by_ref(data: *const ()) {
             // SAFETY: `data` points to a live `NewCtx` for the test duration.
@@ -1722,7 +1722,7 @@ mod tests {
     impl IsrMmioBus for StuckReloadBus {
         fn isr_read_reg(&self, addr: u32) -> u32 {
             if addr == regs::RX_CTRL_REG {
-                self.reload_reads.fetch_add(1, Ordering::Relaxed);
+                let _ = self.reload_reads.fetch_add(1, Ordering::Relaxed);
                 return regs::RX_CTRL_BIT_RELOAD;
             }
             if addr == regs::INT_STATUS_REG {
@@ -1733,7 +1733,7 @@ mod tests {
 
         fn isr_write_reg(&self, addr: u32, val: u32) {
             if addr == regs::INT_CLEAR_REG {
-                self.regs_status.fetch_and(!val, Ordering::Release);
+                let _ = self.regs_status.fetch_and(!val, Ordering::Release);
             }
         }
 
@@ -1804,9 +1804,9 @@ mod tests {
 
         fn isr_write_reg(&self, addr: u32, val: u32) {
             if addr == regs::INT_CLEAR_REG {
-                self.int_status.fetch_and(!val, Ordering::Release);
+                let _ = self.int_status.fetch_and(!val, Ordering::Release);
             } else if addr == regs::TX_DONE_CLEAR_REG {
-                self.tx_done_status.fetch_and(!val, Ordering::Release);
+                let _ = self.tx_done_status.fetch_and(!val, Ordering::Release);
             }
         }
 
@@ -1859,7 +1859,7 @@ mod tests {
 
         fn isr_write_reg(&self, addr: u32, val: u32) {
             if addr == regs::INT_CLEAR_REG {
-                self.int_status.fetch_and(!val, Ordering::Release);
+                let _ = self.int_status.fetch_and(!val, Ordering::Release);
             }
         }
 
@@ -1932,7 +1932,7 @@ mod tests {
 
         fn isr_write_reg(&self, addr: u32, val: u32) {
             if addr == regs::RX_CTRL_REG && (val & regs::RX_CTRL_BIT_RELOAD) != 0 {
-                self.reload_pulses.fetch_add(1, Ordering::Relaxed);
+                let _ = self.reload_pulses.fetch_add(1, Ordering::Relaxed);
             } else if addr == regs::RX_BASE_DSCR_REG {
                 self.rx_base_dscr.store(val, Ordering::Release);
             }

@@ -57,7 +57,8 @@ fn test_pmk_and_cred() -> ([u8; 32], &'static [u8]) {
 fn test_pmk_and_cred() -> ([u8; 32], &'static [u8]) {
     let pass = b"supersecretpsk";
     let mut pmk = [0u8; 32];
-    pbkdf2_hmac_sha1(pass, SSID, 4096, &mut pmk).expect("PBKDF2 PMK derivation should succeed");
+    let res = pbkdf2_hmac_sha1(pass, SSID, 4096, &mut pmk);
+    assert!(res.is_ok(), "PBKDF2 PMK derivation should succeed: {res:?}");
     (pmk, pass)
 }
 
@@ -185,7 +186,8 @@ fn build_eapol_m3(
     kde_off += 24;
     plain[kde_off] = 0xDD;
     let mut wrapped = [0u8; 56];
-    aes_wrap(&ptk.kek, &plain, &mut wrapped).expect("AES key wrap should succeed");
+    let res = aes_wrap(&ptk.kek, &plain, &mut wrapped);
+    assert!(res.is_ok(), "AES key wrap should succeed: {res:?}");
 
     let total = 99 + wrapped.len();
     let mut eapol = [0u8; 160];
@@ -228,8 +230,9 @@ fn wrap_fromds_ccmp(
     llc[8..pt_len].copy_from_slice(ip_payload);
 
     let mut out = [0u8; 256];
-    let len = ccmp_encrypt_mpdu(key, key_id, pn, &hdr, &llc[..pt_len], &mut out)
-        .expect("AP CCMP encrypt should succeed");
+    let len_res = ccmp_encrypt_mpdu(key, key_id, pn, &hdr, &llc[..pt_len], &mut out);
+    assert!(len_res.is_ok(), "AP CCMP encrypt should succeed: {len_res:?}");
+    let len = len_res.unwrap_or(0);
     (out, len)
 }
 
@@ -509,7 +512,7 @@ fn e2e_rejects_pre_key_plaintext_data_and_post_key_plaintext_eapol() {
     let mut driver = Esp32StaWifiDriver::new(bus);
     // JUSTIFICATION: Stack-pinned local driver never moved after init.
     // SAFETY: `driver` stays at a fixed stack address for the test lifetime.
-    unsafe { Pin::new_unchecked(&mut driver) }
+    let _ = unsafe { Pin::new_unchecked(&mut driver) }
         .init_pinned(Some(STA_MAC))
         .expect("init");
     let cfg = StaConnectConfig::from_slices(SSID, cred, None, -90).expect("cfg");

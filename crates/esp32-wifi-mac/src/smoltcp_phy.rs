@@ -2028,7 +2028,7 @@ mod tests {
     ) -> Pin<std::boxed::Box<Esp32StaWifiDriver<crate::hal::Esp32Chip, B>>> {
         let mut boxed =
             std::boxed::Box::<Esp32StaWifiDriver<crate::hal::Esp32Chip, B>>::new_uninit();
-        Esp32StaWifiDriver::init_in_place(&mut boxed, bus);
+        let _ = Esp32StaWifiDriver::init_in_place(&mut boxed, bus);
         // JUSTIFICATION: Every field of `Esp32StaWifiDriver` was initialized
         // in-place by `Esp32StaWifiDriver::init_in_place`.
         // SAFETY: `boxed` is fully initialized and pinned on the heap.
@@ -2191,7 +2191,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut driver_pin = alloc_test_driver(bus);
-        driver_pin
+        let _ = driver_pin
             .as_mut()
             .init_pinned(Some([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]))
             .expect("init");
@@ -2262,7 +2262,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut driver_pin = alloc_test_driver(bus);
-        driver_pin
+        let _ = driver_pin
             .as_mut()
             .init_pinned(Some([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]))
             .expect("init");
@@ -2338,7 +2338,7 @@ mod tests {
         bus.auto_tx_done = false;
         bus.auto_tx_err = 1;
         let mut driver_pin = alloc_test_driver(bus);
-        driver_pin
+        let _ = driver_pin
             .as_mut()
             .init_pinned(Some([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]))
             .expect("init");
@@ -2413,7 +2413,7 @@ mod tests {
         bus.auto_tx_done = false;
         bus.auto_tx_err = 1;
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]))
             .expect("init_pinned");
@@ -2515,7 +2515,7 @@ mod tests {
         let mut bus = MockWifiMmioBus::new();
         bus.auto_init_3d24 = true;
         let mut driver_pin = alloc_test_driver(bus);
-        driver_pin
+        let _ = driver_pin
             .as_mut()
             .init_pinned(Some([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]))
             .expect("init");
@@ -2592,7 +2592,7 @@ mod tests {
 
         {
             let mut driver = alloc_test_driver(SharedMockBus(&shared_bus));
-            driver
+            let _ = driver
                 .as_mut()
                 .init_pinned(Some([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]))
                 .expect("init_pinned");
@@ -2673,7 +2673,7 @@ mod tests {
         // Must fail before init.
         assert_eq!(driver.enter_ap_mode(cfg.clone()), Err(DriverError::NotInitialized));
 
-        driver_pin
+        let _ = driver_pin
             .as_mut()
             .init_pinned(Some(ap_mac))
             .expect("init_pinned");
@@ -2846,7 +2846,7 @@ mod tests {
 
         {
             let mut driver = alloc_test_driver(SharedMockBus(&shared_bus));
-            driver
+            let _ = driver
                 .as_mut()
                 .init_pinned(Some(ap_mac))
                 .expect("init_pinned");
@@ -2881,7 +2881,7 @@ mod tests {
         bus.auto_tx_done = false;
         bus.auto_tx_err = 1;
         let mut driver_pin = alloc_test_driver(bus);
-        driver_pin
+        let _ = driver_pin
             .as_mut()
             .init_pinned(Some([0xD4, 0xD4, 0xDA, 0x5B, 0xD4, 0xEC]))
             .expect("init");
@@ -2938,7 +2938,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut driver_pin = alloc_test_driver(bus);
-        driver_pin
+        let _ = driver_pin
             .as_mut()
             .init_pinned(Some([0xD4, 0xD4, 0xDA, 0x5B, 0xD4, 0xEC]))
             .expect("init");
@@ -2998,7 +2998,7 @@ mod tests {
             saw_rx_enabled_during_mmio: false,
         };
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]))
             .expect("init_pinned");
@@ -3040,7 +3040,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some(ap_mac))
             .expect("init_pinned");
@@ -3164,7 +3164,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]))
             .expect("init_pinned");
@@ -3223,7 +3223,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
@@ -3355,7 +3355,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
@@ -3583,7 +3583,7 @@ mod tests {
             Err(DriverError::NotInitialized)
         );
 
-        driver_pin
+        let _ = driver_pin
             .as_mut()
             .init_pinned(Some(ap_mac))
             .expect("init_pinned");
@@ -3717,7 +3717,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some(ap_mac))
             .expect("init_pinned");
@@ -3883,7 +3883,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
@@ -4223,7 +4223,7 @@ mod tests {
         bus.auto_tx_done = true;
 
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
@@ -4625,7 +4625,7 @@ mod tests {
             assert!(pre_drv.receive(Instant::from_millis(0)).is_none());
         }
 
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
@@ -4767,7 +4767,7 @@ mod tests {
         bus.auto_tx_done = true;
 
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
@@ -4961,7 +4961,7 @@ mod tests {
         bus.auto_tx_done = true;
 
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
@@ -5016,7 +5016,7 @@ mod tests {
         bus.auto_tx_done = true;
 
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
@@ -5120,7 +5120,7 @@ mod tests {
         bus.auto_tx_done = true;
 
         let mut driver = alloc_test_driver(bus);
-        driver
+        let _ = driver
             .as_mut()
             .init_pinned(Some([0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC]))
             .expect("init_pinned");
@@ -5238,7 +5238,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut driver_pin = alloc_test_driver(bus);
-        driver_pin
+        let _ = driver_pin
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
@@ -5405,7 +5405,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut driver_pin = alloc_test_driver(bus);
-        driver_pin
+        let _ = driver_pin
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
@@ -5525,7 +5525,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut driver_pin = alloc_test_driver(bus);
-        driver_pin
+        let _ = driver_pin
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
@@ -5655,14 +5655,14 @@ mod tests {
         let mut boxed = std::boxed::Box::<
             crate::controller::WifiController<crate::hal::Esp32Chip, OneShotTxErrBus>,
         >::new_uninit();
-        crate::controller::WifiController::init_in_place(&mut boxed, bus);
+        let _ = crate::controller::WifiController::init_in_place(&mut boxed, bus);
         // JUSTIFICATION: `init_in_place` initialized every field of `WifiController`.
         // SAFETY: Heap-allocated `boxed` remains at a fixed address for the test lifetime.
         let mut ctrl_box = unsafe { boxed.assume_init() };
         let ctrl = &mut *ctrl_box;
         // JUSTIFICATION: `ctrl_box` is never moved out of its heap allocation.
         // SAFETY: Pinned reference holds until `ctrl.shutdown()`.
-        unsafe { core::pin::Pin::new_unchecked(&mut *ctrl) }
+        let _ = unsafe { core::pin::Pin::new_unchecked(&mut *ctrl) }
             .init_pinned(Some(ap_mac))
             .expect("init_pinned");
 
@@ -5707,14 +5707,14 @@ mod tests {
         let mut boxed = std::boxed::Box::<
             crate::controller::WifiController<crate::hal::Esp32Chip, OneShotTxErrBus>,
         >::new_uninit();
-        crate::controller::WifiController::init_in_place(&mut boxed, bus);
+        let _ = crate::controller::WifiController::init_in_place(&mut boxed, bus);
         // JUSTIFICATION: `init_in_place` initialized every field of `WifiController`.
         // SAFETY: Heap-allocated `boxed` remains at a fixed address for the test lifetime.
         let mut ctrl_box = unsafe { boxed.assume_init() };
         let ctrl = &mut *ctrl_box;
         // JUSTIFICATION: `ctrl_box` is never moved out of its heap allocation.
         // SAFETY: Pinned reference holds until `ctrl.shutdown()`.
-        unsafe { core::pin::Pin::new_unchecked(&mut *ctrl) }
+        let _ = unsafe { core::pin::Pin::new_unchecked(&mut *ctrl) }
             .init_pinned(Some(ap_mac))
             .expect("init_pinned");
 

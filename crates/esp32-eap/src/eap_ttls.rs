@@ -655,7 +655,7 @@ impl EapTtlsServer {
 
 /// Validate and compare a PAP `AVP_USER_PASSWORD` payload per RFC 5281 Section 11.2.2.
 fn verify_pap_user_password(data: &[u8], expected_pass: &[u8]) -> bool {
-    if data.is_empty() || data.len() % 16 != 0 {
+    if data.is_empty() || !data.len().is_multiple_of(16) {
         return false;
     }
     let (trimmed, padding_ok) = match data.iter().position(|&b| b == 0) {

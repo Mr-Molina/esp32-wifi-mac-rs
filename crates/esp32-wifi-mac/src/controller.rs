@@ -810,7 +810,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         if !tx.ap_active {
             // Initialize `ApMacCore` before mutating the PHY channel so any
             // initialization error leaves the PHY channel and TX queue untouched.
-            ApMacCore::init_in_place(&mut tx.ap, cfg)?;
+            let _ = ApMacCore::init_in_place(&mut tx.ap, cfg)?;
             if let Err(err) = crate::phy_bridge::phy_switch_channel_20mhz(channel) {
                 // JUSTIFICATION: Roll back the newly initialized `ApMacCore` so
                 // `tx.ap` does not leak while `tx.ap_active` remains `false`.
@@ -828,7 +828,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
             crate::phy_bridge::phy_switch_channel_20mhz(channel)?;
             tx.cancel_pending_tx();
             tx.clear_ap();
-            ApMacCore::init_in_place(&mut tx.ap, cfg)?;
+            let _ = ApMacCore::init_in_place(&mut tx.ap, cfg)?;
         }
         tx.ap_active = true;
         Ok(())
@@ -1431,7 +1431,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                 };
                 processed += 1;
                 self.diag.rx_popped_total = self.diag.rx_popped_total.saturating_add(1);
-                self.process_rx_frame(&ctrl, &mpdu_buf[..len], now_ms, spill);
+                let _ = self.process_rx_frame(&ctrl, &mpdu_buf[..len], now_ms, spill);
             }
             rx_drained_empty = isr_queue.is_empty();
         }
@@ -3444,7 +3444,7 @@ mod tests {
         let ctrl = WifiController::init_in_place(&mut slot, bus);
         // JUSTIFICATION: Heap-allocated controller stays pinned for test lifetime.
         // SAFETY: `slot` is heap-allocated and not moved until drop.
-        unsafe { Pin::new_unchecked(&mut *ctrl) }
+        let _ = unsafe { Pin::new_unchecked(&mut *ctrl) }
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
 
@@ -3527,7 +3527,7 @@ mod tests {
         >::uninit());
         let ctrl = WifiController::init_in_place(&mut slot, bus);
         // SAFETY: `slot` is heap-allocated and not moved until drop.
-        unsafe { Pin::new_unchecked(&mut *ctrl) }
+        let _ = unsafe { Pin::new_unchecked(&mut *ctrl) }
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
         ctrl.tx_mut().sta.force_open_connected_for_test(bssid);
@@ -3630,7 +3630,7 @@ mod tests {
         >::uninit());
         let ctrl = WifiController::init_in_place(&mut slot, bus);
         // SAFETY: `slot` is heap-allocated and not moved until drop.
-        unsafe { Pin::new_unchecked(&mut *ctrl) }
+        let _ = unsafe { Pin::new_unchecked(&mut *ctrl) }
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
 
@@ -3707,7 +3707,7 @@ mod tests {
         let ctrl = WifiController::init_in_place(&mut slot, bus);
         // SAFETY: `slot` is heap-allocated and stays pinned for this test.
         unsafe {
-            ctrl.init(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
+            let _ = ctrl.init(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
                 .expect("init");
         }
         assert_eq!(ctrl.coex().state(), CoexState::Idle);
@@ -3856,7 +3856,7 @@ mod tests {
         let mut ctrl = Box::<WifiController<crate::hal::Esp32Chip, MockWifiMmioBus>>::new_uninit();
         let ctrl = WifiController::init_in_place(&mut ctrl, bus);
         // SAFETY: `ctrl` lives on the heap and never moves during this test.
-        unsafe { ctrl.init(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55])) }.expect("init");
+        let _ = unsafe { ctrl.init(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55])) }.expect("init");
         ctrl.enter_ap_sta_mode(
             ApConfig::for_setup_mac([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE], 6),
             10,
@@ -3889,7 +3889,7 @@ mod tests {
         use core::sync::atomic::{AtomicUsize, Ordering};
         static IE_HITS: AtomicUsize = AtomicUsize::new(0);
         fn count_ie(_ftype: crate::sniffer::VendorIeFrameMask, _ie: &[u8], _rssi: i8) {
-            IE_HITS.fetch_add(1, Ordering::Relaxed);
+            let _ = IE_HITS.fetch_add(1, Ordering::Relaxed);
         }
         IE_HITS.store(0, Ordering::Relaxed);
 
@@ -3947,7 +3947,7 @@ mod tests {
         let mut ctrl = Box::<WifiController<crate::hal::Esp32Chip, MockWifiMmioBus>>::new_uninit();
         let ctrl = WifiController::init_in_place(&mut ctrl, bus);
         // SAFETY: `ctrl` lives on the heap and never moves during this test.
-        unsafe { ctrl.init(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55])) }.expect("init");
+        let _ = unsafe { ctrl.init(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55])) }.expect("init");
 
         let make_hidden_beacon = |bssid: [u8; 6], ch: u8| {
             let mut b = [0u8; 48];
@@ -4401,7 +4401,7 @@ mod tests {
         let mut bus = MockWifiMmioBus::new();
         bus.auto_init_3d24 = true;
         let mut ctrl = Box::pin(WifiController::new(bus));
-        ctrl.as_mut()
+        let _ = ctrl.as_mut()
             .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
             .expect("init_pinned BGN");
         assert!(
@@ -4420,7 +4420,7 @@ mod tests {
         unsafe { ctrl2.as_mut().get_unchecked_mut() }
             .lmac_mut()
             .set_protocol_mode(crate::WifiProtocolMode::LR);
-        ctrl2
+        let _ = ctrl2
             .as_mut()
             .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
             .expect("init_pinned BGN_LR");
@@ -4445,7 +4445,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut ctrl = Box::pin(WifiController::new(bus));
-        ctrl.as_mut()
+        let _ = ctrl.as_mut()
             .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
             .expect("init_pinned");
 
@@ -4476,7 +4476,7 @@ mod tests {
         };
         let mut discovered = [DiscoveredNetwork::empty(); MAX_DISCOVERED_NETWORKS];
         let mut now_ms = 200u64;
-        ctrl_ref
+        let _ = ctrl_ref
             .scan_with_config(
                 &scan_cfg,
                 || {
@@ -4510,7 +4510,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut ctrl = Box::pin(WifiController::new(bus));
-        ctrl.as_mut()
+        let _ = ctrl.as_mut()
             .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
             .expect("init_pinned");
 
@@ -4585,7 +4585,7 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
         let mut ctrl = Box::pin(WifiController::new(bus));
-        ctrl.as_mut()
+        let _ = ctrl.as_mut()
             .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
             .expect("first init_pinned");
         {
@@ -4594,7 +4594,7 @@ mod tests {
             ctrl_ref.shutdown();
             assert!(!ctrl_ref.rx_ring.as_rx_ring().is_armed());
         }
-        ctrl.as_mut()
+        let _ = ctrl.as_mut()
             .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
             .expect("re-init after shutdown must not fail with RingBusy");
 
@@ -4611,7 +4611,7 @@ mod tests {
             assert!(!fail_ctrl_ref.rx_ring.as_rx_ring().is_armed());
             fail_ctrl_ref.lmac_mut().bus_mut().auto_init_3d24 = true;
         }
-        fail_ctrl
+        let _ = fail_ctrl
             .as_mut()
             .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
             .expect("retry init after post-arm_ring failure must succeed without RingBusy");
@@ -4645,7 +4645,7 @@ mod tests {
             assert!(!uninit_ref.tx.get_mut().ap_active);
         }
 
-        ctrl.as_mut()
+        let _ = ctrl.as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
         // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
@@ -4735,12 +4735,12 @@ mod tests {
         unsafe fn wake(ptr: *const ()) {
             // SAFETY: `ptr` was created via `Arc::into_raw` for `AtomicUsize`.
             let arc = unsafe { Arc::from_raw(ptr as *const AtomicUsize) };
-            arc.fetch_add(1, Ordering::SeqCst);
+            let _ = arc.fetch_add(1, Ordering::SeqCst);
         }
         unsafe fn wake_by_ref(ptr: *const ()) {
             // SAFETY: `ptr` points to a live `Arc<AtomicUsize>` owned by the `Waker`.
             let arc = unsafe { &*(ptr as *const AtomicUsize) };
-            arc.fetch_add(1, Ordering::SeqCst);
+            let _ = arc.fetch_add(1, Ordering::SeqCst);
         }
         unsafe fn drop_waker(ptr: *const ()) {
             // SAFETY: `ptr` was created via `Arc::into_raw` for `AtomicUsize`.
@@ -4766,7 +4766,7 @@ mod tests {
         bus.auto_tx_done = true;
 
         let mut ctrl = Box::pin(WifiController::new(bus));
-        ctrl.as_mut()
+        let _ = ctrl.as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
         // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
@@ -4824,7 +4824,7 @@ mod tests {
         bus.auto_tx_done = true;
 
         let mut ctrl = Box::pin(WifiController::new(bus));
-        ctrl.as_mut()
+        let _ = ctrl.as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
         // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
@@ -4962,7 +4962,7 @@ mod tests {
         bus.auto_tx_done = true;
 
         let mut ctrl = Box::pin(WifiController::new(bus));
-        ctrl.as_mut()
+        let _ = ctrl.as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
 
@@ -5025,7 +5025,7 @@ mod tests {
         bus.auto_tx_done = true;
 
         let mut ctrl = Box::pin(WifiController::new(bus));
-        ctrl.as_mut()
+        let _ = ctrl.as_mut()
             .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
             .expect("init_pinned");
 

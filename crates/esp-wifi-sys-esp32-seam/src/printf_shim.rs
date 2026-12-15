@@ -8,6 +8,7 @@
 
 #[cfg(target_arch = "xtensa")]
 use core::arch::global_asm;
+#[cfg(any(target_arch = "xtensa", feature = "sys-logs", test))]
 use core::ffi::c_char;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -110,7 +111,7 @@ fn push_sanitized_str<const N: usize>(s: &str, buf: &mut [u8; N], mut out_len: u
             if out_len + needed > N {
                 break;
             }
-            ch.encode_utf8(&mut buf[out_len..out_len + needed]);
+            let _ = ch.encode_utf8(&mut buf[out_len..out_len + needed]);
             out_len += needed;
         }
     }

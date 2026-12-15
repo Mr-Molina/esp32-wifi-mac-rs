@@ -49,10 +49,5 @@ esp32-wifi-mesh = { path = "../esp32-wifi-mesh" }
 name = "frame_bench"
 harness = false
 
-[lints.rust]
-unsafe_op_in_unsafe_fn = "deny"
-static_mut_refs = "deny"
-
-[lints.clippy]
-unwrap_used = "deny"
-undocumented_unsafe_blocks = "deny"
+[lints]
+workspace = true

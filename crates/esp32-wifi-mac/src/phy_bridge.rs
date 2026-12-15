@@ -844,7 +844,7 @@ impl XtensaPhySession {
                 store.save(&cal_buf);
             }
 
-            PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);
+            let _ = PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);
             Self { _host_marker: () }
         }
 
@@ -942,7 +942,7 @@ impl XtensaPhySession {
                 guard
             };
 
-            PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);
+            let _ = PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);
             Self {
                 _init_guard: init_guard,
                 _clock_guard: clock_guard,
@@ -986,7 +986,7 @@ impl XtensaPhySession {
                     store.save(&cal_buf);
                 }
             }
-            PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);
+            let _ = PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);
             Self {
                 _init_guard: init_guard,
                 _clock_guard: clock_guard,
@@ -1078,7 +1078,7 @@ impl XtensaPhySession {
         // DEVIATION R8-8: Target-conditional host simulation vs bare-metal Xtensa PHY session initialization. Approved by Jose Molina on 2026-12-14.
         #[cfg(not(target_os = "none"))]
         {
-            PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);
+            let _ = PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);
             Self { _host_marker: () }
         }
         // DEVIATION R8-8: Target-conditional ESP32 RF clock, DPORT, analog mux, and esp_phy initialization. Approved by Jose Molina on 2026-12-14.
@@ -1091,7 +1091,7 @@ impl XtensaPhySession {
 
             let clock_guard = with_mmio_rmw_lock(esp_phy::enable_phy_clock);
             let init_guard = esp_phy::enable_phy();
-            PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);
+            let _ = PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);
 
             Self {
                 _init_guard: init_guard,
@@ -1109,7 +1109,7 @@ impl XtensaPhySession {
             let _ = core::hint::black_box(esp_wifi_sys_esp32s3::force_rf_clock_link());
             let clock_guard = esp_phy::enable_phy_clock();
             let init_guard = esp_phy::enable_phy();
-            PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);
+            let _ = PHY_SESSION_COUNT.fetch_add(1, Ordering::AcqRel);
 
             Self {
                 _init_guard: init_guard,
@@ -1833,7 +1833,7 @@ fn phy_run_tx_pwctrl_bg_inner(require_session: bool) -> Result<(), PhyBridgeErro
             if require_session && !is_phy_session_active() {
                 return Err(PhyBridgeError::PhySessionInactive);
             }
-            MOCK_PWCTRL_BG_CALLS.fetch_add(1, Ordering::SeqCst);
+            let _ = MOCK_PWCTRL_BG_CALLS.fetch_add(1, Ordering::SeqCst);
             Ok(())
         })
     }
@@ -2349,7 +2349,7 @@ mod tests {
             reg_c.store(true, Ordering::Release);
             while !stop_c.load(Ordering::Acquire) {
                 with_mmio_rmw_lock(|| {
-                    iters_c.fetch_add(1, Ordering::Relaxed);
+                    let _ = iters_c.fetch_add(1, Ordering::Relaxed);
                 });
                 std::thread::yield_now();
             }

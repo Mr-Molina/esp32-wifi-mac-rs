@@ -2099,7 +2099,7 @@ impl StaMacCore {
             FrameType::Control if parsed.subtype == 0x09 && self.state == StaState::Connected => {
                 if let Ok((tid, start_seq, bitmap)) = parse_compressed_block_ack(raw_mpdu) {
                     if self.bssid() == Some(parsed.addr2) && tid == self.tx_ba.tid() {
-                        self.tx_ba.process_block_ack(start_seq, bitmap);
+                        let _ = self.tx_ba.process_block_ack(start_seq, bitmap);
                         let mut retry_idx = 0usize;
                         let rate = self.rate_ctrl.current_data_rate();
                         while let Some((_seq, len)) =
@@ -3138,7 +3138,7 @@ impl StaMacCore {
                                 let (auth_seq_num, status) = parse_auth_resp(raw_mpdu)?;
                                 if auth_seq_num == 2 && status == 0 {
                                     let seq = self.next_seq();
-                                    let len = build_assoc_req_ht(
+                                    let len = match build_assoc_req_ht(
                                         &mut self.tx_buf,
                                         cand.bssid,
                                         self.sta_mac,
@@ -3147,13 +3147,24 @@ impl StaMacCore {
                                         seq,
                                         10,
                                         cand.ht_capable,
-                                    )?;
-                                    sink.send_mpdu(
+                                    ) {
+                                        Ok(l) => l,
+                                        Err(e) => {
+                                            // Secondary disconnect cleanup failure must not mask the primary frame build error.
+                                            let _ = self.handle_disconnection(now_ms, sink);
+                                            return Err(StaError::Frame(e));
+                                        }
+                                    };
+                                    if let Err(e) = sink.send_mpdu(
                                         &self.tx_buf[..len],
                                         self.rate_ctrl.mgmt_rate(),
                                         true,
                                         now_ms,
-                                    )?;
+                                    ) {
+                                        // Secondary disconnect cleanup failure must not mask the primary TX error.
+                                        let _ = self.handle_disconnection(now_ms, sink);
+                                        return Err(e);
+                                    }
                                     self.state = StaState::AssocWait;
                                     self.state_entered_ms = now_ms;
                                     self.last_mgmt_tx_ms = now_ms;
@@ -3182,7 +3193,7 @@ impl StaMacCore {
                                         let seq = self.next_seq();
                                         let use_h2e = cand.has_h2e;
                                         let st = if use_h2e { 126 } else { 0 };
-                                        let len = build_sae_commit_frame(
+                                        let len = match build_sae_commit_frame(
                                             &mut self.tx_buf,
                                             cand.bssid,
                                             self.sta_mac,
@@ -3191,13 +3202,24 @@ impl StaMacCore {
                                             st,
                                             Some(token),
                                             &commit,
-                                        )?;
-                                        sink.send_mpdu(
+                                        ) {
+                                            Ok(l) => l,
+                                            Err(e) => {
+                                                // Secondary disconnect cleanup failure must not mask the primary frame build error.
+                                                let _ = self.handle_disconnection(now_ms, sink);
+                                                return Err(StaError::Frame(e));
+                                            }
+                                        };
+                                        if let Err(e) = sink.send_mpdu(
                                             &self.tx_buf[..len],
                                             self.rate_ctrl.mgmt_rate(),
                                             true,
                                             now_ms,
-                                        )?;
+                                        ) {
+                                            // Secondary disconnect cleanup failure must not mask the primary TX error.
+                                            let _ = self.handle_disconnection(now_ms, sink);
+                                            return Err(e);
+                                        }
                                         self.last_mgmt_tx_ms = now_ms;
                                         self.last_tx_or_rx_ms = now_ms;
                                     }
@@ -3228,20 +3250,31 @@ impl StaMacCore {
                                         return Ok(());
                                     };
                                     let seq = self.next_seq();
-                                    let len = build_sae_confirm_frame(
+                                    let len = match build_sae_confirm_frame(
                                         &mut self.tx_buf,
                                         cand.bssid,
                                         self.sta_mac,
                                         cand.bssid,
                                         seq,
                                         &confirm,
-                                    )?;
-                                    sink.send_mpdu(
+                                    ) {
+                                        Ok(l) => l,
+                                        Err(e) => {
+                                            // Secondary disconnect cleanup failure must not mask the primary frame build error.
+                                            let _ = self.handle_disconnection(now_ms, sink);
+                                            return Err(StaError::Frame(e));
+                                        }
+                                    };
+                                    if let Err(e) = sink.send_mpdu(
                                         &self.tx_buf[..len],
                                         self.rate_ctrl.mgmt_rate(),
                                         true,
                                         now_ms,
-                                    )?;
+                                    ) {
+                                        // Secondary disconnect cleanup failure must not mask the primary TX error.
+                                        let _ = self.handle_disconnection(now_ms, sink);
+                                        return Err(e);
+                                    }
                                     self.state = StaState::SaeConfirmWait;
                                     self.state_entered_ms = now_ms;
                                     self.last_mgmt_tx_ms = now_ms;
@@ -5527,7 +5560,7 @@ impl StaMacCore {
         {
             if let Some(cand) = self.selected_candidate {
                 if addr2 == cand.bssid {
-                    self.tx_ba.on_addba_resp(dialog_token, status, ba_param_set);
+                    let _ = self.tx_ba.on_addba_resp(dialog_token, status, ba_param_set);
                 }
             }
         } else if let Ok((tid, initiator, _reason)) = parse_delba_body(body) {
@@ -6391,7 +6424,7 @@ mod tests {
         )
         .expect("rsn ie");
         let hex_psk = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        fsm.wpa
+        let _ = fsm.wpa
             .start_connect(
                 sta_mac,
                 bssid,
@@ -10096,5 +10129,196 @@ mod tests {
             .expect("new PTK install succeeds");
         assert_eq!(sink.install_calls, 3);
         assert_eq!(fsm.mgmt_rx_pn, 0);
+    }
+
+    #[test]
+    fn test_logic_139_auth_wait_and_sae_commit_wait_tx_failure_disconnects() {
+        struct TxFailSink {
+            fail_send_after: Option<usize>,
+            send_count: usize,
+        }
+        impl TxFailSink {
+            fn new(fail_send_after: Option<usize>) -> Self {
+                Self {
+                    fail_send_after,
+                    send_count: 0,
+                }
+            }
+        }
+        impl StaTxSink for TxFailSink {
+            fn send_mpdu(
+                &mut self,
+                _mpdu: &[u8],
+                _rate: WifiPhyRate,
+                _is_mgmt: bool,
+                _now_ms: u64,
+            ) -> Result<(), StaError> {
+                let idx = self.send_count;
+                self.send_count += 1;
+                if self.fail_send_after == Some(idx) {
+                    return Err(StaError::BufferTooSmall);
+                }
+                Ok(())
+            }
+            fn on_channel_switch(&mut self, _channel: u8) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_scan_rx_policy(&mut self) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_associated_bssid(&mut self, _bssid: [u8; 6]) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn hw_random_u32(&mut self) -> Result<u32, StaError> {
+                Ok(0x2468_1357)
+            }
+        }
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+
+        // 1. AuthWait: send_mpdu failure during AssocReq TX must disconnect and return primary error.
+        let mut fsm = StaMacCore::new(sta_mac);
+        let cfg = StaConnectConfig::from_slices(b"TestNet", b"testpassword", None, -90)
+            .expect("cfg");
+        let mut sink = TxFailSink::new(None);
+        fsm.start_connect(cfg, 100, &mut sink).expect("start_connect");
+        let mut ap_ie = [0u8; 128];
+        let rsn_len = esp32_wpa2::ie::gen_wpa_ie(
+            WPA_PROTO_RSN,
+            WPA_CIPHER_CCMP,
+            WPA_CIPHER_CCMP,
+            WPA_KEY_MGMT_PSK,
+            0,
+            0,
+            &mut ap_ie,
+        )
+        .expect("gen rsn");
+        let cand_psk = ScanCandidate {
+            bssid,
+            channel: 6,
+            rssi: -45,
+            privacy: true,
+            has_ccmp: true,
+            has_psk: true,
+            group_cipher: WPA_CIPHER_CCMP,
+            proto: WPA_PROTO_RSN,
+            ap_ie,
+            ap_ie_len: rsn_len,
+            score: 500,
+            ..EMPTY_CANDIDATE
+        };
+        fsm.insert_scan_candidate(cand_psk);
+        fsm.finish_scan_sweep(100, &mut sink).expect("start AuthWait");
+        assert_eq!(fsm.state(), StaState::AuthWait);
+
+        sink.fail_send_after = Some(sink.send_count);
+        let mut auth_resp = [0u8; 64];
+        let auth_len =
+            crate::frames_80211::build_open_auth_resp(&sta_mac, &bssid, 2, 0, 1, &mut auth_resp)
+                .expect("build open auth resp");
+        let err = fsm
+            .handle_rx_mpdu(&auth_resp[..auth_len], -45, 110, &mut sink, |_| {})
+            .expect_err("AuthWait TX failure must return primary error");
+        assert_eq!(err, StaError::BufferTooSmall);
+        assert_eq!(fsm.state(), StaState::Disconnected);
+
+        // 2. SaeCommitWait (anti-clogging token retry): send_mpdu failure must disconnect.
+        let mut fsm = StaMacCore::new(sta_mac);
+        let cfg = StaConnectConfig::from_slices(b"SaeNet", b"sae-password-123", None, -90)
+            .expect("cfg");
+        let mut sink = TxFailSink::new(None);
+        fsm.start_connect(cfg, 200, &mut sink).expect("start_connect");
+        let rsn_sae_len = esp32_wpa2::ie::gen_wpa_ie(
+            WPA_PROTO_RSN,
+            WPA_CIPHER_CCMP,
+            WPA_CIPHER_CCMP,
+            WPA_KEY_MGMT_SAE,
+            0,
+            0,
+            &mut ap_ie,
+        )
+        .expect("gen sae rsn");
+        let cand_sae = ScanCandidate {
+            bssid,
+            channel: 6,
+            rssi: -45,
+            privacy: true,
+            has_ccmp: true,
+            has_psk: false,
+            group_cipher: WPA_CIPHER_CCMP,
+            proto: WPA_PROTO_RSN,
+            ap_ie,
+            ap_ie_len: rsn_sae_len,
+            score: 500,
+            has_h2e: false,
+            ..EMPTY_CANDIDATE
+        };
+        fsm.insert_scan_candidate(cand_sae);
+        fsm.finish_scan_sweep(200, &mut sink).expect("start SaeCommitWait");
+        assert_eq!(fsm.state(), StaState::SaeCommitWait);
+
+        sink.fail_send_after = Some(sink.send_count);
+        let mut token_frame = [0u8; 128];
+        let mut pos = 0usize;
+        // 802.11 Auth header: FC=0x00B0, dur=0, addr1=sta_mac, addr2=bssid, addr3=bssid, seq=0x0010
+        token_frame[0..2].copy_from_slice(&0x00B0u16.to_le_bytes());
+        pos += 4;
+        token_frame[pos..pos + 6].copy_from_slice(&sta_mac);
+        pos += 6;
+        token_frame[pos..pos + 6].copy_from_slice(&bssid);
+        pos += 6;
+        token_frame[pos..pos + 6].copy_from_slice(&bssid);
+        pos += 6;
+        token_frame[pos..pos + 2].copy_from_slice(&0x0010u16.to_le_bytes());
+        pos += 2;
+        // Auth body: alg=3 (SAE), seq=1, status=76 (anti-clogging token required), group=19, token=[0xAA; 4]
+        token_frame[pos..pos + 2].copy_from_slice(&3u16.to_le_bytes());
+        pos += 2;
+        token_frame[pos..pos + 2].copy_from_slice(&1u16.to_le_bytes());
+        pos += 2;
+        token_frame[pos..pos + 2].copy_from_slice(&SAE_STATUS_ANTI_CLOGGING_TOKEN_REQUIRED.to_le_bytes());
+        pos += 2;
+        token_frame[pos..pos + 2].copy_from_slice(&SAE_GROUP_P256.to_le_bytes());
+        pos += 2;
+        token_frame[pos..pos + 4].copy_from_slice(&[0xAA; 4]);
+        pos += 4;
+        let err = fsm
+            .handle_rx_mpdu(&token_frame[..pos], -45, 210, &mut sink, |_| {})
+            .expect_err("SaeCommitWait anti-clogging TX failure must return primary error");
+        assert_eq!(err, StaError::BufferTooSmall);
+        assert_eq!(fsm.state(), StaState::Disconnected);
+
+        // 3. SaeCommitWait (SAE confirm TX): send_mpdu failure must disconnect.
+        let mut fsm = StaMacCore::new(sta_mac);
+        let cfg = StaConnectConfig::from_slices(b"SaeNet", b"sae-password-123", None, -90)
+            .expect("cfg");
+        let mut sink = TxFailSink::new(None);
+        fsm.start_connect(cfg, 300, &mut sink).expect("start_connect");
+        fsm.insert_scan_candidate(cand_sae);
+        fsm.finish_scan_sweep(300, &mut sink).expect("start SaeCommitWait");
+        assert_eq!(fsm.state(), StaState::SaeCommitWait);
+
+        sink.fail_send_after = Some(sink.send_count);
+        let peer_pwe = derive_pwe_hp(&bssid, &sta_mac, b"sae-password-123").expect("peer pwe");
+        let mut peer_sae = SaeState::new(peer_pwe);
+        let peer_commit = peer_sae.build_commit(&[0x55; 32], &[0x66; 32]).expect("peer commit");
+        let mut commit_frame = [0u8; 256];
+        let commit_len = build_sae_commit_frame(
+            &mut commit_frame,
+            sta_mac,
+            bssid,
+            bssid,
+            1,
+            0,
+            None,
+            &peer_commit,
+        )
+        .expect("build peer commit");
+        let err = fsm
+            .handle_rx_mpdu(&commit_frame[..commit_len], -45, 310, &mut sink, |_| {})
+            .expect_err("SaeCommitWait confirm TX failure must return primary error");
+        assert_eq!(err, StaError::BufferTooSmall);
+        assert_eq!(fsm.state(), StaState::Disconnected);
     }
 }

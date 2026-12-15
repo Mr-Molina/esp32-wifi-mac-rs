@@ -329,7 +329,10 @@ impl IgtkState {
                         r
                     }
                     BipCipher::Gmac256 => aes_gmac_256(&self.key, &nonce, &aad[..aad_len], out_mic),
-                    BipCipher::Cmac128 => unreachable!(),
+                    BipCipher::Cmac128 => {
+                        zeroize_bytes(&mut aad[..aad_len]);
+                        return Err(PmfError::BufferTooSmall);
+                    }
                 };
                 zeroize_bytes(&mut aad[..aad_len]);
                 res.map_err(|_| PmfError::BufferTooSmall)

@@ -484,7 +484,7 @@ impl<C: crate::hal::ChipLmacHal> WifiMmioBus for HardwareWifiMmioBus<C> {
     #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     fn read_reg(&self, addr: u32) -> u32 {
         if !C::is_valid_mmio_read_addr(addr) {
-            REJECTED_MMIO_READS.fetch_add(1, Ordering::Relaxed);
+            let _ = REJECTED_MMIO_READS.fetch_add(1, Ordering::Relaxed);
             LAST_REJECTED_MMIO_READ_ADDR.store(addr, Ordering::Relaxed);
             return 0;
         }
@@ -515,7 +515,7 @@ impl<C: crate::hal::ChipLmacHal> WifiMmioBus for HardwareWifiMmioBus<C> {
     #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.text")]
     fn write_reg(&mut self, addr: u32, val: u32) {
         if !C::is_valid_mmio_write_addr(addr) {
-            REJECTED_MMIO_WRITES.fetch_add(1, Ordering::Relaxed);
+            let _ = REJECTED_MMIO_WRITES.fetch_add(1, Ordering::Relaxed);
             LAST_REJECTED_MMIO_WRITE_ADDR.store(addr, Ordering::Relaxed);
             return;
         }

@@ -1409,7 +1409,7 @@ fn validate_client_hello_body(body: &[u8]) -> Result<(), EapError> {
         return Err(EapError::TlsHandshakeFailed);
     }
     let cs_len = u16::from_be_bytes([body[cs_off], body[cs_off + 1]]) as usize;
-    if cs_len < 2 || cs_len % 2 != 0 {
+    if cs_len < 2 || !cs_len.is_multiple_of(2) {
         return Err(EapError::TlsHandshakeFailed);
     }
     let comp_off = cs_off

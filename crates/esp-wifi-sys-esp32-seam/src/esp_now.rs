@@ -22,10 +22,10 @@ impl ZeroizingEspNowPeerInfo {
     /// Initializes a [`ZeroizingEspNowPeerInfo`] in place inside `slot` without
     /// copying an intermediate `esp_now_peer_info_t` (and its `lmk` key) on
     /// the caller's stack.
-    pub fn init_in_place<'a>(
-        slot: &'a mut core::mem::MaybeUninit<Self>,
+    pub fn init_in_place(
+        slot: &mut core::mem::MaybeUninit<Self>,
         init: impl FnOnce(&mut include::esp_now_peer_info_t),
-    ) -> &'a mut Self {
+    ) -> &mut Self {
         let ptr = slot.as_mut_ptr();
         // JUSTIFICATION: Zero-initializes `ZeroizingEspNowPeerInfo` in place
         // before passing `&mut esp_now_peer_info_t` to `init` to avoid `Copy` stack leaks.

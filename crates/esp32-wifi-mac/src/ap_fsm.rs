@@ -970,7 +970,7 @@ impl ApMacCore {
         tk: [u8; 16],
         sink: &mut impl ApTxSink,
     ) -> Option<u8> {
-        self.upsert_authenticated_client(mac, 0);
+        let _ = self.upsert_authenticated_client(mac, 0);
         let slot_idx = self.find_client_slot(&mac)?;
         let mut client = ApClient::new_authenticated(mac, 0);
         client.state = ApClientState::Authorized;
@@ -1367,7 +1367,7 @@ impl ApMacCore {
                 if parsed.addr1 == self.config.ap_mac {
                     if let Ok((tid, start_seq, bitmap)) = parse_compressed_block_ack(raw_mpdu) {
                         if self.tx_ba_peer == Some(parsed.addr2) && tid == self.tx_ba.tid() {
-                            self.tx_ba.process_block_ack(start_seq, bitmap);
+                            let _ = self.tx_ba.process_block_ack(start_seq, bitmap);
                             let mut retry_idx = 0usize;
                             while let Some((_seq, len)) = self
                                 .tx_ba
@@ -3086,7 +3086,7 @@ impl ApMacCore {
                         let status = u16::from_le_bytes([plain[3], plain[4]]);
                         let ba_param_set = u16::from_le_bytes([plain[5], plain[6]]);
                         if self.tx_ba_peer == Some(parsed.addr2) {
-                            self.tx_ba.on_addba_resp(dialog_token, status, ba_param_set);
+                            let _ = self.tx_ba.on_addba_resp(dialog_token, status, ba_param_set);
                         }
                     }
                     2 => {
@@ -3119,7 +3119,7 @@ impl ApMacCore {
             parse_addba_resp(raw_mpdu)
         {
             if self.tx_ba_peer == Some(parsed.addr2) {
-                self.tx_ba.on_addba_resp(dialog_token, status, ba_param_set);
+                let _ = self.tx_ba.on_addba_resp(dialog_token, status, ba_param_set);
             }
         } else if let Ok((tid, initiator, _reason)) = parse_delba(raw_mpdu) {
             self.handle_ba_delba(parsed.addr2, tid, initiator);
@@ -3803,7 +3803,7 @@ impl ApMacCore {
                                     client.hw_key_slot = Some(slot);
                                 }
                             } else {
-                                self.release_hw_key_slot(&mac);
+                                let _ = self.release_hw_key_slot(&mac);
                                 if let Some(client) = self.clients[slot_idx].as_mut() {
                                     client.hw_key_slot = None;
                                 }
@@ -4147,7 +4147,7 @@ mod tests {
 
         let mut req = [0u8; 128];
         let len = build_probe_req(&mut req, sta, None, 1).expect("wildcard probe");
-        ap.handle_rx_mpdu(&req[..len], 10, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&req[..len], 10, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         assert_eq!(sink.rates[0], WifiPhyRate::Rate1mL);
         assert!(!sink.wait_acks[0]);
@@ -4156,12 +4156,12 @@ mod tests {
 
         let len =
             build_probe_req(&mut req, sta, Some(b"KlipperCam-Setup-D4EC"), 2).expect("exact probe");
-        ap.handle_rx_mpdu(&req[..len], 30, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&req[..len], 30, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 2);
         assert!(!sink.wait_acks[1]);
 
         let len = build_probe_req(&mut req, sta, Some(b"WrongNetwork"), 3).expect("other probe");
-        ap.handle_rx_mpdu(&req[..len], 50, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&req[..len], 50, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 2);
     }
 
@@ -4177,7 +4177,7 @@ mod tests {
         let len = build_open_auth_req(&mut auth, AP_MAC, sta, 1).expect("auth");
         // Set non-zero Auth Algorithm (Shared Key = 1).
         auth[24..26].copy_from_slice(&1u16.to_le_bytes());
-        ap.handle_rx_mpdu(&auth[..len], 100, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&auth[..len], 100, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         assert!(sink.wait_acks[0]);
         let (seq, status) = parse_auth_resp(sink.last_frame()).expect("auth reject");
@@ -4187,7 +4187,7 @@ mod tests {
 
         // Now send valid Open Auth (alg = 0, seq = 1).
         auth[24..26].copy_from_slice(&0u16.to_le_bytes());
-        ap.handle_rx_mpdu(&auth[..len], 110, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&auth[..len], 110, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 2);
         let (seq2, status2) = parse_auth_resp(sink.last_frame()).expect("auth ok");
         assert_eq!(seq2, 2);
@@ -4215,7 +4215,7 @@ mod tests {
             10,
         )
         .expect("assoc");
-        ap.handle_rx_mpdu(&assoc[..assoc_len], 10, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&assoc[..assoc_len], 10, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 0);
         assert_eq!(ap.associated_client_count(), 0);
 
@@ -4240,7 +4240,7 @@ mod tests {
         reassoc[36..36 + ssid.len()].copy_from_slice(ssid);
         let reassoc_len = 36 + ssid.len();
         sink.clear();
-        ap.handle_rx_mpdu(&reassoc[..reassoc_len], 250, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&reassoc[..reassoc_len], 250, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         let resp = sink.last_frame();
         assert_eq!(resp[0], 0x30);
@@ -4264,7 +4264,7 @@ mod tests {
         // Deauth removes client and blocks subsequent Data.
         let mut deauth = [0u8; 32];
         let d_len = build_deauth(&mut deauth, AP_MAC, sta, 3, 9).expect("deauth");
-        ap.handle_rx_mpdu(&deauth[..d_len], 310, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&deauth[..d_len], 310, &mut sink, &mut eth_out);
         assert_eq!(ap.associated_client_count(), 0);
         assert_eq!(
             ap.handle_rx_mpdu(&mpdu[..mpdu_len], 320, &mut sink, &mut eth_out),
@@ -4454,17 +4454,17 @@ mod tests {
 
         let mut req = [0u8; 128];
         let wild_len = build_probe_req(&mut req, sta, None, 1).expect("wildcard probe");
-        ap.handle_rx_mpdu(&req[..wild_len], 110, &mut ok_sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&req[..wild_len], 110, &mut ok_sink, &mut eth_out);
 
         let mut other_req = [0u8; 128];
         let mismatch_len =
             build_probe_req(&mut other_req, sta, Some(b"Other"), 2).expect("other probe");
-        ap.handle_rx_mpdu(&other_req[..mismatch_len], 120, &mut ok_sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&other_req[..mismatch_len], 120, &mut ok_sink, &mut eth_out);
 
         let mut err_probe_sink = FailingSink {
             err: ApError::Hardware(LmacError::TxDrainFailed),
         };
-        ap.handle_rx_mpdu(&req[..wild_len], 130, &mut err_probe_sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&req[..wild_len], 130, &mut err_probe_sink, &mut eth_out);
 
         assert_eq!(
             ap.stats(),
@@ -4622,7 +4622,7 @@ mod tests {
         let sta = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
         let mut req = [0u8; 128];
         let req_len = build_probe_req(&mut req, sta, None, 1).expect("probe req");
-        ap.handle_rx_mpdu(&req[..req_len], 10, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&req[..req_len], 10, &mut sink, &mut eth_out);
         let pr = parse_beacon_or_probe_resp(sink.last_frame(), -35).expect("probe resp");
         assert!(pr.privacy);
         assert!(pr.rsn_ie.is_some());
@@ -4734,14 +4734,14 @@ mod tests {
         let mut req = [0u8; 128];
         let len = build_probe_req(&mut req, sta, None, 1).expect("probe req");
 
-        ap.handle_rx_mpdu(&req[..len], 100, &mut sink, &mut eth_out);
-        ap.handle_rx_mpdu(&req[..len], 110, &mut sink, &mut eth_out);
-        ap.handle_rx_mpdu(&req[..len], 119, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&req[..len], 100, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&req[..len], 110, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&req[..len], 119, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         assert_eq!(ap.stats().probe_req_rx, 3);
         assert_eq!(ap.stats().probe_resp_ok, 1);
 
-        ap.handle_rx_mpdu(&req[..len], 120, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&req[..len], 120, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 2);
         assert_eq!(ap.stats().probe_resp_ok, 2);
     }
@@ -4866,7 +4866,7 @@ mod tests {
         .expect("build commit");
 
         // Send SAE Commit at timestamp 1000.
-        ap.handle_rx_mpdu(&commit_frame[..c_len], 1000, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&commit_frame[..c_len], 1000, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         let mut ap_commit_a = [0u8; 200];
         let ap_commit_a_len = sink.last_frame().len();
@@ -4877,7 +4877,7 @@ mod tests {
         let assoc_len =
             build_assoc_req(&mut assoc, AP_MAC, sta1, b"WPA3-Test", &[], 2, 10).expect("assoc");
         sink.clear();
-        ap.handle_rx_mpdu(&assoc[..assoc_len], 1005, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&assoc[..assoc_len], 1005, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 0, "AssocReq before SAE Confirm must be dropped");
         assert_eq!(ap.associated_client_count(), 0);
 
@@ -4893,7 +4893,7 @@ mod tests {
             &commit1,
         )
         .expect("build commit 2");
-        ap.handle_rx_mpdu(&commit_frame[..c_len2], 1000, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&commit_frame[..c_len2], 1000, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         let ap_commit_b = sink.last_frame();
         assert_ne!(
@@ -4925,7 +4925,7 @@ mod tests {
         // Open Auth first.
         let mut auth = [0u8; 64];
         let auth_len = build_open_auth_req(&mut auth, AP_MAC, sta, 1).expect("auth");
-        ap.handle_rx_mpdu(&auth[..auth_len], 500, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&auth[..auth_len], 500, &mut sink, &mut eth_out);
 
         // Build ReassocReq containing SSID + OWE DH IE (CROSS-001).
         let peer_owe = OweState::generate(&[0x33u8; 32]).expect("peer owe");
@@ -4959,7 +4959,7 @@ mod tests {
         pos += rsn_len;
 
         sink.clear();
-        ap.handle_rx_mpdu(&reassoc[..pos], 500, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&reassoc[..pos], 500, &mut sink, &mut eth_out);
         assert_eq!(
             sink.count, 2,
             "ReassocResp + EAPOL M1 expected for OWE reassoc"
@@ -4973,10 +4973,10 @@ mod tests {
         // LOGIC-007: Re-authenticating and reassociating at the same timestamp must use a fresh TRNG OWE key.
         let mut auth2 = [0u8; 64];
         let auth_len2 = build_open_auth_req(&mut auth2, AP_MAC, sta, 3).expect("auth2");
-        ap.handle_rx_mpdu(&auth2[..auth_len2], 500, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&auth2[..auth_len2], 500, &mut sink, &mut eth_out);
         reassoc[22..24].copy_from_slice(&(4u16 << 4).to_le_bytes());
         sink.clear();
-        ap.handle_rx_mpdu(&reassoc[..pos], 500, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&reassoc[..pos], 500, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 2);
         let resp2 = &sink.frames[0][..sink.lens[0]];
         let pub2 = crate::frames_80211::parse_assoc_resp_owe_dh(resp2)
@@ -5009,7 +5009,7 @@ mod tests {
         let mut auth = [0u8; 64];
         let auth_len = build_open_auth_req(&mut auth, AP_MAC, sta, 10).expect("auth");
         sink.clear();
-        ap.handle_rx_mpdu(&auth[..auth_len], 100, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&auth[..auth_len], 100, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1, "expected encrypted SA Query Req");
         let saq_req_hdr = parse_80211_header(sink.last_frame()).expect("saq hdr");
         assert!(saq_req_hdr.is_protected);
@@ -5036,7 +5036,7 @@ mod tests {
         let enc_len =
             encrypt_protected_mgmt_ccmp(&tk, 1, &hdr, &plain_resp[24..rlen], &mut enc_resp)
                 .expect("enc saq resp");
-        ap.handle_rx_mpdu(&enc_resp[..enc_len], 120, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&enc_resp[..enc_len], 120, &mut sink, &mut eth_out);
         assert_eq!(
             ap.clients[slot_idx].as_ref().and_then(|c| c.sa_query_tx_id),
             None,
@@ -5046,7 +5046,7 @@ mod tests {
         // LOGIC-038: Unencrypted spoofed Deauth during GroupRekeySent MUST be rejected.
         let mut unenc_deauth = [0u8; 32];
         let d_len = build_deauth(&mut unenc_deauth, AP_MAC, sta, 3, 12).expect("deauth");
-        ap.handle_rx_mpdu(&unenc_deauth[..d_len], 130, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&unenc_deauth[..d_len], 130, &mut sink, &mut eth_out);
         assert!(
             ap.is_authorized(&sta),
             "Unencrypted Deauth must not evict PMF client in GroupRekeySent"
@@ -5164,7 +5164,7 @@ mod tests {
             &commit_probe,
         )
         .expect("bad token commit");
-        ap.handle_rx_mpdu(&frame[..bad_len], 100, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&frame[..bad_len], 100, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         let (alg, seq, status, _) = parse_auth_frame(sink.last_frame()).expect("anticlog resp");
         assert_eq!((alg, seq, status), (3, 1, 76));
@@ -5190,7 +5190,7 @@ mod tests {
             )
             .expect("build commit_i");
             sink.clear();
-            ap.handle_rx_mpdu(&frame[..len_i], 200 + (i as u64), &mut sink, &mut eth_out);
+            let _ = ap.handle_rx_mpdu(&frame[..len_i], 200 + (i as u64), &mut sink, &mut eth_out);
             assert_eq!(sink.count, 1);
             let (a_alg, a_seq, a_status, _) =
                 parse_auth_frame(sink.last_frame()).expect("sae commit resp");
@@ -5217,7 +5217,7 @@ mod tests {
         )
         .expect("tokenless over-threshold commit");
         sink.clear();
-        ap.handle_rx_mpdu(&frame[..over_len], 300, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&frame[..over_len], 300, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         let (c_alg, c_seq, c_status, c_body) =
             parse_auth_frame(sink.last_frame()).expect("threshold anticlog resp");
@@ -5240,7 +5240,7 @@ mod tests {
         )
         .expect("tokened retry commit");
         sink.clear();
-        ap.handle_rx_mpdu(&frame[..retry_len], 305, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&frame[..retry_len], 305, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         let (r_alg, r_seq, r_status, _) =
             parse_auth_frame(sink.last_frame()).expect("accepted commit resp");
@@ -5274,12 +5274,12 @@ mod tests {
         let mut auth_req = [0u8; 64];
         let auth_len = build_open_auth_req(&mut auth_req, AP_MAC, sta_m1, 1).expect("auth m1");
         sink.clear();
-        ap.handle_rx_mpdu(&auth_req[..auth_len], 100, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&auth_req[..auth_len], 100, &mut sink, &mut eth_out);
         let mut assoc_req = [0u8; 128];
         let assoc_len = build_assoc_req(&mut assoc_req, AP_MAC, sta_m1, b"Trans-Guard", &[], 2, 10)
             .expect("assoc m1");
         sink.clear();
-        ap.handle_rx_mpdu(&assoc_req[..assoc_len], 105, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&assoc_req[..assoc_len], 105, &mut sink, &mut eth_out);
         let m1_slot = ap.find_client_slot(&sta_m1).expect("sta_m1 slot");
         let orig_anonce = ap.clients[m1_slot].as_ref().expect("sta_m1").anonce;
         assert_eq!(
@@ -5292,7 +5292,7 @@ mod tests {
         let atk_open_len =
             build_open_auth_req(&mut auth_req, AP_MAC, attacker1, 10).expect("atk open auth");
         sink.clear();
-        ap.handle_rx_mpdu(&auth_req[..atk_open_len], 200, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&auth_req[..atk_open_len], 200, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         assert_eq!(
             parse_auth_resp(sink.last_frame()).expect("status 17 open"),
@@ -5320,7 +5320,7 @@ mod tests {
         )
         .expect("atk sae commit");
         sink.clear();
-        ap.handle_rx_mpdu(&sae_buf[..atk_sae_len], 205, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&sae_buf[..atk_sae_len], 205, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         let (s_alg, s_seq, s_status, _) =
             parse_auth_frame(sink.last_frame()).expect("status 17 sae");
@@ -5338,7 +5338,7 @@ mod tests {
         let spoof_open_auth =
             build_open_auth_req(&mut auth_req, AP_MAC, victim_auth, 20).expect("spoof open");
         sink.clear();
-        ap.handle_rx_mpdu(&auth_req[..spoof_open_auth], 210, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&auth_req[..spoof_open_auth], 210, &mut sink, &mut eth_out);
         assert!(ap.is_authorized(&victim_auth));
         let v_slot = ap.find_client_slot(&victim_auth).expect("victim slot");
         assert_eq!(
@@ -5350,7 +5350,7 @@ mod tests {
         let spoof_open_m1 =
             build_open_auth_req(&mut auth_req, AP_MAC, sta_m1, 21).expect("spoof open m1");
         sink.clear();
-        ap.handle_rx_mpdu(&auth_req[..spoof_open_m1], 215, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&auth_req[..spoof_open_m1], 215, &mut sink, &mut eth_out);
         assert_eq!(
             ap.clients[m1_slot].as_ref().map(|c| (c.state, c.anonce)),
             Some((ApClientState::FourWayM1Sent, orig_anonce))
@@ -5381,7 +5381,7 @@ mod tests {
         )
         .expect("spoof sae commit");
         sink.clear();
-        ap.handle_rx_mpdu(&sae_buf[..spoof_sae_len], 220, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&sae_buf[..spoof_sae_len], 220, &mut sink, &mut eth_out);
         assert!(ap.is_authorized(&victim_auth));
         assert_eq!(
             ap.clients[v_slot].as_ref().and_then(|c| c.hw_key_slot),
@@ -5406,7 +5406,7 @@ mod tests {
         )
         .expect("bogus confirm");
         sink.clear();
-        ap.handle_rx_mpdu(&conf_buf[..conf_len], 225, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&conf_buf[..conf_len], 225, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 0);
         assert!(ap.is_authorized(&victim_auth));
 
@@ -5428,7 +5428,7 @@ mod tests {
         )
         .expect("spoof m1 sae");
         sink.clear();
-        ap.handle_rx_mpdu(&sae_buf[..spoof_m1_sae_len], 230, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&sae_buf[..spoof_m1_sae_len], 230, &mut sink, &mut eth_out);
         assert_eq!(
             ap.clients[m1_slot].as_ref().map(|c| (c.state, c.anonce)),
             Some((ApClientState::FourWayM1Sent, orig_anonce))
@@ -5441,7 +5441,7 @@ mod tests {
         let downgrade_len =
             build_open_auth_req(&mut auth_req, AP_MAC, victim_auth, 25).expect("downgrade open");
         sink.clear();
-        ap.handle_rx_mpdu(&auth_req[..downgrade_len], 235, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&auth_req[..downgrade_len], 235, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 0);
         assert!(ap.is_authorized(&victim_auth));
     }
@@ -5465,7 +5465,7 @@ mod tests {
         let len =
             build_sae_commit_frame(&mut sae_buf, AP_MAC, sta_mac, AP_MAC, 1, 77, None, &commit)
                 .expect("build sae commit");
-        ap.handle_rx_mpdu(&sae_buf[..len], 100, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&sae_buf[..len], 100, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 0);
         assert!(ap.find_client_slot(&sta_mac).is_none());
     }
@@ -5481,7 +5481,7 @@ mod tests {
         let sta_mac = [0x02, 0x88, 0x00, 0x00, 0x00, 0x01];
 
         let pwe = derive_pwe_hp(&AP_MAC, &sta_mac, b"correcthorsebatterystaple").expect("hp pwe");
-        let mut legit_sae = SaeState::new(pwe.clone());
+        let mut legit_sae = SaeState::new(pwe);
         let legit_commit = legit_sae
             .build_commit(&[0x11u8; 32], &[0x22u8; 32])
             .expect("legit commit");
@@ -5497,7 +5497,7 @@ mod tests {
             &legit_commit,
         )
         .expect("build legit commit");
-        ap.handle_rx_mpdu(&sae_buf[..legit_len], 100, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&sae_buf[..legit_len], 100, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         let ap_resp = &sink.frames[0][..sink.lens[0]];
         let ap_commit = SaeCommit {
@@ -5531,7 +5531,7 @@ mod tests {
         )
         .expect("build spoof commit");
         sink.clear();
-        ap.handle_rx_mpdu(&sae_buf[..spoof_len], 110, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&sae_buf[..spoof_len], 110, &mut sink, &mut eth_out);
         assert_eq!(
             ap.clients[slot].as_ref().map(|c| c.state),
             Some(ApClientState::SaeCommitSent)
@@ -5546,7 +5546,7 @@ mod tests {
             build_sae_confirm_frame(&mut conf_buf, AP_MAC, sta_mac, AP_MAC, 3, &legit_confirm)
                 .expect("build legit confirm");
         sink.clear();
-        ap.handle_rx_mpdu(&conf_buf[..conf_len], 120, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&conf_buf[..conf_len], 120, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         assert_eq!(
             ap.clients[slot].as_ref().map(|c| c.state),
@@ -5882,7 +5882,7 @@ mod tests {
         // must not reset the already-authorized Open client.
         let mut auth = [0u8; 64];
         let len = build_open_auth_req(&mut auth, AP_MAC, sta, 20).expect("auth");
-        ap.handle_rx_mpdu(&auth[..len], 200, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&auth[..len], 200, &mut sink, &mut eth_out);
 
         assert_eq!(sink.count, 1);
         let (seq, status) = parse_auth_resp(sink.last_frame()).expect("auth resp");
@@ -5904,7 +5904,7 @@ mod tests {
 
         let mut auth = [0u8; 64];
         let auth_len = build_open_auth_req(&mut auth, AP_MAC, sta_owe, 1).expect("auth");
-        owe_ap.handle_rx_mpdu(&auth[..auth_len], 100, &mut sink, &mut eth_out);
+        let _ = owe_ap.handle_rx_mpdu(&auth[..auth_len], 100, &mut sink, &mut eth_out);
 
         let peer_owe = OweState::generate(&[0x44u8; 32]).expect("peer owe");
         let mut owe_dh_ie = [0u8; 40];
@@ -5923,7 +5923,7 @@ mod tests {
         )
         .expect("assoc without rsn");
         sink.clear();
-        owe_ap.handle_rx_mpdu(&assoc[..assoc_len], 110, &mut sink, &mut eth_out);
+        let _ = owe_ap.handle_rx_mpdu(&assoc[..assoc_len], 110, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 0, "OWE AssocReq without RSN IE must be rejected");
         assert_eq!(owe_ap.associated_client_count(), 0);
 
@@ -5933,12 +5933,12 @@ mod tests {
         let mut psk_ap = ApMacCore::new(psk_cfg).expect("psk ap");
         let sta_psk = [0x02, 0x77, 0x88, 0x99, 0xAA, 0x12];
         let auth_len = build_open_auth_req(&mut auth, AP_MAC, sta_psk, 1).expect("auth");
-        psk_ap.handle_rx_mpdu(&auth[..auth_len], 100, &mut sink, &mut eth_out);
+        let _ = psk_ap.handle_rx_mpdu(&auth[..auth_len], 100, &mut sink, &mut eth_out);
 
         let assoc_len =
             build_assoc_req(&mut assoc, AP_MAC, sta_psk, b"PSK-PMF", &[], 2, 10).expect("assoc");
         sink.clear();
-        psk_ap.handle_rx_mpdu(&assoc[..assoc_len], 110, &mut sink, &mut eth_out);
+        let _ = psk_ap.handle_rx_mpdu(&assoc[..assoc_len], 110, &mut sink, &mut eth_out);
         assert_eq!(
             sink.count, 0,
             "WPA2-PSK PMF-required AssocReq without RSN IE must be rejected"
@@ -5968,7 +5968,7 @@ mod tests {
         )
         .expect("assoc with rsn");
         sink.clear();
-        psk_ap.handle_rx_mpdu(&assoc[..assoc_len_ok], 120, &mut sink, &mut eth_out);
+        let _ = psk_ap.handle_rx_mpdu(&assoc[..assoc_len_ok], 120, &mut sink, &mut eth_out);
         assert_eq!(
             sink.count, 2,
             "WPA2-PSK PMF-required AssocReq with valid RSN IE must succeed"
@@ -6058,7 +6058,7 @@ mod tests {
             )
             .expect("build sae commit");
             sink.clear();
-            ap.handle_rx_mpdu(&frame[..len], 100 + idx as u64, &mut sink, &mut eth_out);
+            let _ = ap.handle_rx_mpdu(&frame[..len], 100 + idx as u64, &mut sink, &mut eth_out);
             assert_eq!(
                 sink.count, 0,
                 "LOGIC-166: invalid source MAC {bad_src:02x?} must not trigger SAE anti-clogging response"
@@ -6078,7 +6078,7 @@ mod tests {
         )
         .expect("build valid sae commit");
         sink.clear();
-        ap.handle_rx_mpdu(&frame[..valid_len], 200, &mut sink, &mut eth_out);
+        let _ = ap.handle_rx_mpdu(&frame[..valid_len], 200, &mut sink, &mut eth_out);
         assert_eq!(sink.count, 1);
         let (alg, seq, status, _) = parse_auth_frame(sink.last_frame()).expect("anticlog resp");
         assert_eq!((alg, seq, status), (3, 1, 76));

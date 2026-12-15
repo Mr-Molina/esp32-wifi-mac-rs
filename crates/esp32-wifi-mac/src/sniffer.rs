@@ -247,14 +247,14 @@ mod tests {
     static VENDOR_IE_LAST_TAG: AtomicUsize = AtomicUsize::new(0);
 
     fn test_sniffer_cb(mpdu: &[u8], _ctrl: &WifiRxCtrl) {
-        SNIFFER_RX_COUNT.fetch_add(1, Ordering::SeqCst);
+        let _ = SNIFFER_RX_COUNT.fetch_add(1, Ordering::SeqCst);
         if let Some(&fc0) = mpdu.first() {
             SNIFFER_LAST_FC0.store(usize::from(fc0), Ordering::SeqCst);
         }
     }
 
     fn test_vendor_ie_cb(_frame_type: VendorIeFrameMask, ie_bytes: &[u8], _rssi: i8) {
-        VENDOR_IE_HITS.fetch_add(1, Ordering::SeqCst);
+        let _ = VENDOR_IE_HITS.fetch_add(1, Ordering::SeqCst);
         if ie_bytes.len() >= 6 {
             VENDOR_IE_LAST_TAG.store(usize::from(ie_bytes[5]), Ordering::SeqCst);
         }
@@ -273,7 +273,7 @@ mod tests {
         bus.auto_tx_done = true;
         bus.set_reg(regs::MAC_CTRL_REG_3C04, 0xFF);
         let mut ctrl = core::pin::pin!(WifiController::new(bus));
-        ctrl.as_mut()
+        let _ = ctrl.as_mut()
             .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
             .expect("init_pinned");
         // SAFETY: `ctrl` is pinned for the remainder of this test and never moved.
@@ -328,7 +328,7 @@ mod tests {
         bus.auto_tx_done = true;
         bus.set_reg(regs::MAC_CTRL_REG_3C04, 0xFF);
         let mut ctrl = core::pin::pin!(WifiController::new(bus));
-        ctrl.as_mut()
+        let _ = ctrl.as_mut()
             .init_pinned(Some([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE]))
             .expect("init_pinned");
         // SAFETY: `ctrl` is pinned for the remainder of this test and never moved.
@@ -378,7 +378,7 @@ mod tests {
         bus.auto_tx_done = true;
         bus.set_reg(regs::MAC_CTRL_REG_3C04, 0xFF);
         let mut ctrl = core::pin::pin!(WifiController::new(bus));
-        ctrl.as_mut()
+        let _ = ctrl.as_mut()
             .init_pinned(Some([0x02, 0x10, 0x20, 0x30, 0x40, 0x50]))
             .expect("init_pinned");
         // SAFETY: `ctrl` is pinned for the remainder of this test and never moved.
