@@ -4621,14 +4621,14 @@ mod tests {
         // 2. Invalid config when no AP is active must not mutate PHY channel.
         let invalid_cfg = crate::ap_fsm::ApConfig::new(ap_mac_2, b"", 11);
         let err = ctrl_ref
-            .enter_ap_mode(invalid_cfg)
+            .enter_ap_mode(invalid_cfg.clone())
             .expect_err("empty SSID must fail");
         assert!(matches!(err, DriverError::Ap(_)));
         assert_eq!(crate::phy_bridge::host_mock_snapshot().channel, 1);
         assert!(!ctrl_ref.tx.get_mut().ap_active);
 
         let err = ctrl_ref
-            .enter_ap_sta_mode(invalid_cfg, 10)
+            .enter_ap_sta_mode(invalid_cfg.clone(), 10)
             .expect_err("empty SSID must fail in AP+STA");
         assert!(matches!(err, DriverError::Ap(_)));
         assert_eq!(crate::phy_bridge::host_mock_snapshot().channel, 1);
@@ -4647,7 +4647,7 @@ mod tests {
 
         // 4. Invalid config while AP is active must not change PHY channel or tear down active AP.
         let err = ctrl_ref
-            .enter_ap_mode(invalid_cfg)
+            .enter_ap_mode(invalid_cfg.clone())
             .expect_err("empty SSID must fail");
         assert!(matches!(err, DriverError::Ap(_)));
         assert_eq!(crate::phy_bridge::host_mock_snapshot().channel, 6);

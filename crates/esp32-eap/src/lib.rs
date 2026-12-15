@@ -547,6 +547,15 @@ impl EapClient {
         })
     }
 
+    /// Return the 48-byte Pairwise Master Key (`&MSK[..48]`) for Suite-B-192 `WpaStaStateMachine::set_pmk_48`.
+    pub fn pmk_48(&self) -> Option<[u8; 48]> {
+        self.msk().map(|m| {
+            let mut pmk = [0u8; 48];
+            pmk.copy_from_slice(&m[..48]);
+            pmk
+        })
+    }
+
     pub fn is_succeeded(&self) -> bool {
         self.succeeded
     }
@@ -940,5 +949,27 @@ mod tests {
         assert!(!supplicant.is_failed());
         assert_eq!(supplicant.session_counter, 3);
         assert_ne!(first_msk, second_msk);
+    }
+
+    #[test]
+    fn suite_b_192_pmk_48_returns_48_bytes_from_msk() {
+        let mut cfg = EapClientConfig::new(test_seed(0x55));
+        cfg.method = EapMethod::Peap;
+        cfg.suite_b_192 = true;
+        cfg.identity = b"alice";
+        cfg.username = b"alice";
+        cfg.password = b"s3cr3tPass!";
+        cfg.disable_time_check = true;
+        cfg.danger_skip_ca_verification = true;
+
+        let mut supplicant = EapClient::new(&cfg);
+        assert!(supplicant.pmk_48().is_none());
+
+        let msk = run_peap_handshake(&mut supplicant);
+        let pmk48 = supplicant.pmk_48().expect("48-byte Suite-B-192 PMK");
+        assert_eq!(pmk48, msk[..48]);
+
+        supplicant.reset();
+        assert!(supplicant.pmk_48().is_none());
     }
 }

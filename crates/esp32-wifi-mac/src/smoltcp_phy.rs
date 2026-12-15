@@ -2671,7 +2671,7 @@ mod tests {
         let driver = unsafe { driver_pin.as_mut().get_unchecked_mut() };
 
         // Must fail before init.
-        assert_eq!(driver.enter_ap_mode(cfg), Err(DriverError::NotInitialized));
+        assert_eq!(driver.enter_ap_mode(cfg.clone()), Err(DriverError::NotInitialized));
 
         driver_pin
             .as_mut()
@@ -5412,7 +5412,7 @@ mod tests {
 
         // Configure AP mode and associate a client so open Data frames decapsulate cleanly.
         let cfg = ApConfig::for_setup_mac(bssid, 6);
-        drv.enter_ap_mode(cfg).expect("enter_ap_mode");
+        drv.enter_ap_mode(cfg.clone()).expect("enter_ap_mode");
         let client_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x55];
         {
             let (lmac, tx_slot, ap) = drv.controller.tx_mut().ap_sink_and_core();

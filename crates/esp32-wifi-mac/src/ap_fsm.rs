@@ -217,7 +217,7 @@ pub enum ApBandwidth {
 }
 
 /// Configuration parameters for a SoftAP instance.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ApConfig {
     /// MAC address / BSSID of the SoftAP interface.
     pub ap_mac: [u8; 6],
@@ -339,6 +339,12 @@ impl ApConfig {
         zeroize_bytes(&mut self.passphrase);
         self.passphrase[..copy_len].copy_from_slice(&passphrase[..copy_len]);
         self.passphrase_len = passphrase.len();
+    }
+}
+
+impl Drop for ApConfig {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.passphrase);
     }
 }
 
@@ -4050,17 +4056,17 @@ mod tests {
         let cfg = ApConfig::for_setup_mac(AP_MAC, 1);
         assert_eq!(cfg.ssid_bytes(), b"KlipperCam-Setup-D4EC");
         assert_eq!(cfg.channel, 1);
-        assert!(ApMacCore::new(cfg).is_ok());
+        assert!(ApMacCore::new(cfg.clone()).is_ok());
 
-        let mut bad_ch = cfg;
+        let mut bad_ch = cfg.clone();
         bad_ch.channel = 0;
-        assert_eq!(ApMacCore::new(bad_ch).err(), Some(ApError::InvalidConfig));
+        assert_eq!(ApMacCore::new(bad_ch.clone()).err(), Some(ApError::InvalidConfig));
         bad_ch.channel = 12;
         assert_eq!(ApMacCore::new(bad_ch).err(), Some(ApError::InvalidConfig));
 
         let mut bad_ssid = cfg;
         bad_ssid.ssid_len = 0;
-        assert_eq!(ApMacCore::new(bad_ssid).err(), Some(ApError::InvalidConfig));
+        assert_eq!(ApMacCore::new(bad_ssid.clone()).err(), Some(ApError::InvalidConfig));
         bad_ssid.ssid_len = 33;
         assert_eq!(ApMacCore::new(bad_ssid).err(), Some(ApError::InvalidConfig));
     }

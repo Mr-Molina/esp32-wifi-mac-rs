@@ -77,16 +77,20 @@ use core::fmt;
 use esp32_eap::{EapClient, EapClientConfig};
 use esp32_wpa2::crypto::hash::ct_eq;
 use esp32_wpa2::ft::FtKeyContext;
+use esp32_wpa2::gcmp::{gcmp_decrypt_mpdu, gcmp_encrypt_mpdu, GCMP_HDR_LEN, GCMP_MIC_LEN};
 use esp32_wpa2::handshake::HandshakeError;
 use esp32_wpa2::handshake::InstalledCipherKey;
 use esp32_wpa2::handshake::RxEapolAction;
 use esp32_wpa2::handshake::TxDoneAction;
 use esp32_wpa2::handshake::WpaStaStateMachine;
 use esp32_wpa2::handshake::WIFI_WPA_ALG_CCMP;
+use esp32_wpa2::handshake::WIFI_WPA_ALG_GCMP_256;
 use esp32_wpa2::ie::build_owe_dh_ie;
 use esp32_wpa2::ie::parse_rsn_ie;
 use esp32_wpa2::ie::WPA_CIPHER_AES_128_CMAC;
+use esp32_wpa2::ie::WPA_CIPHER_AES_GMAC_256;
 use esp32_wpa2::ie::WPA_CIPHER_CCMP;
+use esp32_wpa2::ie::WPA_CIPHER_GCMP_256;
 use esp32_wpa2::ie::WPA_KEY_MGMT_FT_PSK;
 use esp32_wpa2::ie::WPA_KEY_MGMT_FT_SAE;
 use esp32_wpa2::ie::WPA_KEY_MGMT_IEEE8021X;
@@ -249,22 +253,21 @@ impl StaAuthThreshold {
     #[must_use]
     pub const fn allows_rsn(self, akm_mask: u32, pairwise_mask: u32) -> bool {
         let has_ccmp = (pairwise_mask & WPA_CIPHER_CCMP) != 0;
+        let has_gcmp_256 = (pairwise_mask & WPA_CIPHER_GCMP_256) != 0;
         let has_psk =
             (akm_mask & (WPA_KEY_MGMT_PSK | WPA_KEY_MGMT_FT_PSK | WPA_KEY_MGMT_PSK_SHA256)) != 0;
         let has_sae = (akm_mask & (WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_FT_SAE)) != 0;
         let has_owe = (akm_mask & WPA_KEY_MGMT_OWE) != 0;
-        let has_eap = (akm_mask
-            & (WPA_KEY_MGMT_IEEE8021X
-                | WPA_KEY_MGMT_IEEE8021X_SHA256
-                | WPA_KEY_MGMT_IEEE8021X_SUITE_B_192))
-            != 0;
+        let has_suite_b = (akm_mask & WPA_KEY_MGMT_IEEE8021X_SUITE_B_192) != 0;
+        let has_eap =
+            (akm_mask & (WPA_KEY_MGMT_IEEE8021X | WPA_KEY_MGMT_IEEE8021X_SHA256)) != 0;
         match self {
             Self::Open => has_ccmp && (has_psk || has_sae || has_owe),
             Self::Wep | Self::WpaTkip => has_ccmp && (has_psk || has_sae),
             Self::Wpa2Psk | Self::Wpa2Wpa3 => has_ccmp && (has_psk || has_sae),
             Self::Wpa3Sae => has_ccmp && has_sae,
             Self::Owe => has_ccmp && has_owe,
-            Self::Enterprise => has_ccmp && has_eap,
+            Self::Enterprise => (has_ccmp && has_eap) || (has_gcmp_256 && has_suite_b),
         }
     }
 }
@@ -665,6 +668,7 @@ pub struct StaMacCore {
     assoc_ie: [u8; 128],
     assoc_ie_len: usize,
     ptk: Option<InstalledCipherKey>,
+    ptk_gcmp256: Option<[u8; 32]>,
     ptk_tx_pn: u64,
     unicast_rx_pn_qos: [u64; 16],
     unicast_rx_replay_qos: [CcmpReplayWindow64; 16],
@@ -672,6 +676,7 @@ pub struct StaMacCore {
     rx_ba: RxBaSession<STA_BA_WIN>,
     tx_ba: TxBaSession<STA_BA_WIN>,
     gtk: [Option<InstalledCipherKey>; 4],
+    gtk_gcmp256: [Option<[u8; 32]>; 4],
     gtk_rx_pn: [u64; 4],
     active_gtk_id: Option<u8>,
     tx_buf: [u8; 1600],
@@ -784,6 +789,7 @@ impl StaMacCore {
                 assoc_ie: _,
                 assoc_ie_len: _,
                 ptk: _,
+                ptk_gcmp256: _,
                 ptk_tx_pn: _,
                 unicast_rx_pn_qos: _,
                 unicast_rx_replay_qos: _,
@@ -791,6 +797,7 @@ impl StaMacCore {
                 rx_ba: _,
                 tx_ba: _,
                 gtk: _,
+                gtk_gcmp256: _,
                 gtk_rx_pn: _,
                 active_gtk_id: _,
                 tx_buf: _,
@@ -903,6 +910,7 @@ impl StaMacCore {
             core::ptr::addr_of_mut!((*ptr).assoc_ie).write([0u8; 128]);
             core::ptr::addr_of_mut!((*ptr).assoc_ie_len).write(0);
             core::ptr::addr_of_mut!((*ptr).ptk).write(None);
+            core::ptr::addr_of_mut!((*ptr).ptk_gcmp256).write(None);
             core::ptr::addr_of_mut!((*ptr).ptk_tx_pn).write(0);
             core::ptr::addr_of_mut!((*ptr).unicast_rx_pn_qos).write([0u64; 16]);
             core::ptr::addr_of_mut!((*ptr).unicast_rx_replay_qos)
@@ -911,6 +919,7 @@ impl StaMacCore {
             core::ptr::addr_of_mut!((*ptr).rx_ba).write(RxBaSession::new());
             TxBaSession::init_in_place(core::ptr::addr_of_mut!((*ptr).tx_ba));
             core::ptr::addr_of_mut!((*ptr).gtk).write([const { None }; 4]);
+            core::ptr::addr_of_mut!((*ptr).gtk_gcmp256).write([const { None }; 4]);
             core::ptr::addr_of_mut!((*ptr).gtk_rx_pn).write([0u64; 4]);
             core::ptr::addr_of_mut!((*ptr).active_gtk_id).write(None);
             core::ptr::addr_of_mut!((*ptr).tx_buf)
@@ -1015,6 +1024,7 @@ impl StaMacCore {
             assoc_ie: [0u8; 128],
             assoc_ie_len: 0,
             ptk: None,
+            ptk_gcmp256: None,
             ptk_tx_pn: 0,
             unicast_rx_pn_qos: [0u64; 16],
             unicast_rx_replay_qos: [CcmpReplayWindow64::new(); 16],
@@ -1022,6 +1032,7 @@ impl StaMacCore {
             rx_ba: RxBaSession::new(),
             tx_ba: TxBaSession::new(),
             gtk: [const { None }; 4],
+            gtk_gcmp256: [const { None }; 4],
             gtk_rx_pn: [0u64; 4],
             active_gtk_id: None,
             tx_buf: [0u8; 1600],
@@ -2123,7 +2134,7 @@ impl StaMacCore {
             let seq = self.next_tid_seq(tid);
             return Ok((bssid, pn, seq));
         }
-        if self.ptk.is_none() {
+        if !self.has_ptk() {
             return Err(StaError::NotConnected);
         }
         let pn = self.allocate_ptk_tx_pn(now_ms, sink)?;
@@ -2216,6 +2227,57 @@ impl StaMacCore {
         }
     }
 
+    fn has_ptk(&self) -> bool {
+        self.ptk.is_some() || self.ptk_gcmp256.is_some()
+    }
+
+    fn clear_gcmp256_keys(&mut self) {
+        if let Some(ref mut tk) = self.ptk_gcmp256 {
+            volatile_zeroize(tk);
+        }
+        self.ptk_gcmp256 = None;
+        for slot in &mut self.gtk_gcmp256 {
+            if let Some(ref mut gtk) = slot {
+                volatile_zeroize(gtk);
+            }
+            *slot = None;
+        }
+    }
+
+    fn encode_gcmp256_eth_mpdu_into(
+        tk: &[u8; 32],
+        sta_mac: &[u8; 6],
+        (bssid, pn, seq): ([u8; 6], u64, u16),
+        tid: u8,
+        eth_frame: &[u8],
+        out_mpdu: &mut [u8],
+    ) -> Result<usize, StaError> {
+        let mut plain_mpdu = [0u8; 1600];
+        let plain_len =
+            eth_to_80211_data_tid(&mut plain_mpdu, eth_frame, bssid, seq, tid, None)?;
+        let is_qos = ((plain_mpdu[0] >> 4) & 0x0F) == 0x08;
+        let hdr_len = if is_qos { 26 } else { 24 };
+        if plain_len < hdr_len + 8 {
+            let zlen = plain_len.min(plain_mpdu.len());
+            volatile_zeroize(&mut plain_mpdu[..zlen]);
+            return Err(StaError::Frame(FrameError::MalformedHeader));
+        }
+        let mut hdr = [0u8; 26];
+        hdr[..hdr_len].copy_from_slice(&plain_mpdu[..hdr_len]);
+        let _ = sta_mac;
+        let res = gcmp_encrypt_mpdu(
+            tk,
+            0,
+            pn,
+            &hdr[..hdr_len],
+            &plain_mpdu[hdr_len..plain_len],
+            out_mpdu,
+        )
+        .map_err(|_| StaError::BufferTooSmall);
+        volatile_zeroize(&mut plain_mpdu[..plain_len]);
+        res
+    }
+
     pub(crate) fn encode_staged_eth_mpdu(
         &self,
         eth_len: usize,
@@ -2231,11 +2293,21 @@ impl StaMacCore {
             let tid = classify_eth_wmm_tid(eth_frame);
             return Self::encode_wapi_eth_mpdu_into(usk, (bssid, pn, seq), tid, eth_frame, out_mpdu);
         }
-        if self.active_key_mgmt != WPA_KEY_MGMT_NONE && self.ptk.is_none() {
+        if self.active_key_mgmt != WPA_KEY_MGMT_NONE && !self.has_ptk() {
             return Err(StaError::NotConnected);
         }
         let eth_frame = self.tx_buf.get(..eth_len).ok_or(StaError::BufferTooSmall)?;
         let tid = classify_eth_wmm_tid(eth_frame);
+        if let Some(ref tk) = self.ptk_gcmp256 {
+            return Self::encode_gcmp256_eth_mpdu_into(
+                tk,
+                &self.sta_mac,
+                (bssid, pn, seq),
+                tid,
+                eth_frame,
+                out_mpdu,
+            );
+        }
         Self::encode_eth_mpdu_into(
             self.use_hw_ccmp_tx,
             self.ptk.as_ref(),
@@ -2295,15 +2367,26 @@ impl StaMacCore {
                 )?
             }
             #[cfg(not(feature = "wapi"))]
-            Self::encode_eth_mpdu_into(
-                self.use_hw_ccmp_tx,
-                self.ptk.as_ref(),
-                &self.sta_mac,
-                (bssid, pn, seq),
-                tid,
-                eth_frame,
-                &mut self.tx_buf,
-            )?
+            if let Some(ref tk) = self.ptk_gcmp256 {
+                Self::encode_gcmp256_eth_mpdu_into(
+                    tk,
+                    &self.sta_mac,
+                    (bssid, pn, seq),
+                    tid,
+                    eth_frame,
+                    &mut self.tx_buf,
+                )?
+            } else {
+                Self::encode_eth_mpdu_into(
+                    self.use_hw_ccmp_tx,
+                    self.ptk.as_ref(),
+                    &self.sta_mac,
+                    (bssid, pn, seq),
+                    tid,
+                    eth_frame,
+                    &mut self.tx_buf,
+                )?
+            }
         };
         let supported_mask = self.selected_supported_rates_mask();
         let mut rate = self.rate_ctrl.current_data_rate_clamped(supported_mask);
@@ -2507,10 +2590,11 @@ impl StaMacCore {
         };
         let selected_akm = if eap_enabled
             && (ap_akms & WPA_KEY_MGMT_IEEE8021X_SUITE_B_192) != 0
+            && rsn_data.is_some_and(|d| (d.pairwise_cipher & WPA_CIPHER_GCMP_256) != 0)
             && self
                 .config
                 .auth_threshold
-                .allows_rsn(WPA_KEY_MGMT_IEEE8021X_SUITE_B_192, WPA_CIPHER_CCMP)
+                .allows_rsn(WPA_KEY_MGMT_IEEE8021X_SUITE_B_192, WPA_CIPHER_GCMP_256)
         {
             WPA_KEY_MGMT_IEEE8021X_SUITE_B_192
         } else if eap_enabled
@@ -2722,13 +2806,18 @@ impl StaMacCore {
                     eap.reset();
                 }
             }
+            let pairwise_cipher = if selected_akm == WPA_KEY_MGMT_IEEE8021X_SUITE_B_192 {
+                WPA_CIPHER_GCMP_256
+            } else {
+                WPA_CIPHER_CCMP
+            };
             let connect_res = self.wpa.start_connect_with_pmk(
                 self.sta_mac,
                 candidate.bssid,
                 None,
                 &candidate.ap_ie[..candidate.ap_ie_len],
                 candidate.proto,
-                WPA_CIPHER_CCMP,
+                pairwise_cipher,
                 candidate.group_cipher,
                 selected_akm,
                 mgmt_group_supp,
@@ -3878,6 +3967,9 @@ impl StaMacCore {
         // rekey overlap); `rx_80211_data_to_eth` re-verifies the key_id
         // returned by `ccmp_decrypt_mpdu` after MIC authentication.
         let is_group = (parsed.addr1[0] & 0x01) != 0;
+        if parsed.is_protected && self.ptk_gcmp256.is_some() && !hw_ccmp_decrypted {
+            return self.handle_rx_gcmp256_data_frame(raw_mpdu, bssid, now_ms, sink);
+        }
         let gtk_arg = if parsed.is_protected && is_group {
             if parsed.payload.len() < 8 {
                 return Err(StaError::Frame(FrameError::MalformedHeader));
@@ -3895,6 +3987,7 @@ impl StaMacCore {
             }
         };
 
+        let has_ptk = self.has_ptk();
         let ctx = RxDataContextWithKeys {
             ptk: self.ptk.as_ref().map(|k| k.expanded()),
             gtk: gtk_arg,
@@ -3969,7 +4062,7 @@ impl StaMacCore {
                 // unless Connected with active PTK and verified CCMP.
                 if self.state != StaState::Connected
                     || (self.active_key_mgmt != WPA_KEY_MGMT_NONE
-                        && (!parsed.is_protected || ccmp.is_none() || self.ptk.is_none()))
+                        && (!parsed.is_protected || ccmp.is_none() || !has_ptk))
                 {
                     return Err(StaError::Frame(FrameError::UnencryptedPayloadRejected));
                 }
@@ -4361,7 +4454,7 @@ impl StaMacCore {
             #[cfg(feature = "wps-dpp")]
             {
                 self.wps_enrollee.is_some()
-                    && self.ptk.is_none()
+                    && !self.has_ptk()
                     && self.active_key_mgmt == WPA_KEY_MGMT_NONE
             }
             #[cfg(not(feature = "wps-dpp"))]
@@ -4370,7 +4463,7 @@ impl StaMacCore {
             }
         };
         if !wps_unencrypted_ok
-            && (self.state == StaState::Connected || self.ptk.is_some())
+            && (self.state == StaState::Connected || self.has_ptk())
             && (!parsed.is_protected || ccmp.is_none())
         {
             if from_scratch {
@@ -4408,10 +4501,17 @@ impl StaMacCore {
                     };
                     if eap.is_succeeded() {
                         if let Some(msk) = eap.msk() {
-                            let mut pmk = [0u8; 32];
-                            pmk.copy_from_slice(&msk[..32]);
-                            self.wpa.set_pmk(&pmk);
-                            volatile_zeroize(&mut pmk);
+                            if self.active_key_mgmt == WPA_KEY_MGMT_IEEE8021X_SUITE_B_192 {
+                                let mut pmk48 = [0u8; 48];
+                                pmk48.copy_from_slice(&msk[..48]);
+                                self.wpa.set_pmk_48(&pmk48);
+                                volatile_zeroize(&mut pmk48);
+                            } else {
+                                let mut pmk = [0u8; 32];
+                                pmk.copy_from_slice(&msk[..32]);
+                                self.wpa.set_pmk(&pmk);
+                                volatile_zeroize(&mut pmk);
+                            }
                             self.eap_authenticated = true;
                         }
                     }
@@ -4592,28 +4692,50 @@ impl StaMacCore {
                 }
 
                 let seq = self.next_seq();
-                let tx_pn = if self.ptk.is_some() {
+                let tx_pn = if self.has_ptk() {
                     Some(self.allocate_ptk_tx_pn(now_ms, sink)?)
                 } else {
                     None
                 };
-                let tx_key = match (&self.ptk, tx_pn) {
-                    (Some(ref tk), Some(pn)) => Some((tk.expanded(), 0u8, pn)),
-                    _ => None,
+                let mpdu_len = if let (Some(ref tk), Some(pn)) = (&self.ptk_gcmp256, tx_pn) {
+                    let mut eth_scratch = [0u8; 400];
+                    let eth_len = 14 + txf.len;
+                    if eth_len > eth_scratch.len() {
+                        return Err(StaError::BufferTooSmall);
+                    }
+                    eth_scratch[..6].copy_from_slice(&bssid);
+                    eth_scratch[6..12].copy_from_slice(&self.sta_mac);
+                    eth_scratch[12..14].copy_from_slice(&[0x88, 0x8E]);
+                    eth_scratch[14..eth_len].copy_from_slice(&txf.data[..txf.len]);
+                    let res = Self::encode_gcmp256_eth_mpdu_into(
+                        tk,
+                        &self.sta_mac,
+                        (bssid, pn, seq),
+                        0,
+                        &eth_scratch[..eth_len],
+                        &mut self.tx_buf,
+                    );
+                    volatile_zeroize(&mut eth_scratch[..eth_len]);
+                    res?
+                } else {
+                    let tx_key = match (&self.ptk, tx_pn) {
+                        (Some(ref tk), Some(pn)) => Some((tk.expanded(), 0u8, pn)),
+                        _ => None,
+                    };
+                    eth_parts_to_80211_data_tid_with_key(
+                        &mut self.tx_buf,
+                        EthTxHeader {
+                            da: bssid,
+                            sa: self.sta_mac,
+                            ethertype: [0x88, 0x8E],
+                        },
+                        &txf.data[..txf.len],
+                        bssid,
+                        seq,
+                        0,
+                        tx_key,
+                    )?
                 };
-                let mpdu_len = eth_parts_to_80211_data_tid_with_key(
-                    &mut self.tx_buf,
-                    EthTxHeader {
-                        da: bssid,
-                        sa: self.sta_mac,
-                        ethertype: [0x88, 0x8E],
-                    },
-                    &txf.data[..txf.len],
-                    bssid,
-                    seq,
-                    0,
-                    tx_key,
-                )?;
                 let send_res = sink.send_mpdu(
                     &self.tx_buf[..mpdu_len],
                     self.rate_ctrl.mgmt_rate(),
@@ -4655,14 +4777,16 @@ impl StaMacCore {
                 // Reject unsupported key algorithms instead of silently
                 // skipping installation and entering an unkeyed Connected state.
                 if install.install_ptk
-                    && (install.ptk_alg != WIFI_WPA_ALG_CCMP || install.ptk_key_len < 16)
+                    && !((install.ptk_alg == WIFI_WPA_ALG_CCMP && install.ptk_key_len >= 16)
+                        || (install.ptk_alg == WIFI_WPA_ALG_GCMP_256 && install.ptk_key_len == 32))
                 {
                     // Secondary disconnect cleanup failure must not mask the primary handshake error.
                     let _ = self.handle_disconnection(now_ms, sink);
                     return Err(StaError::Handshake(HandshakeError::BadParam));
                 }
                 if install.gtk_len > 0
-                    && (install.gtk_alg != WIFI_WPA_ALG_CCMP || install.gtk_len < 16)
+                    && !((install.gtk_alg == WIFI_WPA_ALG_CCMP && install.gtk_len >= 16)
+                        || (install.gtk_alg == WIFI_WPA_ALG_GCMP_256 && install.gtk_len == 32))
                 {
                     // Secondary disconnect cleanup failure must not mask the primary handshake error.
                     let _ = self.handle_disconnection(now_ms, sink);
@@ -4670,69 +4794,124 @@ impl StaMacCore {
                 }
 
                 if install.install_ptk {
-                    let mut tk = [0u8; 16];
-                    tk.copy_from_slice(&install.ptk_key[..16]);
-                    // KRACK guard (CVE-2017-13077): never reset TX/RX PNs when
-                    // reinstalling an identical PTK.
-                    let same_ptk = match self.ptk {
-                        Some(ref existing) => existing.ct_eq_raw(&tk),
-                        None => false,
-                    };
-                    if !same_ptk {
-                        self.ptk = Some(InstalledCipherKey::new(&tk));
-                        self.ptk_tx_pn = 0;
-                        self.unicast_rx_pn_qos.fill(0);
-                        self.unicast_rx_replay_qos.fill(CcmpReplayWindow64::new());
-                        self.unicast_rx_pn_non_qos = 0;
-                        self.rx_ba.reset();
-                        // Hardware RX BA slot 0 teardown error does not abort PTK installation.
-                        let _ = sink.on_disable_rx_ba(0);
-                        self.tx_ba.stop();
-                        self.frag_reasm.on_rekey();
-                    }
-                    let install_res =
-                        if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
-                            sink.on_install_ccmp_key(STA_PTK_KEY_SLOT, 0, bssid, &tk)
-                        } else {
-                            Ok(())
+                    if install.ptk_alg == WIFI_WPA_ALG_GCMP_256 {
+                        let mut tk = [0u8; 32];
+                        tk.copy_from_slice(&install.ptk_key[..32]);
+                        let same_ptk = self
+                            .ptk_gcmp256
+                            .as_ref()
+                            .is_some_and(|existing| ct_eq(existing, &tk));
+                        if !same_ptk {
+                            self.ptk = None;
+                            self.ptk_gcmp256 = Some(tk);
+                            self.ptk_tx_pn = 0;
+                            self.unicast_rx_pn_qos.fill(0);
+                            self.unicast_rx_replay_qos.fill(CcmpReplayWindow64::new());
+                            self.unicast_rx_pn_non_qos = 0;
+                            self.rx_ba.reset();
+                            let _ = sink.on_disable_rx_ba(0);
+                            self.tx_ba.stop();
+                            self.frag_reasm.on_rekey();
+                        }
+                        volatile_zeroize(&mut tk);
+                    } else {
+                        let mut tk = [0u8; 16];
+                        tk.copy_from_slice(&install.ptk_key[..16]);
+                        // KRACK guard (CVE-2017-13077): never reset TX/RX PNs when
+                        // reinstalling an identical PTK.
+                        let same_ptk = match self.ptk {
+                            Some(ref existing) => existing.ct_eq_raw(&tk),
+                            None => false,
                         };
-                    volatile_zeroize(&mut tk);
-                    install_res?;
+                        if !same_ptk {
+                            self.ptk_gcmp256 = None;
+                            self.ptk = Some(InstalledCipherKey::new(&tk));
+                            self.ptk_tx_pn = 0;
+                            self.unicast_rx_pn_qos.fill(0);
+                            self.unicast_rx_replay_qos.fill(CcmpReplayWindow64::new());
+                            self.unicast_rx_pn_non_qos = 0;
+                            self.rx_ba.reset();
+                            // Hardware RX BA slot 0 teardown error does not abort PTK installation.
+                            let _ = sink.on_disable_rx_ba(0);
+                            self.tx_ba.stop();
+                            self.frag_reasm.on_rekey();
+                        }
+                        let install_res =
+                            if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
+                                sink.on_install_ccmp_key(STA_PTK_KEY_SLOT, 0, bssid, &tk)
+                            } else {
+                                Ok(())
+                            };
+                        volatile_zeroize(&mut tk);
+                        install_res?;
+                    }
                 }
 
                 if install.gtk_len >= 16 {
                     let idx = usize::from(install.gtk_idx & 0x03);
-                    let mut gtk_key = [0u8; 16];
-                    gtk_key.copy_from_slice(&install.gtk[..16]);
-                    // KRACK guard (CVE-2017-13078): preserve GTK RX PN on
-                    // identical GTK reinstall; seed new GTK PN from Key RSC.
-                    let same_gtk = match self.gtk[idx] {
-                        Some(ref existing) => existing.ct_eq_raw(&gtk_key),
-                        None => false,
-                    };
-                    if !same_gtk {
-                        self.gtk[idx] = Some(InstalledCipherKey::new(&gtk_key));
-                        self.gtk_rx_pn[idx] = rsc_to_pn(install.gtk_rsc);
-                        self.frag_reasm.on_rekey();
-                    }
-                    self.active_gtk_id = Some(install.gtk_idx & 0x03);
-                    let gtk_kid = install.gtk_idx & 0x03;
-                    let gtk_slot = if (gtk_kid & 1) == 1 { 0 } else { 1 };
-                    let install_res =
-                        if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
-                            sink.on_install_ccmp_key(gtk_slot, gtk_kid, bssid, &gtk_key)
-                        } else {
-                            Ok(())
+                    if install.gtk_alg == WIFI_WPA_ALG_GCMP_256 {
+                        let mut gtk_key = [0u8; 32];
+                        gtk_key.copy_from_slice(&install.gtk[..32]);
+                        let same_gtk = self.gtk_gcmp256[idx]
+                            .as_ref()
+                            .is_some_and(|existing| ct_eq(existing, &gtk_key));
+                        if !same_gtk {
+                            self.gtk[idx] = None;
+                            self.gtk_gcmp256[idx] = Some(gtk_key);
+                            self.gtk_rx_pn[idx] = rsc_to_pn(install.gtk_rsc);
+                            self.frag_reasm.on_rekey();
+                        }
+                        self.active_gtk_id = Some(install.gtk_idx & 0x03);
+                        volatile_zeroize(&mut gtk_key);
+                    } else {
+                        let mut gtk_key = [0u8; 16];
+                        gtk_key.copy_from_slice(&install.gtk[..16]);
+                        // KRACK guard (CVE-2017-13078): preserve GTK RX PN on
+                        // identical GTK reinstall; seed new GTK PN from Key RSC.
+                        let same_gtk = match self.gtk[idx] {
+                            Some(ref existing) => existing.ct_eq_raw(&gtk_key),
+                            None => false,
                         };
-                    volatile_zeroize(&mut gtk_key);
-                    install_res?;
+                        if !same_gtk {
+                            self.gtk_gcmp256[idx] = None;
+                            self.gtk[idx] = Some(InstalledCipherKey::new(&gtk_key));
+                            self.gtk_rx_pn[idx] = rsc_to_pn(install.gtk_rsc);
+                            self.frag_reasm.on_rekey();
+                        }
+                        self.active_gtk_id = Some(install.gtk_idx & 0x03);
+                        let gtk_kid = install.gtk_idx & 0x03;
+                        let gtk_slot = if (gtk_kid & 1) == 1 { 0 } else { 1 };
+                        let install_res =
+                            if let Some(bssid) = self.selected_candidate.as_ref().map(|c| c.bssid) {
+                                sink.on_install_ccmp_key(gtk_slot, gtk_kid, bssid, &gtk_key)
+                            } else {
+                                Ok(())
+                            };
+                        volatile_zeroize(&mut gtk_key);
+                        install_res?;
+                    }
                 }
 
                 if install.has_igtk {
+                    let (bip_cipher, igtk_len) = if install.igtk_len == 32
+                        || self.active_key_mgmt == WPA_KEY_MGMT_IEEE8021X_SUITE_B_192
+                    {
+                        if install.igtk_len != 32 {
+                            let _ = self.handle_disconnection(now_ms, sink);
+                            return Err(StaError::Handshake(HandshakeError::BadParam));
+                        }
+                        (BipCipher::Gmac256, 32usize)
+                    } else {
+                        if install.igtk_len != 16 {
+                            let _ = self.handle_disconnection(now_ms, sink);
+                            return Err(StaError::Handshake(HandshakeError::BadParam));
+                        }
+                        (BipCipher::Cmac128, 16usize)
+                    };
                     let same_igtk = self.igtk.as_ref().is_some_and(|existing| {
                         existing.key_id == install.igtk_idx
-                            && usize::from(existing.key_len) == 16
-                            && ct_eq(&existing.key[..16], &install.igtk[..16])
+                            && usize::from(existing.key_len) == igtk_len
+                            && ct_eq(&existing.key[..igtk_len], &install.igtk[..igtk_len])
                     });
                     if !same_igtk {
                         let ipn = (install.igtk_pn[0] as u64)
@@ -4743,8 +4922,8 @@ impl StaMacCore {
                             | ((install.igtk_pn[5] as u64) << 40);
                         match IgtkState::new(
                             install.igtk_idx,
-                            &install.igtk[..16],
-                            BipCipher::Cmac128,
+                            &install.igtk[..igtk_len],
+                            bip_cipher,
                             ipn,
                         ) {
                             Ok(igtk_state) => self.igtk = Some(igtk_state),
@@ -4758,7 +4937,7 @@ impl StaMacCore {
                 }
 
                 if install.notify_auth_done {
-                    if self.ptk.is_none() {
+                    if !self.has_ptk() {
                         // Secondary disconnect cleanup failure must not mask the primary handshake error.
                         let _ = self.handle_disconnection(now_ms, sink);
                         return Err(StaError::Handshake(HandshakeError::BadParam));
@@ -4907,6 +5086,7 @@ impl StaMacCore {
         self.ft_ctx = FtKeyContext::empty();
         self.ft_mdid = None;
         self.ptk = None;
+        self.clear_gcmp256_keys();
         self.ptk_tx_pn = 0;
         self.unicast_rx_pn_qos.fill(0);
         self.unicast_rx_replay_qos.fill(CcmpReplayWindow64::new());
@@ -4958,12 +5138,14 @@ impl StaMacCore {
     }
 
     fn pmf_params_for_akm(&self, akm: u32) -> (u32, u16) {
+        if akm == WPA_KEY_MGMT_IEEE8021X_SUITE_B_192 {
+            return (WPA_CIPHER_AES_GMAC_256, PmfConfig::Required.rsn_caps());
+        }
         let eff = if (akm
             & (WPA_KEY_MGMT_SAE
                 | WPA_KEY_MGMT_FT_SAE
                 | WPA_KEY_MGMT_OWE
-                | WPA_KEY_MGMT_SAE_PK
-                | WPA_KEY_MGMT_IEEE8021X_SUITE_B_192))
+                | WPA_KEY_MGMT_SAE_PK))
             != 0
         {
             PmfConfig::Required
@@ -4974,6 +5156,116 @@ impl StaMacCore {
             PmfConfig::Disabled => (0, 0),
             PmfConfig::Capable | PmfConfig::Required => (WPA_CIPHER_AES_128_CMAC, eff.rsn_caps()),
         }
+    }
+
+    fn handle_rx_gcmp256_data_frame(
+        &mut self,
+        raw_mpdu: &[u8],
+        bssid: [u8; 6],
+        now_ms: u64,
+        sink: &mut dyn StaTxSink,
+    ) -> Result<Option<usize>, StaError> {
+        let parsed = parse_80211_header(raw_mpdu)?;
+        let is_group = (parsed.addr1[0] & 0x01) != 0;
+        let qos_tid = if (parsed.subtype & 0x08) != 0 && raw_mpdu.len() >= 26 {
+            Some(raw_mpdu[24] & 0x0F)
+        } else {
+            None
+        };
+        let payload = parsed.payload;
+        if payload.len() < GCMP_HDR_LEN + GCMP_MIC_LEN {
+            return Err(StaError::Frame(FrameError::MalformedHeader));
+        }
+        let wire_key_id = (payload[3] >> 6) & 0x03;
+        let key = if is_group {
+            self.gtk_gcmp256[usize::from(wire_key_id)]
+                .as_ref()
+                .ok_or(StaError::Frame(FrameError::MissingKey))?
+        } else {
+            self.ptk_gcmp256
+                .as_ref()
+                .ok_or(StaError::Frame(FrameError::MissingKey))?
+        };
+        let mut plain = [0u8; 1600];
+        let (plain_len, pn, key_id) = gcmp_decrypt_mpdu(key, raw_mpdu, &mut plain)
+            .map_err(|_| StaError::Frame(FrameError::InvalidCrcOrMic))?;
+        if is_group {
+            let idx = usize::from(key_id & 0x03);
+            if pn <= self.gtk_rx_pn[idx] {
+                volatile_zeroize(&mut plain[..plain_len]);
+                return Err(StaError::ReplayDetected);
+            }
+            self.gtk_rx_pn[idx] = pn;
+        } else {
+            match qos_tid {
+                Some(tid) => {
+                    let idx = usize::from(tid & 0x0F);
+                    if !self.unicast_rx_replay_qos[idx].check_and_accept(pn) {
+                        volatile_zeroize(&mut plain[..plain_len]);
+                        return Err(StaError::ReplayDetected);
+                    }
+                    self.unicast_rx_pn_qos[idx] = self.unicast_rx_replay_qos[idx].max_pn();
+                }
+                None => {
+                    if pn <= self.unicast_rx_pn_non_qos {
+                        volatile_zeroize(&mut plain[..plain_len]);
+                        return Err(StaError::ReplayDetected);
+                    }
+                    self.unicast_rx_pn_non_qos = pn;
+                }
+            }
+        }
+        if plain_len < 8 || plain[..6] != [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00] {
+            volatile_zeroize(&mut plain[..plain_len]);
+            return Err(StaError::Frame(FrameError::MalformedHeader));
+        }
+        let ethertype = [plain[6], plain[7]];
+        let body_len = plain_len - 8;
+        if ethertype == [0x88, 0x8E] {
+            if parsed.addr1 != self.sta_mac {
+                volatile_zeroize(&mut plain[..plain_len]);
+                return Err(StaError::Frame(FrameError::MalformedHeader));
+            }
+            if 8 + body_len > self.tx_buf.len() {
+                volatile_zeroize(&mut plain[..plain_len]);
+                return Err(StaError::BufferTooSmall);
+            }
+            self.tx_buf[..body_len].copy_from_slice(&plain[8..plain_len]);
+            volatile_zeroize(&mut plain[..plain_len]);
+            let rx = EapolRxRef {
+                bssid,
+                parsed: &parsed,
+                raw_mpdu,
+                from_scratch: true,
+                start: 0,
+                len: body_len,
+                ccmp: Some(CcmpRxMeta {
+                    pn,
+                    key_id,
+                    qos_tid,
+                }),
+            };
+            self.handle_rx_eapol(rx, now_ms, sink)?;
+            return Ok(None);
+        }
+        if self.state != StaState::Connected {
+            volatile_zeroize(&mut plain[..plain_len]);
+            return Err(StaError::Frame(FrameError::UnencryptedPayloadRejected));
+        }
+        let eth_total = 14 + body_len;
+        if eth_total > self.tx_buf.len() {
+            volatile_zeroize(&mut plain[..plain_len]);
+            return Err(StaError::BufferTooSmall);
+        }
+        self.tx_buf[0..6].copy_from_slice(&parsed.addr1);
+        self.tx_buf[6..12].copy_from_slice(&parsed.addr3);
+        self.tx_buf[12..14].copy_from_slice(&ethertype);
+        self.tx_buf[14..eth_total].copy_from_slice(&plain[8..plain_len]);
+        volatile_zeroize(&mut plain[..plain_len]);
+        self.last_tx_or_rx_ms = now_ms;
+        self.last_beacon_ms = now_ms.max(1);
+        self.consecutive_keepalive_failures = 0;
+        Ok(Some(eth_total))
     }
 
     fn handle_connected_action_body(
@@ -7024,6 +7316,8 @@ mod tests {
             StaAuthThreshold::Enterprise.allows_rsn(WPA_KEY_MGMT_IEEE8021X_SHA256, WPA_CIPHER_CCMP)
         );
         assert!(StaAuthThreshold::Enterprise
+            .allows_rsn(WPA_KEY_MGMT_IEEE8021X_SUITE_B_192, WPA_CIPHER_GCMP_256));
+        assert!(!StaAuthThreshold::Enterprise
             .allows_rsn(WPA_KEY_MGMT_IEEE8021X_SUITE_B_192, WPA_CIPHER_CCMP));
         assert!(!StaAuthThreshold::Enterprise.allows_rsn(WPA_KEY_MGMT_PSK, WPA_CIPHER_CCMP));
     }
@@ -8732,7 +9026,6 @@ mod tests {
             WPA_KEY_MGMT_FT_SAE,
             WPA_KEY_MGMT_OWE,
             WPA_KEY_MGMT_SAE_PK,
-            WPA_KEY_MGMT_IEEE8021X_SUITE_B_192,
         ] {
             assert_eq!(
                 fsm.pmf_params_for_akm(akm),
@@ -8740,6 +9033,11 @@ mod tests {
                 "AKM {akm:#x} must force PmfConfig::Required"
             );
         }
+        assert_eq!(
+            fsm.pmf_params_for_akm(WPA_KEY_MGMT_IEEE8021X_SUITE_B_192),
+            (WPA_CIPHER_AES_GMAC_256, PmfConfig::Required.rsn_caps()),
+            "Suite-B-192 must force BIP-GMAC-256 and PmfConfig::Required"
+        );
         assert_eq!(fsm.pmf_params_for_akm(WPA_KEY_MGMT_PSK), (0, 0));
 
         let build_beacon = |akm: u32, ap_caps: u16, mgmt_cipher: u32| -> ([u8; 128], usize) {
@@ -8847,5 +9145,80 @@ mod tests {
         fsm.wpa.set_pmk(&pmk);
         fsm.reset_with_mac([0x02, 0x66, 0x55, 0x44, 0x33, 0x22]);
         assert!(fsm.wpa.pmk().is_none());
+    }
+
+    #[test]
+    fn test_logic_025_suite_b_192_gcmp256_and_bip_gmac256_install_and_data_roundtrip() {
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+        let mut fsm = StaMacCore::new(sta_mac);
+        let mut sink = MockSink::new();
+        fsm.active_key_mgmt = WPA_KEY_MGMT_IEEE8021X_SUITE_B_192;
+        let mut cand = EMPTY_CANDIDATE;
+        cand.bssid = bssid;
+        cand.channel = 6;
+        cand.rssi = -45;
+        cand.proto = WPA_PROTO_RSN;
+        cand.group_cipher = WPA_CIPHER_GCMP_256;
+        fsm.selected_candidate = Some(cand);
+
+        let mut install = esp32_wpa2::handshake::PendingKeyInstall::empty();
+        install.install_ptk = true;
+        install.ptk_alg = WIFI_WPA_ALG_GCMP_256;
+        install.ptk_key_len = 32;
+        install.ptk_key = [0x5Au8; 32];
+        install.gtk_alg = WIFI_WPA_ALG_GCMP_256;
+        install.gtk_len = 32;
+        install.gtk_idx = 1;
+        install.gtk = [0x6Bu8; 32];
+        install.has_igtk = true;
+        install.igtk_idx = 4;
+        install.igtk_len = 32;
+        install.igtk = [0x7Cu8; 32];
+        install.igtk_pn = [1, 0, 0, 0, 0, 0];
+        install.notify_auth_done = true;
+
+        fsm.handle_tx_done_action(TxDoneAction::InstallAndComplete(install), 100, &mut sink)
+            .expect("Suite-B-192 GCMP-256 + BIP-GMAC-256 install");
+        assert_eq!(fsm.state, StaState::Connected);
+        assert_eq!(fsm.ptk_gcmp256, Some([0x5Au8; 32]));
+        assert_eq!(fsm.gtk_gcmp256[1], Some([0x6Bu8; 32]));
+        let igtk = fsm.igtk.as_ref().expect("BIP-GMAC-256 IGTK installed");
+        assert_eq!(igtk.cipher, BipCipher::Gmac256);
+        assert_eq!(igtk.key_len, 32);
+        assert_eq!(igtk.key, [0x7Cu8; 32]);
+
+        let mut eth_frame = [0u8; 32];
+        eth_frame[0..6].copy_from_slice(&bssid);
+        eth_frame[6..12].copy_from_slice(&sta_mac);
+        eth_frame[12..14].copy_from_slice(&[0x08, 0x00]);
+        eth_frame[14..32].copy_from_slice(&[0xABu8; 18]);
+
+        fsm.transmit_eth(&eth_frame, 200, &mut sink)
+            .expect("transmit GCMP-256 data frame");
+        assert_eq!(sink.sent_frames, 1);
+
+        let mut enc_buf = [0u8; 1600];
+        let enc_len = StaMacCore::encode_gcmp256_eth_mpdu_into(
+            &[0x5Au8; 32],
+            &sta_mac,
+            (bssid, 1, 10),
+            0,
+            &eth_frame,
+            &mut enc_buf,
+        )
+        .expect("encode GCMP-256");
+        let mut dec_plain = [0u8; 1600];
+        let (dec_len, pn, _kid) =
+            gcmp_decrypt_mpdu(&[0x5Au8; 32], &enc_buf[..enc_len], &mut dec_plain)
+                .expect("GCMP-256 decrypt");
+        assert_eq!(pn, 1);
+        assert_eq!(&dec_plain[..6], &[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
+        assert_eq!(&dec_plain[6..8], &[0x08, 0x00]);
+        assert_eq!(&dec_plain[8..dec_len], &[0xABu8; 18]);
+
+        fsm.disconnect(3, 300, &mut sink).expect("disconnect");
+        assert!(fsm.ptk_gcmp256.is_none());
+        assert!(fsm.gtk_gcmp256.iter().all(|s| s.is_none()));
     }
 }

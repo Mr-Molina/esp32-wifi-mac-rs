@@ -4541,6 +4541,26 @@ mod tests {
     }
 
     #[test]
+    fn test_set_multicast_filter_preserves_sta_mac_high_upper_bits() {
+        let mut hal = LmacHal::new(MockWifiMmioBus::new());
+        let m1 = [0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB];
+        let m2 = [0x33, 0x33, 0x00, 0x00, 0x00, 0x01];
+
+        hal.bus_mut()
+            .set_reg(regs::sta_mac_high_reg(1), 0xABCD_1234);
+        hal.bus_mut()
+            .set_reg(regs::sta_mac_high_reg(2), 0xDEAD_5678);
+
+        assert_eq!(hal.set_multicast_filter(&[m1, m2]), Ok(()));
+        assert_eq!(hal.bus().reg(regs::sta_mac_high_reg(1)), 0xABCD_FB00);
+        assert_eq!(hal.bus().reg(regs::sta_mac_high_reg(2)), 0xDEAD_0100);
+
+        assert_eq!(hal.set_multicast_filter(&[]), Ok(()));
+        assert_eq!(hal.bus().reg(regs::sta_mac_high_reg(1)), 0xABCD_0000);
+        assert_eq!(hal.bus().reg(regs::sta_mac_high_reg(2)), 0xDEAD_0000);
+    }
+
+    #[test]
     fn test_espnow_action_frame_roundtrip() {
         let peer = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
         let src = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC];
