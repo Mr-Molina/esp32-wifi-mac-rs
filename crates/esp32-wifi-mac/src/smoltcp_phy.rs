@@ -4923,6 +4923,9 @@ mod tests {
         assert!(drv.controller.tx_mut().tx_pending_idle());
         assert_eq!(drv.pending_eth_tx_failures(), 1);
         drv.exit_ap_mode();
+        drv.lmac_mut().bus_mut().auto_tx_done = true;
+        let _ = connect_sta_for_test(drv, sta_mac, bssid, b"AsyncTxNet", &mut now_ms);
+        drv.lmac_mut().bus_mut().auto_tx_done = false;
 
         // Start another Pending TX, then verify shutdown() cleanly drains & reclaims tx_slot.
         now_ms += 10;

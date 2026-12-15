@@ -857,6 +857,18 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
             ap.set_vendor_ie(self.vendor_ie);
         }
         let sta_was_up = tx.sta_active && tx.sta.is_connected();
+        if tx.sta_active || tx.sta.is_connected() || tx.sta.bssid().is_some() {
+            let now_ms = tx.now_ms;
+            let (lmac, tx_slot, sta, tx_pending_active) = tx.sta_sink_and_core();
+            let mut sink = DriverTxSink {
+                lmac,
+                tx_slot,
+                tx_pending_active,
+            };
+            sta.disconnect(3, now_ms, &mut sink)?;
+        }
+        tx.lmac.set_vif_bssid(VifId::Sta, None);
+        tx.lmac.clear_vif_keys(VifId::Sta);
         tx.sta_active = false;
         if sta_was_up {
             crate::irq::WIFI_IRQ_NOTIFY.wake_vif_link(VifId::Sta);
@@ -4928,6 +4940,71 @@ mod tests {
             .init_pinned(Some(valid_mac))
             .expect("valid custom_mac after rejected init must succeed");
         assert_eq!(mac, valid_mac);
+
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    #[test]
+    fn enter_ap_mode_disconnects_sta_fsm_and_clears_lmac_bssid_and_keys() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let ap_bssid = [0x02, 0x00, 0x00, 0x00, 0x00, 0x22];
+        let softap_mac = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+
+        let mut ctrl = Box::pin(WifiController::new(bus));
+        ctrl.as_mut()
+            .init_pinned(Some(sta_mac))
+            .expect("init_pinned");
+
+        // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+        let ctrl_ref = unsafe { ctrl.as_mut().get_unchecked_mut() };
+        ctrl_ref.tx_mut().sta.force_open_connected_for_test(ap_bssid);
+        ctrl_ref
+            .tx_mut()
+            .lmac
+            .set_vif_bssid(VifId::Sta, Some(ap_bssid));
+        assert!(ctrl_ref.tx_mut().sta.is_connected());
+        assert_eq!(ctrl_ref.tx_mut().sta.bssid(), Some(ap_bssid));
+
+        fn sta_lmac_regs<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage>(
+            _: &WifiController<C, B, D>,
+        ) -> (u32, u32, u32) {
+            (
+                C::REG_MAP.bssid_filter_low_reg(0),
+                C::REG_MAP.bssid_mask_high_ctrl_reg(0),
+                C::REG_MAP.hw_crypto_disable_start,
+            )
+        }
+        let (bssid_low_reg, bssid_ctrl_reg, crypto_disable_reg) = sta_lmac_regs(ctrl_ref);
+        assert_ne!(ctrl_ref.lmac().bus().read_reg(bssid_low_reg), 0);
+        assert_ne!(
+            ctrl_ref.lmac().bus().read_reg(bssid_ctrl_reg) & crate::regs::BSSID_BIT_ENABLE,
+            0
+        );
+
+        ctrl_ref
+            .enter_ap_mode(crate::ap_fsm::ApConfig::new(softap_mac, b"ap-only", 6))
+            .expect("enter_ap_mode");
+
+        assert!(!ctrl_ref.tx_mut().sta_active);
+        assert!(!ctrl_ref.tx_mut().sta.is_connected());
+        assert_eq!(ctrl_ref.tx_mut().sta.bssid(), None);
+        assert_eq!(ctrl_ref.lmac().bus().read_reg(bssid_low_reg), 0);
+        assert_eq!(
+            ctrl_ref.lmac().bus().read_reg(bssid_ctrl_reg) & crate::regs::BSSID_BIT_ENABLE,
+            0
+        );
+        assert_eq!(
+            ctrl_ref.lmac().bus().read_reg(crypto_disable_reg),
+            0x0003_0000
+        );
 
         crate::phy_bridge::host_mock_reset();
     }

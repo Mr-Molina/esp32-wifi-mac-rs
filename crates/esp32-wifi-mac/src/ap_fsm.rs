@@ -1676,34 +1676,46 @@ impl ApMacCore {
     }
 
     /// Buffers `eth_frame` if it is a group frame while any client is sleeping
-    /// or a unicast frame targeting a sleeping client. Returns `true` if buffered.
-    pub(crate) fn buffer_eth_if_ps(&mut self, eth_frame: &[u8]) -> bool {
+    /// or a unicast frame targeting a sleeping client.
+    ///
+    /// Returns `Ok(true)` if buffered, `Ok(false)` if immediate transmission is
+    /// required, or `Err(ApError::BufferTooSmall)` when the power-save queue
+    /// is full or the frame exceeds `AP_PS_FRAME_MAX`.
+    pub(crate) fn try_buffer_eth_if_ps(&mut self, eth_frame: &[u8]) -> Result<bool, ApError> {
         if eth_frame.len() < 14 {
-            return false;
+            return Ok(false);
         }
         let is_group = (eth_frame[0] & 0x01) != 0;
         if is_group {
             if self.any_client_sleeping() {
-                let _ = self.dtim_bcast_queue.push(eth_frame);
-                return true;
+                if self.dtim_bcast_queue.push(eth_frame) {
+                    return Ok(true);
+                }
+                return Err(ApError::BufferTooSmall);
             }
-            return false;
+            return Ok(false);
         }
         let mut da = [0u8; 6];
         da.copy_from_slice(&eth_frame[0..6]);
         let Some(slot_idx) = self.find_client_slot(&da) else {
-            return false;
+            return Ok(false);
         };
-        if self.clients[slot_idx]
-            .as_ref()
-            .is_some_and(|c| c.state.is_authorized() && c.pm_sleeping)
-        {
-            if let Some(client) = self.clients[slot_idx].as_mut() {
-                let _ = client.ps_queue.push(eth_frame);
+        if let Some(client) = self.clients[slot_idx].as_mut() {
+            if client.state.is_authorized() && client.pm_sleeping {
+                if client.ps_queue.push(eth_frame) {
+                    return Ok(true);
+                }
+                return Err(ApError::BufferTooSmall);
             }
-            return true;
         }
-        false
+        Ok(false)
+    }
+
+    /// Buffers `eth_frame` if it is a group frame while any client is sleeping
+    /// or a unicast frame targeting a sleeping client. Returns `true` only when
+    /// the frame is successfully buffered.
+    pub(crate) fn buffer_eth_if_ps(&mut self, eth_frame: &[u8]) -> bool {
+        matches!(self.try_buffer_eth_if_ps(eth_frame), Ok(true))
     }
 
     /// Encapsulates and transmits an outbound Ethernet-II frame from the SoftAP
@@ -1721,7 +1733,7 @@ impl ApMacCore {
         if eth_frame.len() < 14 {
             return Err(ApError::Frame(FrameError::InvalidPayload));
         }
-        if self.buffer_eth_if_ps(eth_frame) {
+        if self.try_buffer_eth_if_ps(eth_frame)? {
             return Ok(());
         }
 
@@ -1882,7 +1894,7 @@ impl ApMacCore {
         if eth_frame.len() < 14 {
             return Err(ApError::Frame(FrameError::InvalidPayload));
         }
-        if self.buffer_eth_if_ps(eth_frame) {
+        if self.try_buffer_eth_if_ps(eth_frame)? {
             return Ok(());
         }
         let mut da = [0u8; 6];
@@ -5757,5 +5769,61 @@ mod tests {
         assert!(!ap.tx_ba().is_active());
         assert_eq!(ap.tx_ba().tid(), 0xFB & 0x07);
         assert_eq!(ap.tx_ba_peer, Some(sta));
+    }
+
+    #[test]
+    fn buffer_eth_if_ps_propagates_queue_full_and_oversized_errors() {
+        let mut ap = ApMacCore::new(ApConfig::new_wpa2(AP_MAC, b"test-ssid", b"test-passphrase", 1))
+            .expect("ap");
+        let mut sink = RecordingSink::new();
+        let sta = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x81];
+        let _ = ap.install_authorized_client_for_test(sta, [0x33u8; 16], &mut sink);
+        let slot = ap.find_client_slot(&sta).expect("sta slot");
+        ap.clients[slot].as_mut().expect("client").pm_sleeping = true;
+        sink.clear();
+
+        let mut unicast_eth = [0u8; 60];
+        unicast_eth[..6].copy_from_slice(&sta);
+        unicast_eth[6..12].copy_from_slice(&AP_MAC);
+        unicast_eth[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        let mut mpdu_buf = [0u8; 2048];
+
+        for _ in 0..AP_PS_QUEUE_CAP {
+            ap.transmit_eth_into(&unicast_eth, &mut mpdu_buf, &mut sink)
+                .expect("unicast PS queue should accept up to capacity");
+        }
+        assert_eq!(
+            ap.transmit_eth_into(&unicast_eth, &mut mpdu_buf, &mut sink),
+            Err(ApError::BufferTooSmall)
+        );
+        assert!(!ap.buffer_eth_if_ps(&unicast_eth));
+
+        let mut bcast_eth = [0u8; 60];
+        bcast_eth[..6].copy_from_slice(&[0xFF; 6]);
+        bcast_eth[6..12].copy_from_slice(&AP_MAC);
+        bcast_eth[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+
+        for _ in 0..AP_PS_QUEUE_CAP {
+            ap.transmit_eth_into(&bcast_eth, &mut mpdu_buf, &mut sink)
+                .expect("broadcast PS queue should accept up to capacity");
+        }
+        assert_eq!(
+            ap.transmit_eth_into(&bcast_eth, &mut mpdu_buf, &mut sink),
+            Err(ApError::BufferTooSmall)
+        );
+        assert!(!ap.buffer_eth_if_ps(&bcast_eth));
+
+        // Oversized frame must also surface BufferTooSmall instead of silent drop.
+        ap.clients[slot].as_mut().expect("client").ps_queue = PsClientQueue::new();
+        let mut oversized_eth = [0u8; AP_PS_FRAME_MAX + 1];
+        oversized_eth[..6].copy_from_slice(&sta);
+        oversized_eth[6..12].copy_from_slice(&AP_MAC);
+        oversized_eth[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        assert_eq!(
+            ap.transmit_eth(&oversized_eth, &mut sink),
+            Err(ApError::BufferTooSmall)
+        );
+        assert!(!ap.buffer_eth_if_ps(&oversized_eth));
+        assert_eq!(sink.count, 0);
     }
 }

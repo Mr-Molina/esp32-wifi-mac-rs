@@ -446,6 +446,8 @@ pub struct ScanCandidate {
     pub ht_sec_offset: HtSecondaryOffset,
     /// Optional 802.11r Mobility Domain Identifier `(mdid, ft_capab)` from MDIE.
     pub mdid: Option<([u8; 2], u8)>,
+    /// Whether the AP advertised SAE Hash-to-Element (H2E) support.
+    pub has_h2e: bool,
 }
 
 const EMPTY_CANDIDATE: ScanCandidate = ScanCandidate {
@@ -468,6 +470,7 @@ const EMPTY_CANDIDATE: ScanCandidate = ScanCandidate {
     ht_sgi_40: false,
     ht_sec_offset: HtSecondaryOffset::None,
     mdid: None,
+    has_h2e: false,
 };
 
 // DEVIATION R5-1: File-wide assertion ratio in sta_fsm.rs is below 2.0 under S-5, and ensure_sta is the assertion helper itself. Approved by Jose Molina on 2026-12-14.
@@ -714,7 +717,6 @@ pub struct StaMacCore {
     sae: Option<SaeState>,
     owe: Option<OweState>,
     sae_commit_cached: Option<SaeCommit>,
-    sae_h2e_bssid: Option<[u8; 6]>,
     active_key_mgmt: u32,
     igtk: Option<IgtkState>,
     mgmt_rx_pn: u64,
@@ -835,7 +837,6 @@ impl StaMacCore {
                 sae: _,
                 owe: _,
                 sae_commit_cached: _,
-                sae_h2e_bssid: _,
                 active_key_mgmt: _,
                 igtk: _,
                 mgmt_rx_pn: _,
@@ -960,7 +961,6 @@ impl StaMacCore {
             core::ptr::addr_of_mut!((*ptr).sae).write(None);
             core::ptr::addr_of_mut!((*ptr).owe).write(None);
             core::ptr::addr_of_mut!((*ptr).sae_commit_cached).write(None);
-            core::ptr::addr_of_mut!((*ptr).sae_h2e_bssid).write(None);
             core::ptr::addr_of_mut!((*ptr).active_key_mgmt).write(WPA_KEY_MGMT_PSK);
             core::ptr::addr_of_mut!((*ptr).igtk).write(None);
             core::ptr::addr_of_mut!((*ptr).mgmt_rx_pn).write(0);
@@ -1070,7 +1070,6 @@ impl StaMacCore {
             sae: None,
             owe: None,
             sae_commit_cached: None,
-            sae_h2e_bssid: None,
             active_key_mgmt: WPA_KEY_MGMT_PSK,
             igtk: None,
             mgmt_rx_pn: 0,
@@ -1556,6 +1555,11 @@ impl StaMacCore {
             self.failed_bssid_counts.fill(0);
             self.failed_bssid_len = 0;
         }
+        #[cfg(feature = "enterprise-eap")]
+        if config.auth_threshold != StaAuthThreshold::Enterprise {
+            self.eap_client = None;
+            self.eap_authenticated = false;
+        }
         self.config = config;
         Ok(())
     }
@@ -1614,7 +1618,35 @@ impl StaMacCore {
     #[cfg(feature = "wps-dpp")]
     pub fn wps_connect_config(&self) -> Option<StaConnectConfig> {
         let cred = self.wps_credential.as_ref()?;
-        StaConnectConfig::from_slices(cred.ssid_bytes(), cred.key_bytes(), None, -90).ok()
+        const VALID_AUTH_BITS: u16 = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0010 | 0x0020;
+        const VALID_ENC_BITS: u16 = 0x0001 | 0x0002 | 0x0004 | 0x0008;
+        if (cred.auth_type & !VALID_AUTH_BITS) != 0 || (cred.enc_type & !VALID_ENC_BITS) != 0 {
+            return None;
+        }
+        let threshold = match (cred.auth_type, cred.enc_type) {
+            (0x0001, 0x0001) => StaAuthThreshold::Open,
+            (0x0004, 0x0002) if !cred.key_bytes().is_empty() => StaAuthThreshold::Wep,
+            (auth, enc) if (auth & 0x0020) != 0 && (enc & 0x0008) != 0 => {
+                if cred.key_bytes().is_empty() {
+                    return None;
+                }
+                StaAuthThreshold::Wpa2Psk
+            }
+            (auth, enc) if (auth & (0x0008 | 0x0010)) != 0 && (enc & (0x0004 | 0x0008)) != 0 => {
+                StaAuthThreshold::Enterprise
+            }
+            (auth, enc) if (auth & 0x0002) != 0 && (enc & (0x0004 | 0x0008)) != 0 => {
+                if cred.key_bytes().is_empty() {
+                    return None;
+                }
+                StaAuthThreshold::WpaTkip
+            }
+            _ => return None,
+        };
+        let mut cfg =
+            StaConnectConfig::from_slices(cred.ssid_bytes(), cred.key_bytes(), None, -90).ok()?;
+        cfg.auth_threshold = threshold;
+        Some(cfg)
     }
 
     /// Encodes a WPS Vendor-Specific IE for Probe Request / Association Request frames.
@@ -2657,6 +2689,20 @@ impl StaMacCore {
             let _ = self.handle_disconnection(now_ms, sink);
             return Err(StaError::InvalidConfig);
         };
+        let required_pairwise = if selected_akm == WPA_KEY_MGMT_IEEE8021X_SUITE_B_192 {
+            WPA_CIPHER_GCMP_256
+        } else {
+            WPA_CIPHER_CCMP
+        };
+        if !self
+            .config
+            .auth_threshold
+            .allows_rsn(selected_akm, required_pairwise)
+        {
+            self.record_bssid_failure(candidate.bssid);
+            let _ = self.handle_disconnection(now_ms, sink);
+            return Err(StaError::InvalidConfig);
+        }
         self.active_key_mgmt = selected_akm;
         self.ft_ctx.zeroize();
         self.ft_ctx = FtKeyContext::empty();
@@ -2668,7 +2714,7 @@ impl StaMacCore {
         };
 
         if selected_akm == WPA_KEY_MGMT_SAE || selected_akm == WPA_KEY_MGMT_FT_SAE {
-            let use_h2e = self.sae_h2e_bssid == Some(candidate.bssid);
+            let use_h2e = candidate.has_h2e;
             let pwe_res = if use_h2e {
                 derive_pwe_h2e(
                     self.config.ssid_bytes(),
@@ -3120,7 +3166,7 @@ impl StaMacCore {
                                     }
                                     if let Some(commit) = self.sae_commit_cached {
                                         let seq = self.next_seq();
-                                        let use_h2e = self.sae_h2e_bssid == Some(cand.bssid);
+                                        let use_h2e = cand.has_h2e;
                                         let st = if use_h2e { 126 } else { 0 };
                                         let len = build_sae_commit_frame(
                                             &mut self.tx_buf,
@@ -3141,7 +3187,7 @@ impl StaMacCore {
                                         self.last_mgmt_tx_ms = now_ms;
                                         self.last_tx_or_rx_ms = now_ms;
                                     }
-                                } else if status == 0 || status == 126 {
+                                } else if status == if cand.has_h2e { 126 } else { 0 } {
                                     if body.len() < 2 + 96 {
                                         self.handle_disconnection(now_ms, sink)?;
                                         return Ok(());
@@ -3814,15 +3860,13 @@ impl StaMacCore {
                 ht_sgi_20: info.ht_sgi_20,
                 ht_sgi_40: info.ht_sgi_40,
                 mdid: None,
+                has_h2e: false,
             };
             self.insert_scan_candidate(candidate);
             return;
         }
         if !info.has_ccmp || !(info.has_psk || info.has_sae || info.has_owe || info.has_eap) {
             return;
-        }
-        if info.has_h2e {
-            self.sae_h2e_bssid = Some(info.bssid);
         }
 
         // Enforce RSN (reject legacy WPA1 downgrade), cap RSN IE to
@@ -3912,6 +3956,7 @@ impl StaMacCore {
             ht_sgi_40: info.ht_sgi_40,
             ht_sec_offset: info.ht_sec_offset,
             mdid: info.mdid,
+            has_h2e: info.has_h2e,
         };
 
         self.insert_scan_candidate(candidate);
@@ -5615,6 +5660,7 @@ impl StaMacCore {
             ht_sgi_40: false,
             ht_sec_offset: HtSecondaryOffset::None,
             mdid: None,
+            has_h2e: false,
         });
     }
 
@@ -9293,5 +9339,194 @@ mod tests {
         fsm.disconnect(3, 300, &mut sink).expect("disconnect");
         assert!(fsm.ptk_gcmp256.is_none());
         assert!(fsm.gtk_gcmp256.iter().all(|s| s.is_none()));
+    }
+
+    #[test]
+    fn test_logic_065_sae_pk_rejected_and_h2e_exact_commit_status() {
+        // 1. WPA_KEY_MGMT_SAE_PK is consistently rejected by allows_rsn.
+        assert!(!StaAuthThreshold::Wpa3Sae.allows_rsn(WPA_KEY_MGMT_SAE_PK, WPA_CIPHER_CCMP));
+        assert!(!StaAuthThreshold::Wpa2Wpa3.allows_rsn(WPA_KEY_MGMT_SAE_PK, WPA_CIPHER_CCMP));
+        assert!(!StaAuthThreshold::Open.allows_rsn(WPA_KEY_MGMT_SAE_PK, WPA_CIPHER_CCMP));
+
+        // 2. Per-candidate has_h2e and exact SAE Commit status matching (126 for H2E, 0 for H&P).
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let bssid_h2e = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+        let bssid_hp = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02];
+        let mut fsm = StaMacCore::new(sta_mac);
+        let mut sink = MockSink::new();
+
+        let mut cfg = StaConnectConfig::from_slices(b"SaeNet", b"correcthorse", None, -90)
+            .expect("valid config");
+        cfg.auth_threshold = StaAuthThreshold::Wpa3Sae;
+        fsm.apply_connect_config(cfg).expect("apply config");
+
+        let mut rsn = [0u8; 64];
+        let rsn_len = esp32_wpa2::ie::gen_wpa_ie(
+            WPA_PROTO_RSN,
+            WPA_CIPHER_CCMP,
+            WPA_CIPHER_CCMP,
+            WPA_KEY_MGMT_SAE,
+            PmfConfig::Required.rsn_caps(),
+            WPA_CIPHER_AES_128_CMAC,
+            &mut rsn,
+        )
+        .expect("rsn");
+        let mut ap_ie = [0u8; 128];
+        ap_ie[..rsn_len].copy_from_slice(&rsn[..rsn_len]);
+
+        // H2E candidate must reject peer SAE Commit with status 0 (H&P).
+        let cand_h2e = ScanCandidate {
+            bssid: bssid_h2e,
+            channel: 6,
+            rssi: -45,
+            privacy: true,
+            has_ccmp: true,
+            has_psk: false,
+            group_cipher: WPA_CIPHER_CCMP,
+            proto: WPA_PROTO_RSN,
+            ap_ie,
+            ap_ie_len: rsn_len,
+            score: 500,
+            has_h2e: true,
+            ..EMPTY_CANDIDATE
+        };
+        fsm.insert_scan_candidate(cand_h2e);
+        fsm.finish_scan_sweep(100, &mut sink).expect("start H2E SAE");
+        assert_eq!(fsm.state(), StaState::SaeCommitWait);
+
+        let mut commit_frame = [0u8; 256];
+        let dummy_commit = SaeCommit {
+            scalar: [0x11; 32],
+            element_x: [0x22; 32],
+            element_y: [0x33; 32],
+        };
+        let bad_hp_len = build_sae_commit_frame(
+            &mut commit_frame,
+            sta_mac,
+            bssid_h2e,
+            bssid_h2e,
+            1,
+            0,
+            None,
+            &dummy_commit,
+        )
+        .expect("build H&P commit");
+        fsm.handle_rx_mpdu(&commit_frame[..bad_hp_len], -45, 110, &mut sink, |_| {})
+            .expect("handle mismatched status 0");
+        assert_eq!(
+            fsm.state(),
+            StaState::Disconnected,
+            "H2E candidate must reject SAE Commit status 0"
+        );
+
+        // H&P candidate must reject peer SAE Commit with status 126 (H2E).
+        let cand_hp = ScanCandidate {
+            bssid: bssid_hp,
+            channel: 6,
+            rssi: -45,
+            privacy: true,
+            has_ccmp: true,
+            has_psk: false,
+            group_cipher: WPA_CIPHER_CCMP,
+            proto: WPA_PROTO_RSN,
+            ap_ie,
+            ap_ie_len: rsn_len,
+            score: 500,
+            has_h2e: false,
+            ..EMPTY_CANDIDATE
+        };
+        fsm.candidate_count = 0;
+        fsm.insert_scan_candidate(cand_hp);
+        fsm.finish_scan_sweep(200, &mut sink).expect("start H&P SAE");
+        assert_eq!(fsm.state(), StaState::SaeCommitWait);
+
+        let bad_h2e_len = build_sae_commit_frame(
+            &mut commit_frame,
+            sta_mac,
+            bssid_hp,
+            bssid_hp,
+            2,
+            126,
+            None,
+            &dummy_commit,
+        )
+        .expect("build H2E commit");
+        fsm.handle_rx_mpdu(&commit_frame[..bad_h2e_len], -45, 210, &mut sink, |_| {})
+            .expect("handle mismatched status 126");
+        assert_eq!(
+            fsm.state(),
+            StaState::Disconnected,
+            "H&P candidate must reject SAE Commit status 126"
+        );
+    }
+
+    #[cfg(feature = "enterprise-eap")]
+    #[test]
+    fn test_logic_065_non_enterprise_config_clears_eap_client() {
+        let mut fsm = StaMacCore::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        let eap_cfg = EapClientConfig::default();
+        fsm.set_eap_config(&eap_cfg);
+        assert!(fsm.eap_client.is_some());
+
+        let psk_cfg =
+            StaConnectConfig::from_slices(b"HomeNet", b"passphrase123", None, -90).expect("cfg");
+        assert_eq!(psk_cfg.auth_threshold, StaAuthThreshold::Wpa2Psk);
+        fsm.apply_connect_config(psk_cfg).expect("apply psk cfg");
+        assert!(
+            fsm.eap_client.is_none(),
+            "switching to non-Enterprise config must clear stale eap_client"
+        );
+    }
+
+    #[cfg(feature = "wps-dpp")]
+    #[test]
+    fn test_logic_065_wps_connect_config_explicit_threshold_mapping() {
+        let mut fsm = StaMacCore::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+
+        // 1. WPA2PSK + AES -> Wpa2Psk.
+        fsm.wps_credential = Some(WpsCredential {
+            ssid: [b'A'; 32],
+            ssid_len: 4,
+            network_key: [b'B'; 64],
+            network_key_len: 8,
+            auth_type: 0x0020,
+            enc_type: 0x0008,
+        });
+        let cfg = fsm.wps_connect_config().expect("wpa2psk config");
+        assert_eq!(cfg.auth_threshold, StaAuthThreshold::Wpa2Psk);
+
+        // 2. WPA2PSK + AES with empty key must be rejected instead of defaulting to Open.
+        fsm.wps_credential = Some(WpsCredential {
+            ssid: [b'A'; 32],
+            ssid_len: 4,
+            network_key: [0u8; 64],
+            network_key_len: 0,
+            auth_type: 0x0020,
+            enc_type: 0x0008,
+        });
+        assert!(fsm.wps_connect_config().is_none());
+
+        // 3. Explicit Open (0x0001 / 0x0001) -> Open.
+        fsm.wps_credential = Some(WpsCredential {
+            ssid: [b'O'; 32],
+            ssid_len: 4,
+            network_key: [0u8; 64],
+            network_key_len: 0,
+            auth_type: 0x0001,
+            enc_type: 0x0001,
+        });
+        let open_cfg = fsm.wps_connect_config().expect("open config");
+        assert_eq!(open_cfg.auth_threshold, StaAuthThreshold::Open);
+
+        // 4. Unknown/unsupported auth_type/enc_type must return None.
+        fsm.wps_credential = Some(WpsCredential {
+            ssid: [b'X'; 32],
+            ssid_len: 4,
+            network_key: [0u8; 64],
+            network_key_len: 0,
+            auth_type: 0xFFFF,
+            enc_type: 0x0001,
+        });
+        assert!(fsm.wps_connect_config().is_none());
     }
 }

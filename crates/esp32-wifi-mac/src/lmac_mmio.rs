@@ -639,6 +639,9 @@ pub struct MockWifiMmioBus {
     pub write_count: usize,
     /// Count of `RX_CTRL_BIT_RELOAD` pulses observed on `RX_CTRL_REG`.
     pub rx_ctrl_reload_count: usize,
+    /// When `true`, `RX_CTRL_BIT_RELOAD` remains set after writes to simulate
+    /// a wedged RX DMA controller that times out during reload polling.
+    pub sticky_rx_ctrl_reload: bool,
     /// Last `TX_PLCP0_TRIG_REG` value written with trigger bits asserted.
     pub last_tx_plcp0_triggered: u32,
     /// Value of `HW_CRYPTO_DISABLE_START` observed when `TX_PLCP0_TRIG_REG` was triggered.
@@ -693,6 +696,7 @@ impl Clone for MockWifiMmioBus {
             ),
             write_count: self.write_count,
             rx_ctrl_reload_count: self.rx_ctrl_reload_count,
+            sticky_rx_ctrl_reload: self.sticky_rx_ctrl_reload,
             last_tx_plcp0_triggered: self.last_tx_plcp0_triggered,
             crypto_ctrl_at_tx_trigger: self.crypto_ctrl_at_tx_trigger,
             barrier_count: self.barrier_count,
@@ -723,6 +727,7 @@ impl MockWifiMmioBus {
             rng_state: core::sync::atomic::AtomicU32::new(0xA5A5_5A5A),
             write_count: 0,
             rx_ctrl_reload_count: 0,
+            sticky_rx_ctrl_reload: false,
             last_tx_plcp0_triggered: 0,
             crypto_ctrl_at_tx_trigger: 0,
             barrier_count: 0,
@@ -929,7 +934,9 @@ impl WifiMmioBus for MockWifiMmioBus {
             );
         } else if addr == regs::RX_CTRL_REG && (val & regs::RX_CTRL_BIT_RELOAD) != 0 {
             self.rx_ctrl_reload_count = self.rx_ctrl_reload_count.saturating_add(1);
-            self.set_reg(regs::RX_CTRL_REG, val & !regs::RX_CTRL_BIT_RELOAD);
+            if !self.sticky_rx_ctrl_reload {
+                self.set_reg(regs::RX_CTRL_REG, val & !regs::RX_CTRL_BIT_RELOAD);
+            }
         }
     }
 
@@ -1642,7 +1649,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         self.bus.write_reg(regs::MAC_RX_REG_3120, 0x400A_0000);
         self.bus
             .write_reg(C::REG_MAP.rx_base_dscr, rx_ring_base_addr);
-        self.reload_rx_dma();
+        let _ = self.reload_rx_dma();
 
         let r3080 = self.bus.read_reg(regs::MAC_RX_REG_3080);
         self.bus
@@ -2542,7 +2549,11 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
     /// Signals the RX DMA controller to reload descriptor ring pointers under
     /// the crate-wide MMIO RMW spinlock (M-166 / M-072) and bounded-polls until
     /// hardware auto-clears `RX_CTRL_BIT_RELOAD`.
-    pub fn reload_rx_dma(&mut self) {
+    ///
+    /// Returns `true` if `RX_CTRL_BIT_RELOAD` cleared before `MAX_RX_RELOAD_POLLS`,
+    /// or `false` if the hardware poll timed out (wedged RX DMA).
+    #[must_use]
+    pub fn reload_rx_dma(&mut self) -> bool {
         crate::phy_bridge::with_mmio_rmw_lock(|| {
             let r = self.bus.read_reg(C::REG_MAP.rx_ctrl);
             self.bus
@@ -2552,11 +2563,12 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         let mut poll = 0;
         while poll < MAX_RX_RELOAD_POLLS {
             if (self.bus.read_reg(C::REG_MAP.rx_ctrl) & regs::RX_CTRL_BIT_RELOAD) == 0 {
-                break;
+                return true;
             }
             core::hint::spin_loop();
             poll += 1;
         }
+        false
     }
 
     /// Reloads RX DMA and restarts `rx_base_dscr` from the first newly appended
@@ -2567,7 +2579,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         &mut self,
         ring: &crate::dma_ring::WifiRxRing<N, BUF_LEN>,
     ) {
-        self.reload_rx_dma();
+        let _ = self.reload_rx_dma();
         let rx_next = self.bus.read_reg(C::REG_MAP.rx_next_dscr);
         if rx_next == 0x3FF0_0000 {
             let last = self.bus.read_reg(C::REG_MAP.rx_next_dscr + 4);
@@ -2577,7 +2589,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
                     self.bus.write_reg(C::REG_MAP.rx_base_dscr, restart);
                     self.bus.mem_barrier();
                 });
-                self.reload_rx_dma();
+                let _ = self.reload_rx_dma();
             }
         }
     }
@@ -4069,9 +4081,24 @@ mod tests {
         mock.set_reg(regs::RX_CTRL_REG, regs::RX_CTRL_BIT_ENABLE);
         let mut hal = LmacHal::new(mock);
 
-        hal.reload_rx_dma();
+        assert!(hal.reload_rx_dma());
         assert_eq!(hal.bus().rx_ctrl_reload_count, 1);
         assert_eq!(hal.bus().reg(regs::RX_CTRL_REG), regs::RX_CTRL_BIT_ENABLE);
+    }
+
+    #[test]
+    fn test_reload_rx_dma_returns_false_on_poll_timeout() {
+        let mut mock = MockWifiMmioBus::new();
+        mock.sticky_rx_ctrl_reload = true;
+        mock.set_reg(regs::RX_CTRL_REG, regs::RX_CTRL_BIT_ENABLE);
+        let mut hal = LmacHal::new(mock);
+
+        assert!(!hal.reload_rx_dma());
+        assert_eq!(hal.bus().rx_ctrl_reload_count, 1);
+        assert_eq!(
+            hal.bus().reg(regs::RX_CTRL_REG),
+            regs::RX_CTRL_BIT_ENABLE | regs::RX_CTRL_BIT_RELOAD
+        );
     }
 
     #[test]
