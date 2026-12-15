@@ -2624,6 +2624,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             self.bus
                 .write_reg(regs::TX_DONE_CLEAR_REG, regs::tx_done_slot_mask(slot));
             self.bus.mem_barrier();
+            let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(slot);
+            let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_timeout();
         });
         drained
     }
@@ -2887,6 +2889,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             self.bus
                 .write_reg(C::REG_MAP.int_clear, regs::INT_TX_TIMEOUT);
             self.bus.mem_barrier();
+            let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(slot);
+            let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_timeout();
 
             // 7. Build PLCP0 base command word.
             let mode = if rate.is_ht() {
@@ -2940,6 +2944,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
                     regs::TX_ERR_CLEAR_REG,
                     (r_err_clr & 0xF800_F800) | (err_status & err_mask),
                 );
+                let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(slot);
+                let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_timeout();
                 return (TxPollStatus::Error(LmacError::TxHardwareError), true);
             }
 

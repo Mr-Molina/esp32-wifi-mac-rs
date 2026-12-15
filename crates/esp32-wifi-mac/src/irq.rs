@@ -1071,21 +1071,8 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
             // Read-back flushes posted int_clear write across the peripheral bridge.
             let _ = isr_mmio_read(map.int_status);
         }
-        if (st & (regs::INT_TX_DONE | regs::INT_TX_COLL | regs::INT_TX_TIMEOUT)) != 0 {
-            if (st & regs::INT_TX_TIMEOUT) != 0 {
-                WIFI_IRQ_NOTIFY.latch_tx_timeout();
-            }
-            let tx_done = isr_mmio_read(map.tx_done_status);
-            if tx_done != 0 {
-                for slot in regs::HwTxSlot::ALL {
-                    if (tx_done & regs::tx_done_slot_mask(slot)) != 0 {
-                        let pmd = isr_mmio_read(map.tx_pmd_slots[slot.index()]);
-                        WIFI_IRQ_NOTIFY.latch_tx_slot_done(slot, ((pmd >> 12) & 0x0F) as u8);
-                    }
-                }
-                isr_mmio_write(map.tx_done_clear, tx_done);
-                isr_mmio_barrier();
-            }
+        if (st & regs::INT_TX_TIMEOUT) != 0 {
+            WIFI_IRQ_NOTIFY.latch_tx_timeout();
         }
         st
     };
@@ -1111,21 +1098,8 @@ pub unsafe extern "C" fn wifi_mac_hard_isr(ctx: *mut WifiIsrContext) {
             // Read-back flushes posted INT_CLEAR_REG write on the MMIO bus.
             let _ = bus.isr_read_reg(regs::INT_STATUS_REG);
         }
-        if (st & (regs::INT_TX_DONE | regs::INT_TX_COLL | regs::INT_TX_TIMEOUT)) != 0 {
-            if (st & regs::INT_TX_TIMEOUT) != 0 {
-                WIFI_IRQ_NOTIFY.latch_tx_timeout();
-            }
-            let tx_done = bus.isr_read_reg(regs::TX_DONE_STATUS_REG);
-            if tx_done != 0 {
-                for slot in regs::HwTxSlot::ALL {
-                    if (tx_done & regs::tx_done_slot_mask(slot)) != 0 {
-                        let pmd = bus.isr_read_reg(regs::tx_pmd_reg(slot));
-                        WIFI_IRQ_NOTIFY.latch_tx_slot_done(slot, ((pmd >> 12) & 0x0F) as u8);
-                    }
-                }
-                bus.isr_write_reg(regs::TX_DONE_CLEAR_REG, tx_done);
-                bus.isr_mem_barrier();
-            }
+        if (st & regs::INT_TX_TIMEOUT) != 0 {
+            WIFI_IRQ_NOTIFY.latch_tx_timeout();
         }
         st
     };
@@ -1509,17 +1483,16 @@ mod tests {
     }
 
     #[test]
-    fn test_hard_isr_latches_tx_slot_done_pmd_and_timeout() {
+    fn test_hard_isr_preserves_tx_done_status_and_latches_timeout() {
         WIFI_IRQ_NOTIFY.reset();
         let mut ring = WifiRxRing::<8, 1600>::new();
+        let expected_done = regs::tx_done_slot_mask(regs::HwTxSlot::AcVo)
+            | regs::tx_done_slot_mask(regs::HwTxSlot::AcBe);
         let bus = TxLatchBus {
             int_status: core::sync::atomic::AtomicU32::new(
                 regs::INT_TX_DONE | regs::INT_TX_TIMEOUT,
             ),
-            tx_done_status: core::sync::atomic::AtomicU32::new(
-                regs::tx_done_slot_mask(regs::HwTxSlot::AcVo)
-                    | regs::tx_done_slot_mask(regs::HwTxSlot::AcBe),
-            ),
+            tx_done_status: core::sync::atomic::AtomicU32::new(expected_done),
             tx_pmd_vo: 0x0000_0000,
             tx_pmd_be: 0x0000_5000,
         };
@@ -1530,22 +1503,10 @@ mod tests {
             wifi_mac_hard_isr(&mut ctx);
         }
 
-        assert_eq!(bus.tx_done_status.load(Ordering::Acquire), 0);
+        assert_eq!(bus.tx_done_status.load(Ordering::Acquire), expected_done);
         assert_eq!(
             bus.int_status.load(Ordering::Acquire) & regs::INT_TX_TIMEOUT,
             0
-        );
-        assert_eq!(
-            WIFI_IRQ_NOTIFY.take_tx_slot_done(regs::HwTxSlot::AcVo),
-            Some(0)
-        );
-        assert_eq!(
-            WIFI_IRQ_NOTIFY.take_tx_slot_done(regs::HwTxSlot::AcBe),
-            Some(5)
-        );
-        assert_eq!(
-            WIFI_IRQ_NOTIFY.take_tx_slot_done(regs::HwTxSlot::AcBe),
-            None
         );
         assert!(WIFI_IRQ_NOTIFY.take_tx_timeout());
         assert!(!WIFI_IRQ_NOTIFY.take_tx_timeout());
