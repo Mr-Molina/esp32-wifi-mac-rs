@@ -3139,4 +3139,47 @@ mod tests {
             ring.base_desc_addr()
         );
     }
+
+    #[test]
+    fn test_rx_ring_disarm_clears_descriptors_and_allows_rearm() {
+        let mut ring: WifiRxRing<8, 1600> = WifiRxRing::new();
+        // JUSTIFICATION: Fixed local test ring remains at a stable stack address.
+        // SAFETY: `ring` is not moved or dropped while armed in this host unit test.
+        unsafe {
+            ring.arm_ring().expect("arm_ring");
+        }
+        simulate_hw_rx(
+            &ring,
+            0,
+            WifiRxDmaDesc::EOF_BIT,
+            4,
+            32,
+            0xC4,
+            &[0x08, 0x00, 0x12, 0x34],
+        );
+        assert!(ring.is_armed());
+        assert!(ring.desc(0).expect("desc 0").is_eof());
+        assert_ne!(ring.desc(0).expect("desc 0").next_desc, 0);
+
+        // JUSTIFICATION: No hardware DMA is active in this host unit test.
+        // SAFETY: Test owns `ring` exclusively with no concurrent DMA access.
+        unsafe {
+            ring.disarm();
+        }
+        assert!(!ring.is_armed());
+        for i in 0..8 {
+            let d = ring.desc(i).expect("desc");
+            assert!(!d.is_owner_hw(), "desc {i} OWNER_HW must be cleared");
+            assert!(!d.is_eof(), "desc {i} EOF_BIT must be cleared");
+            assert_eq!(d.next_desc, 0, "desc {i} next_desc must be cleared");
+        }
+
+        // JUSTIFICATION: Fixed local test ring remains at a stable stack address.
+        // SAFETY: `ring` is not moved or dropped while armed in this host unit test.
+        unsafe {
+            ring.arm_ring().expect("re-arm after disarm");
+        }
+        assert!(ring.is_armed());
+        assert!(ring.desc(0).expect("desc 0").is_owner_hw());
+    }
 }

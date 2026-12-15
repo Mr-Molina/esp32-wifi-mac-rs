@@ -9,11 +9,9 @@ use crate::crypto::aes::{aes_wrap, omac1_aes_128};
 use crate::crypto::hash::{
     ct_eq, hmac_sha1_vector, hmac_sha256_vector, sha256_vector, zeroize_bytes,
 };
-use crate::ie::{
-    parse_rsn_ie, WPA_KEY_MGMT_FT_SAE, WPA_KEY_MGMT_SAE, WPA_KEY_MGMT_SAE_PK,
-};
 #[cfg(test)]
 use crate::ie::WPA_CIPHER_CCMP;
+use crate::ie::{parse_rsn_ie, WPA_KEY_MGMT_FT_SAE, WPA_KEY_MGMT_SAE, WPA_KEY_MGMT_SAE_PK};
 
 /// ESP32 hardware TRNG data register address (`RNG_DATA_REG`).
 pub const RNG_DATA_REG: usize = 0x3FF7_5144;

@@ -4453,4 +4453,48 @@ mod tests {
         );
         crate::phy_bridge::host_mock_reset();
     }
+
+    #[test]
+    fn test_controller_shutdown_and_failed_init_disarm_rx_ring_for_reinit() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+        let mut ctrl = Box::pin(WifiController::new(bus));
+        ctrl.as_mut()
+            .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
+            .expect("first init_pinned");
+        {
+            // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+            let ctrl_ref = unsafe { ctrl.as_mut().get_unchecked_mut() };
+            ctrl_ref.shutdown();
+            assert!(!ctrl_ref.rx_ring.as_rx_ring().is_armed());
+        }
+        ctrl.as_mut()
+            .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
+            .expect("re-init after shutdown must not fail with RingBusy");
+
+        let fail_bus = MockWifiMmioBus::new();
+        let mut fail_ctrl = Box::pin(WifiController::new(fail_bus));
+        let err = fail_ctrl
+            .as_mut()
+            .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
+            .expect_err("init must fail when auto_init_3d24 is false");
+        assert!(matches!(err, DriverError::Lmac(_)));
+        {
+            // SAFETY: `fail_ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+            let fail_ctrl_ref = unsafe { fail_ctrl.as_mut().get_unchecked_mut() };
+            assert!(!fail_ctrl_ref.rx_ring.as_rx_ring().is_armed());
+            fail_ctrl_ref.lmac_mut().bus_mut().auto_init_3d24 = true;
+        }
+        fail_ctrl
+            .as_mut()
+            .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
+            .expect("retry init after post-arm_ring failure must succeed without RingBusy");
+
+        crate::phy_bridge::host_mock_reset();
+    }
 }

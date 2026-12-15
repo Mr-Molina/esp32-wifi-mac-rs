@@ -1142,6 +1142,9 @@ impl StaMacCore {
         self.ft_pending_ptk = None;
         self.ft_target_bssid = None;
         self.ft_target_channel = 0;
+        self.ft_ctx.zeroize();
+        self.ft_ctx = FtKeyContext::empty();
+        self.ft_mdid = None;
         self.ft_mdid = None;
         self.neighbors = [NeighborReportEntry::empty(); 8];
         self.neighbor_count = 0;
@@ -1312,6 +1315,9 @@ impl StaMacCore {
 
     /// Configures the 802.11r `R0KH-ID` and derives `PMK-R0` if connected with an FT AKM.
     pub fn set_ft_r0kh_id(&mut self, r0kh_id: &[u8]) {
+        if self.state != StaState::Connected {
+            return;
+        }
         let Some((mdid, _)) = self.ft_mdid else {
             return;
         };
@@ -3065,6 +3071,10 @@ impl StaMacCore {
                                             && (parsed.pairwise_cipher & WPA_CIPHER_CCMP) != 0
                                             && parsed.group_cipher == WPA_CIPHER_CCMP
                                             && (parsed.key_mgmt & self.active_key_mgmt) != 0
+                                            && self
+                                                .config
+                                                .auth_threshold
+                                                .allows_rsn(parsed.key_mgmt, parsed.pairwise_cipher)
                                             && pmf_policy_ok
                                             && mgmt_cipher_ok
                                             && igtk_ok
@@ -4593,6 +4603,9 @@ impl StaMacCore {
         volatile_zeroize(&mut self.ft_snonce);
         self.ft_target_bssid = None;
         self.ft_target_channel = 0;
+        self.ft_ctx.zeroize();
+        self.ft_ctx = FtKeyContext::empty();
+        self.ft_mdid = None;
         self.ptk = None;
         self.ptk_tx_pn = 0;
         self.unicast_rx_pn_qos.fill(0);
@@ -7197,15 +7210,21 @@ mod tests {
         let mdid = [0x12, 0x34];
         fsm.ft_mdid = Some((mdid, 0x01));
 
-        // Non-FT AKM must be rejected.
+        // Disconnected state must be rejected even with FT AKM.
+        let sae_pmk = [0xA5u8; 32];
+        fsm.active_key_mgmt = WPA_KEY_MGMT_FT_SAE;
+        fsm.wpa.set_pmk(&sae_pmk);
+        fsm.set_ft_r0kh_id(b"r0kh1");
+        assert!(!fsm.ft_ctx.has_r0);
+
+        // Non-FT AKM must be rejected even when Connected.
+        fsm.state = StaState::Connected;
         fsm.active_key_mgmt = WPA_KEY_MGMT_PSK;
         fsm.set_ft_r0kh_id(b"r0kh1");
         assert!(!fsm.ft_ctx.has_r0);
 
-        // FT-SAE must derive PMK-R0 from the active SAE PMK, not cached PSK PMK.
-        let sae_pmk = [0xA5u8; 32];
+        // FT-SAE when Connected must derive PMK-R0 from the active SAE PMK, not cached PSK PMK.
         fsm.active_key_mgmt = WPA_KEY_MGMT_FT_SAE;
-        fsm.wpa.set_pmk(&sae_pmk);
         fsm.set_ft_r0kh_id(b"r0kh1");
         assert!(fsm.ft_ctx.has_r0);
         let (expected_r0, expected_name) =
@@ -7219,6 +7238,40 @@ mod tests {
         fsm.apply_connect_config(new_cfg).expect("apply new cfg");
         assert!(!fsm.ft_ctx.has_r0);
         assert_eq!(fsm.ft_ctx.pmk_r0, [0u8; 32]);
+        assert!(fsm.ft_mdid.is_none());
+    }
+
+    #[test]
+    fn test_ft_ctx_and_mdid_zeroized_on_disconnect_and_scan() {
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let ap1 = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+        let mut fsm = StaMacCore::new(sta_mac);
+        let mut sink = MockSink::new();
+        let cfg = StaConnectConfig::from_slices(b"FtMesh", b"pskpass123", None, -128).expect("cfg");
+        fsm.apply_connect_config(cfg).expect("apply cfg");
+
+        // 1. disconnect() clears and zeroizes ft_ctx and ft_mdid.
+        fsm.force_open_connected_for_test(ap1);
+        fsm.active_key_mgmt = WPA_KEY_MGMT_FT_PSK;
+        fsm.ft_mdid = Some(([0x11, 0x22], 0x01));
+        fsm.set_ft_r0kh_id(b"r0kh1");
+        assert!(fsm.ft_ctx.has_r0);
+        fsm.disconnect(3, 1_000, &mut sink).expect("disconnect");
+        assert!(!fsm.ft_ctx.has_r0);
+        assert_eq!(fsm.ft_ctx.pmk_r0, [0u8; 32]);
+        assert_eq!(fsm.ft_ctx.pmk_r1, [0u8; 32]);
+        assert!(fsm.ft_mdid.is_none());
+
+        // 2. start_scan() clears and zeroizes ft_ctx and ft_mdid.
+        fsm.force_open_connected_for_test(ap1);
+        fsm.active_key_mgmt = WPA_KEY_MGMT_FT_PSK;
+        fsm.ft_mdid = Some(([0x33, 0x44], 0x01));
+        fsm.set_ft_r0kh_id(b"r0kh2");
+        assert!(fsm.ft_ctx.has_r0);
+        fsm.start_scan(2_000, &mut sink).expect("start_scan");
+        assert!(!fsm.ft_ctx.has_r0);
+        assert_eq!(fsm.ft_ctx.pmk_r0, [0u8; 32]);
+        assert_eq!(fsm.ft_ctx.pmk_r1, [0u8; 32]);
         assert!(fsm.ft_mdid.is_none());
     }
 
