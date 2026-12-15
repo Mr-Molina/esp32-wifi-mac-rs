@@ -12,9 +12,10 @@ use core::pin::Pin;
 use crate::ap_fsm::ApError;
 use crate::ap_fsm::ApMacCore;
 use crate::ap_fsm::ApTxSink;
+use crate::dma_ring::DmaBacking;
 use crate::dma_ring::DmaRingError;
+use crate::dma_ring::DynamicWifiDma;
 use crate::dma_ring::ExternalWifiDma;
-use crate::dma_ring::InlineWifiDma;
 use crate::dma_ring::TxSlotStorage;
 use crate::dma_ring::WifiDmaBuffers;
 use crate::dma_ring::WifiDmaStorage;
@@ -601,7 +602,7 @@ pub struct StaTxToken<
     'a,
     C: crate::hal::ChipLmacHal = crate::hal::Esp32Chip,
     B: WifiMmioBus = crate::lmac_mmio::HardwareWifiMmioBus<C>,
-    D: WifiDmaStorage = InlineWifiDma,
+    D: WifiDmaStorage = DynamicWifiDma,
 > {
     pub(crate) tx: &'a TxCell<C, B, D>,
 }
@@ -1012,7 +1013,7 @@ fn set_tx_retry_bit(tx_slot: &mut WifiTxSlot<1600>) {
 pub(crate) struct DriverTxState<
     C: crate::hal::ChipLmacHal,
     B: WifiMmioBus,
-    D: WifiDmaStorage = InlineWifiDma,
+    D: WifiDmaStorage = DynamicWifiDma,
 > {
     pub(crate) lmac: LmacHal<C, B>,
     pub(crate) tx_slot: D::TxSlot,
@@ -1037,8 +1038,12 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> Drop
     }
 }
 
-impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> DriverTxState<C, B, InlineWifiDma> {
-    pub(crate) fn init_in_place(slot: &mut MaybeUninit<Self>, bus: B) -> &mut Self {
+impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> DriverTxState<C, B, DynamicWifiDma> {
+    pub(crate) fn init_in_place_with_external_tx<'s>(
+        slot: &'s mut MaybeUninit<Self>,
+        bus: B,
+        ext_tx: Option<&'static mut WifiTxSlot<1600>>,
+    ) -> &'s mut Self {
         let ptr = slot.as_mut_ptr();
         // JUSTIFICATION: Initializing `DriverTxState` directly inside a
         // caller-provided `MaybeUninit` slot avoids large stack temporaries.
@@ -1046,8 +1051,17 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> DriverTxState<C, B, InlineWifiD
         // properly aligned, and every field is initialized before `assume_init_mut()`.
         unsafe {
             let tx_slot_slot = &mut *core::ptr::addr_of_mut!((*ptr).tx_slot)
-                .cast::<MaybeUninit<WifiTxSlot<1600>>>();
-            let _ = WifiTxSlot::init_in_place(tx_slot_slot);
+                .cast::<MaybeUninit<DmaBacking<WifiTxSlot<1600>>>>();
+            match ext_tx {
+                Some(ext) => {
+                    let _ = DmaBacking::init_external_in_place(tx_slot_slot, ext);
+                }
+                None => {
+                    let _ = DmaBacking::init_inline_in_place(tx_slot_slot, |s| {
+                        let _ = WifiTxSlot::init_in_place(s);
+                    });
+                }
+            }
             Self::init_common_fields(ptr, bus);
             slot.assume_init_mut()
         }
@@ -1056,7 +1070,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> DriverTxState<C, B, InlineWifiD
     pub(crate) const fn new(bus: B) -> Self {
         Self {
             lmac: LmacHal::new_for_chip(bus),
-            tx_slot: WifiTxSlot::new(),
+            tx_slot: DmaBacking::new_inline(WifiTxSlot::new()),
             sta: StaMacCore::new([0; 6]),
             ap: MaybeUninit::uninit(),
             ap_active: false,
@@ -1638,7 +1652,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
 pub(crate) struct TxCell<
     C: crate::hal::ChipLmacHal,
     B: WifiMmioBus,
-    D: WifiDmaStorage = InlineWifiDma,
+    D: WifiDmaStorage = DynamicWifiDma,
 > {
     /// Runtime borrow state checked in both debug and release builds:
     /// `0` = unborrowed, `> 0` = active shared borrows, `-1` = active mutable borrow.
@@ -1646,8 +1660,12 @@ pub(crate) struct TxCell<
     inner: core::cell::UnsafeCell<DriverTxState<C, B, D>>,
 }
 
-impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> TxCell<C, B, InlineWifiDma> {
-    pub(crate) fn init_in_place(slot: &mut MaybeUninit<Self>, bus: B) -> &mut Self {
+impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> TxCell<C, B, DynamicWifiDma> {
+    pub(crate) fn init_in_place_with_external_tx<'s>(
+        slot: &'s mut MaybeUninit<Self>,
+        bus: B,
+        ext_tx: Option<&'static mut WifiTxSlot<1600>>,
+    ) -> &'s mut Self {
         let ptr = slot.as_mut_ptr();
         // JUSTIFICATION: Initializes `TxCell` in-place inside caller's `MaybeUninit`
         // slot to avoid stack-allocating `DriverTxState`.
@@ -1656,8 +1674,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> TxCell<C, B, InlineWifiDma> {
         unsafe {
             core::ptr::addr_of_mut!((*ptr).borrow_state).write(core::cell::Cell::new(0));
             let inner_slot = &mut *core::ptr::addr_of_mut!((*ptr).inner)
-                .cast::<MaybeUninit<DriverTxState<C, B, InlineWifiDma>>>();
-            let _ = DriverTxState::init_in_place(inner_slot, bus);
+                .cast::<MaybeUninit<DriverTxState<C, B, DynamicWifiDma>>>();
+            let _ = DriverTxState::init_in_place_with_external_tx(inner_slot, bus, ext_tx);
             slot.assume_init_mut()
         }
     }
@@ -1865,12 +1883,12 @@ pub type RxDiagSnapshot = (u32, u32, u32, u32, u8, Option<(u8, u8, u8, u16)>, u3
 pub struct Esp32StaWifiDriver<
     C: crate::hal::ChipLmacHal = crate::hal::Esp32Chip,
     B: WifiMmioBus = crate::lmac_mmio::HardwareWifiMmioBus<C>,
-    D: WifiDmaStorage = InlineWifiDma,
+    D: WifiDmaStorage = DynamicWifiDma,
 > {
     pub(crate) controller: crate::controller::WifiController<C, B, D>,
 }
 
-impl<B: WifiMmioBus> Esp32StaWifiDriver<crate::hal::Esp32Chip, B, InlineWifiDma> {
+impl<B: WifiMmioBus> Esp32StaWifiDriver<crate::hal::Esp32Chip, B, DynamicWifiDma> {
     /// Creates an uninitialized Wi-Fi driver for [`Esp32Chip`](crate::hal::Esp32Chip)
     /// bound to the specified MMIO bus.
     pub const fn new(bus: B) -> Self {
@@ -1878,7 +1896,27 @@ impl<B: WifiMmioBus> Esp32StaWifiDriver<crate::hal::Esp32Chip, B, InlineWifiDma>
     }
 }
 
-impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> Esp32StaWifiDriver<C, B, InlineWifiDma> {
+impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> Esp32StaWifiDriver<C, B, DynamicWifiDma> {
+    /// Initializes an [`Esp32StaWifiDriver`] directly inside `slot` while binding
+    /// hardware RX and TX DMA to `'static` internal-SRAM buffers.
+    pub fn init_in_place_with_external_dma<'a>(
+        slot: &'a mut MaybeUninit<Self>,
+        bus: B,
+        rx_ring: &'static mut crate::dma_ring::WifiRxRing<8, 1600>,
+        tx_slot: &'static mut WifiTxSlot<1600>,
+    ) -> &'a mut Self {
+        let ptr = slot.as_mut_ptr();
+        // JUSTIFICATION: Initializes `Esp32StaWifiDriver` directly inside `slot` without stack temporaries.
+        // SAFETY: `ptr` comes from `&mut MaybeUninit<Self>` and `controller` is initialized before `assume_init_mut`.
+        unsafe {
+            let ctrl_slot = &mut *core::ptr::addr_of_mut!((*ptr).controller)
+                .cast::<MaybeUninit<crate::controller::WifiController<C, B, DynamicWifiDma>>>();
+            let _ = crate::controller::WifiController::init_in_place_with_external_dma(
+                ctrl_slot, bus, rx_ring, tx_slot,
+            );
+            slot.assume_init_mut()
+        }
+    }
     /// Initializes an [`Esp32StaWifiDriver`] directly inside `slot`, avoiding a
     /// large stack allocation when instantiating in static or heap storage.
     pub fn init_in_place(slot: &mut MaybeUninit<Self>, bus: B) -> &mut Self {
@@ -1890,7 +1928,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> Esp32StaWifiDriver<C, B, Inline
         // properly aligned, and `controller` is initialized before `assume_init_mut`.
         unsafe {
             let ctrl_slot = &mut *core::ptr::addr_of_mut!((*ptr).controller)
-                .cast::<MaybeUninit<crate::controller::WifiController<C, B, InlineWifiDma>>>();
+                .cast::<MaybeUninit<crate::controller::WifiController<C, B, DynamicWifiDma>>>();
             let _ = crate::controller::WifiController::init_in_place(ctrl_slot, bus);
             slot.assume_init_mut()
         }

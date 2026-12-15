@@ -24,6 +24,37 @@ pub use self::upstream_bindings::c_types;
 pub(crate) use self::upstream_bindings::fmt;
 pub use self::upstream_bindings::include;
 
+/// Optional FFI declarations for `libcoexist.a` when targeting Xtensa with the
+/// `libcoexist` feature enabled.
+#[cfg(all(target_arch = "xtensa", feature = "libcoexist"))]
+pub mod coexist_ffi {
+    pub use crate::include::{
+        coex_bt_request, coex_init, coex_pre_init, coex_preference_set, coex_wifi_request,
+        esp_coex_adapter_register,
+    };
+
+    extern "C" {
+        /// Initializes the binary coexistence core.
+        ///
+        /// # Safety
+        /// - `esp_coex_adapter_register()` must have been called with a valid,
+        ///   static `coex_adapter_funcs_t` table (otherwise `g_coa_funcs_p` is
+        ///   null and dereferenced inside `libcoexist.a`).
+        /// - `coex_pre_init()` must have succeeded prior to calling this
+        ///   function.
+        /// - Must be called once during single-threaded radio initialization
+        ///   before any `coex_preference_set`, `coex_wifi_request`, or
+        ///   `coex_bt_request` call. Not re-entrant.
+        pub fn coex_core_init() -> i32;
+    }
+}
+
+/// No-op `btdm_rf_bb_reg_init` shim when `libcoexist` is enabled without `btdm`
+/// so standalone `libcoexist.a` links cleanly without pulling in BTDM archives.
+#[cfg(all(target_arch = "xtensa", feature = "libcoexist", not(feature = "btdm")))]
+#[no_mangle]
+pub extern "C" fn btdm_rf_bb_reg_init() {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
