@@ -311,7 +311,9 @@ fn test_review_focus_1_ba_reorder_and_ccmp_replay_e2e() {
     driver_ref.poll(now).expect("poll M1");
 
     let m2_len = driver_ref.tx_slot().desc().payload_len() as usize - 4;
-    let m2_mpdu = driver_ref.tx_slot().buffer_slice()[..m2_len].to_vec();
+    let m2_buf = driver_ref.tx_slot().try_buffer_slice();
+    assert!(m2_buf.is_some(), "tx slot reclaimed");
+    let m2_mpdu = m2_buf.unwrap_or(&[])[..m2_len].to_vec();
     let snonce: [u8; 32] = m2_mpdu[24 + 8 + 17..24 + 8 + 49]
         .try_into()
         .expect("snonce");

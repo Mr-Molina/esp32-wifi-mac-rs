@@ -552,7 +552,10 @@ unsafe fn send_in_place_on_slot_for_vif<C: crate::hal::ChipLmacHal, B: WifiMmioB
     // SAFETY: Forwarded from `send_in_place_on_slot_for_vif`'s pinned-slot contract.
     let desc_addr = unsafe { tx_slot.tx_prepare_in_place(mpdu_len) }.map_err(SlotTxError::Ring)?;
     let res = {
-        let mpdu = &tx_slot.buffer_slice()[..mpdu_len];
+        // JUSTIFICATION: `tx_prepare_in_place` marked the slot in-flight, but
+        // `submit_and_poll_tx_for_vif` has not triggered TX DMA yet.
+        // SAFETY: Hardware TX DMA is quiescent and cannot concurrently write `tx_slot`.
+        let mpdu = &unsafe { tx_slot.buffer_slice() }[..mpdu_len];
         let dur = estimate_tx_duration_us(mpdu.len(), rate);
         let tx_crypto = crate::lmac_mmio::default_tx_crypto(mpdu);
         lmac.submit_and_poll_tx_for_vif(
@@ -1388,7 +1391,10 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
                     }
                 };
             let submit_res = {
-                let mpdu = &self.tx_slot.as_tx_slot().buffer_slice()[..mpdu_len];
+                // JUSTIFICATION: `tx_prepare_in_place` marked the slot in-flight,
+                // but `submit_tx_async_with_crypto` has not triggered TX DMA yet.
+                // SAFETY: Hardware TX DMA is quiescent and cannot concurrently write `tx_slot`.
+                let mpdu = &unsafe { self.tx_slot.as_tx_slot().buffer_slice() }[..mpdu_len];
                 let dur = estimate_tx_duration_us(mpdu.len(), rate);
                 self.lmac
                     .submit_tx_async_with_crypto(desc_addr, mpdu, rate, dur, true, tx_crypto)
@@ -2361,7 +2367,9 @@ mod tests {
         assert_eq!(err1, Err(StaError::Hardware(LmacError::TxDrainFailed)));
         // M-074: Slot MUST remain in_flight so DMA buffer cannot be overwritten.
         assert!(driver.tx_slot().is_in_flight());
-        assert_eq!(&driver.tx_slot().buffer_slice()[..24], &frame1);
+        // JUSTIFICATION: Verifying in-flight buffer contents in host mock test.
+        // SAFETY: No hardware TX DMA runs in host unit tests.
+        assert_eq!(&unsafe { driver.tx_slot().buffer_slice() }[..24], &frame1);
 
         // Second TX attempt MUST fail with TxDrainFailed (from TxBusy) and MUST
         // NOT overwrite the in-flight buffer contents.
@@ -2375,7 +2383,9 @@ mod tests {
         let err2 = sink2.send_mpdu(&frame2, WifiPhyRate::Rate1mL, false, 101);
         assert_eq!(err2, Err(StaError::Hardware(LmacError::TxDrainFailed)));
         assert!(driver.tx_slot().is_in_flight());
-        assert_eq!(&driver.tx_slot().buffer_slice()[..24], &frame1);
+        // JUSTIFICATION: Verifying in-flight buffer contents in host mock test.
+        // SAFETY: No hardware TX DMA runs in host unit tests.
+        assert_eq!(&unsafe { driver.tx_slot().buffer_slice() }[..24], &frame1);
 
         // LOGIC-003: Once TX_ACTIVE clears (or abort reset drains), poll() and
         // subsequent send_mpdu() reclaim tx_slot cleanly instead of deadlocking.
@@ -2399,7 +2409,13 @@ mod tests {
             Ok(())
         );
         assert!(!driver.tx_slot().is_in_flight());
-        assert_eq!(&driver.tx_slot().buffer_slice()[..24], &frame2);
+        assert_eq!(
+            &driver
+                .tx_slot()
+                .try_buffer_slice()
+                .expect("tx slot reclaimed")[..24],
+            &frame2
+        );
     }
 
     #[test]
@@ -2709,12 +2725,16 @@ mod tests {
             &mut expected_beacon,
         )
         .expect("expected beacon");
+        let buf = driver
+            .tx_slot()
+            .try_buffer_slice()
+            .expect("tx slot reclaimed");
         assert_eq!(
-            &driver.tx_slot().buffer_slice()[..beacon_len],
+            &buf[..beacon_len],
             &expected_beacon[..beacon_len]
         );
         let beacon = crate::frames_80211::parse_beacon_or_probe_resp(
-            &driver.tx_slot().buffer_slice()[..beacon_len],
+            &buf[..beacon_len],
             -35,
         )
         .expect("valid beacon in shared tx_slot");
@@ -2824,7 +2844,13 @@ mod tests {
             buf[14..20].copy_from_slice(b"reply!");
         });
         assert_eq!(driver.pending_eth_tx_failures(), 0);
-        assert_eq!(driver.tx_slot().buffer_slice()[1], 0x02); // FromDS=1
+        assert_eq!(
+            driver
+                .tx_slot()
+                .try_buffer_slice()
+                .expect("tx slot reclaimed")[1],
+            0x02
+        ); // FromDS=1
 
         driver.exit_ap_mode();
         assert!(!driver.is_ap_mode());
@@ -2904,7 +2930,9 @@ mod tests {
         let err1 = sink.send_mpdu(&frame1, WifiPhyRate::Rate1mL, false);
         assert_eq!(err1, Err(ApError::Hardware(LmacError::TxDrainFailed)));
         assert!(driver.tx_slot().is_in_flight());
-        assert_eq!(&driver.tx_slot().buffer_slice()[..24], &frame1);
+        // JUSTIFICATION: Verifying in-flight buffer contents in host mock test.
+        // SAFETY: No hardware TX DMA runs in host unit tests.
+        assert_eq!(&unsafe { driver.tx_slot().buffer_slice() }[..24], &frame1);
 
         driver.lmac_mut().bus_mut().auto_tx_err = 0;
         driver.lmac_mut().bus_mut().auto_tx_done = true;
@@ -2925,7 +2953,13 @@ mod tests {
             Ok(())
         );
         assert!(!driver.tx_slot().is_in_flight());
-        assert_eq!(&driver.tx_slot().buffer_slice()[..24], &frame2);
+        assert_eq!(
+            &driver
+                .tx_slot()
+                .try_buffer_slice()
+                .expect("tx slot reclaimed")[..24],
+            &frame2
+        );
     }
 
     #[test]
@@ -3438,7 +3472,11 @@ mod tests {
         drv.poll(now_ms).expect("M1 poll");
 
         let mut snonce = [0u8; 32];
-        snonce.copy_from_slice(&drv.tx_slot().buffer_slice()[32 + 17..32 + 49]);
+        snonce.copy_from_slice(
+            &drv.tx_slot()
+                .try_buffer_slice()
+                .expect("tx slot reclaimed")[32 + 17..32 + 49],
+        );
         let ptk = esp32_wpa2::kdf::wpa_pmk_to_ptk(
             &pmk,
             b"Pairwise key expansion",
@@ -3959,7 +3997,11 @@ mod tests {
         drv.poll(now_ms).expect("M1 poll");
 
         let mut snonce = [0u8; 32];
-        snonce.copy_from_slice(&drv.tx_slot().buffer_slice()[32 + 17..32 + 49]);
+        snonce.copy_from_slice(
+            &drv.tx_slot()
+                .try_buffer_slice()
+                .expect("tx slot reclaimed")[32 + 17..32 + 49],
+        );
         let ptk = esp32_wpa2::kdf::wpa_pmk_to_ptk(
             &pmk,
             b"Pairwise key expansion",
@@ -4118,7 +4160,10 @@ mod tests {
         // Verify TX slot holds the encrypted Group Key M2 EAPOL response (Key Info = 0x0302).
         let tx_frame_len = drv.tx_slot().desc().payload_len() as usize;
         assert!(tx_frame_len > 4);
-        let tx_mpdu = &drv.tx_slot().buffer_slice()[..tx_frame_len - 4];
+        let tx_mpdu = &drv
+            .tx_slot()
+            .try_buffer_slice()
+            .expect("tx slot reclaimed")[..tx_frame_len - 4];
         let mut gm2_plain = [0u8; 256];
         let (gm2_pt_len, _, _) =
             esp32_wpa2::crypto::ccm::ccmp_decrypt_mpdu(&ptk.tk, tx_mpdu, &mut gm2_plain)
@@ -4298,7 +4343,11 @@ mod tests {
         drv.poll(now_ms).expect("M1 poll");
 
         let mut snonce = [0u8; 32];
-        snonce.copy_from_slice(&drv.tx_slot().buffer_slice()[32 + 17..32 + 49]);
+        snonce.copy_from_slice(
+            &drv.tx_slot()
+                .try_buffer_slice()
+                .expect("tx slot reclaimed")[32 + 17..32 + 49],
+        );
         let ptk = esp32_wpa2::kdf::wpa_pmk_to_ptk(
             &pmk,
             b"Pairwise key expansion",
@@ -4376,7 +4425,10 @@ mod tests {
         assert!(!drv.tx_slot().is_in_flight());
         let tx_frame_len = usize::from(drv.tx_slot().desc().payload_len());
         assert_eq!(tx_frame_len, 26 + 8 + 8 + 1500 + 8 + 4);
-        let tx_mpdu = &drv.tx_slot().buffer_slice()[..tx_frame_len - 4];
+        let tx_mpdu = &drv
+            .tx_slot()
+            .try_buffer_slice()
+            .expect("tx slot reclaimed")[..tx_frame_len - 4];
         let mut plain = [0u8; 1600];
         let (pt_len, _, _) =
             esp32_wpa2::crypto::ccm::ccmp_decrypt_mpdu(&ptk.tk, tx_mpdu, &mut plain)
@@ -4537,7 +4589,11 @@ mod tests {
         drv.poll(*now_ms).expect("M1 poll");
 
         let mut snonce = [0u8; 32];
-        snonce.copy_from_slice(&drv.tx_slot().buffer_slice()[32 + 17..32 + 49]);
+        snonce.copy_from_slice(
+            &drv.tx_slot()
+                .try_buffer_slice()
+                .expect("tx slot reclaimed")[32 + 17..32 + 49],
+        );
         let ptk = esp32_wpa2::kdf::wpa_pmk_to_ptk(
             &pmk,
             b"Pairwise key expansion",
@@ -4858,7 +4914,9 @@ mod tests {
         drv.poll(now_ms).expect("poll timeout -> Rate12m retry");
         assert!(drv.tx_slot().is_in_flight());
         assert!(!drv.controller.tx_mut().tx_pending_idle());
-        assert_eq!(drv.tx_slot().buffer_slice()[1] & 0x08, 0x08);
+        // JUSTIFICATION: Verifying in-flight retry frame in host mock test.
+        // SAFETY: No hardware TX DMA runs in host unit tests.
+        assert_eq!(unsafe { drv.tx_slot().buffer_slice() }[1] & 0x08, 0x08);
         assert_eq!(
             (drv.lmac().bus().reg(crate::regs::TX_PLCP1_REG) >> 12) & 0x1F,
             u32::from(WifiPhyRate::Rate12m.hw_code())
@@ -4868,7 +4926,9 @@ mod tests {
         drv.poll(now_ms).expect("poll timeout -> Rate6m retry");
         assert!(drv.tx_slot().is_in_flight());
         assert!(!drv.controller.tx_mut().tx_pending_idle());
-        assert_eq!(drv.tx_slot().buffer_slice()[1] & 0x08, 0x08);
+        // JUSTIFICATION: Verifying in-flight retry frame in host mock test.
+        // SAFETY: No hardware TX DMA runs in host unit tests.
+        assert_eq!(unsafe { drv.tx_slot().buffer_slice() }[1] & 0x08, 0x08);
         assert_eq!(
             (drv.lmac().bus().reg(crate::regs::TX_PLCP1_REG) >> 12) & 0x1F,
             u32::from(WifiPhyRate::Rate6m.hw_code())
@@ -4889,7 +4949,10 @@ mod tests {
 
         // Verify retried MPDU in tx_slot retains valid CCMP MIC.
         let tx_frame_len = usize::from(drv.tx_slot().desc().payload_len());
-        let tx_mpdu = &drv.tx_slot().buffer_slice()[..tx_frame_len - 4];
+        let tx_mpdu = &drv
+            .tx_slot()
+            .try_buffer_slice()
+            .expect("tx slot reclaimed")[..tx_frame_len - 4];
         let mut plain = [0u8; 128];
         let (pt_len, _, _) = esp32_wpa2::crypto::ccm::ccmp_decrypt_mpdu(&tk, tx_mpdu, &mut plain)
             .expect("Rate6m retry MPDU keeps valid CCMP MIC");
@@ -4998,7 +5061,13 @@ mod tests {
             (drv.lmac().bus().reg(crate::regs::TX_PLCP1_REG) >> 12) & 0x1F,
             u32::from(WifiPhyRate::Rate11mS.hw_code())
         );
-        assert_eq!(drv.tx_slot().buffer_slice()[1] & 0x08, 0x08);
+        assert_eq!(
+            drv.tx_slot()
+                .try_buffer_slice()
+                .expect("tx slot reclaimed")[1]
+                & 0x08,
+            0x08
+        );
     }
 
     #[test]
@@ -5078,7 +5147,9 @@ mod tests {
             usize::from(drv.tx_slot().desc().payload_len()),
             expected_mpdu_len + 4
         );
-        let dma_buf = &drv.tx_slot().buffer_slice()[..expected_mpdu_len];
+        // JUSTIFICATION: Verifying in-flight HW CCMP TX buffer layout in host mock test.
+        // SAFETY: No hardware TX DMA runs in host unit tests.
+        let dma_buf = &unsafe { drv.tx_slot().buffer_slice() }[..expected_mpdu_len];
         assert_eq!(&dma_buf[0..2], &[0x88, 0x41]);
         assert_eq!(
             &dma_buf[26..34],
@@ -5099,7 +5170,9 @@ mod tests {
             drv.lmac().bus().reg(crate::regs::TX_PLCP1_REG) & 0x01FE_0000,
             expected_hw_bits
         );
-        let retry_buf = &drv.tx_slot().buffer_slice()[..expected_mpdu_len];
+        // JUSTIFICATION: Verifying in-flight HW CCMP retry buffer layout in host mock test.
+        // SAFETY: No hardware TX DMA runs in host unit tests.
+        let retry_buf = &unsafe { drv.tx_slot().buffer_slice() }[..expected_mpdu_len];
         assert_eq!(&retry_buf[0..2], &[0x88, 0x49]);
         assert_eq!(&retry_buf[22..24], &seq_before);
         assert_eq!(
@@ -5682,7 +5755,10 @@ mod tests {
         }
         assert_eq!(ctrl.lmac().bus().tx_triggers_seen, 2);
         assert_ne!(
-            ctrl.tx_slot().buffer_slice()[1] & 0x08,
+            ctrl.tx_slot()
+                .try_buffer_slice()
+                .expect("tx slot reclaimed")[1]
+                & 0x08,
             0,
             "Retransmitted unicast management frame must set IEEE 802.11 Retry bit (0x08)"
         );
@@ -5734,7 +5810,10 @@ mod tests {
         }
         assert_eq!(ctrl.lmac().bus().tx_triggers_seen, 2);
         assert_eq!(
-            ctrl.tx_slot().buffer_slice()[1] & 0x08,
+            ctrl.tx_slot()
+                .try_buffer_slice()
+                .expect("tx slot reclaimed")[1]
+                & 0x08,
             0,
             "Broadcast NO_ACK Beacon retry after pre-air CSMA collision must keep Retry bit 0"
         );

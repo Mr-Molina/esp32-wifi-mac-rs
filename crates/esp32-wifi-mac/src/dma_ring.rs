@@ -1736,12 +1736,18 @@ impl<const BUF_LEN: usize> WifiTxSlot<BUF_LEN> {
     /// Returns an immutable slice of the packet buffer after an Acquire barrier.
     ///
     /// Prefer [`Self::try_buffer_slice`] whenever DMA ownership must be checked.
-    /// Callers using this method must only invoke it while hardware TX DMA is
-    /// quiescent (for example, staged before writing `TX_PLCP0_TRIG_REG` or
-    /// after TX completion/drain).
+    ///
+    /// # Safety
+    ///
+    /// The caller MUST guarantee that hardware TX DMA is quiescent and will not
+    /// concurrently write to `self.buffer` while the returned slice is alive
+    /// (for example, staged before writing `TX_PLCP0_TRIG_REG` or after TX
+    /// completion/drain).
+    // JUSTIFICATION: Shared read of staged TX buffer contents when hardware TX
+    // DMA has not been triggered yet or has already drained.
     #[inline]
     #[must_use]
-    pub fn buffer_slice(&self) -> &[u8] {
+    pub unsafe fn buffer_slice(&self) -> &[u8] {
         dma_acquire_barrier();
         // JUSTIFICATION: Shared read of TX buffer contents ordered by Acquire barrier.
         // SAFETY: `self.buffer` is valid and initialized.
@@ -2517,8 +2523,12 @@ mod tests {
         assert_eq!(d.payload_len(), 9);
         assert_eq!(d.buffer_cap(), 9);
         assert_eq!(d.ctrl, 0xC000_0000 | (9 << 12) | 9);
-        assert_eq!(&slot.buffer_slice()[..5], &payload);
-        assert_eq!(&slot.buffer_slice()[5..9], &[0u8; 4]);
+        // JUSTIFICATION: Simulated host unit test before DMA trigger.
+        // SAFETY: No hardware DMA runs in unit tests.
+        unsafe {
+            assert_eq!(&slot.buffer_slice()[..5], &payload);
+            assert_eq!(&slot.buffer_slice()[5..9], &[0u8; 4]);
+        }
 
         // JUSTIFICATION: Verifying TxBusy guard on in-flight slot.
         // SAFETY: `slot` stays pinned in place.
@@ -2809,6 +2819,9 @@ mod tests {
         // SAFETY: `slot` stays pinned on stack and no real DMA runs.
         assert!(unsafe { slot.tx_prepare(&payload) }.is_ok());
         assert!(slot.try_buffer_slice().is_none());
+        // JUSTIFICATION: Verifying unsafe buffer_slice remains readable while DMA is quiescent in host test.
+        // SAFETY: No hardware TX DMA runs in host unit tests.
+        assert_eq!(&unsafe { slot.buffer_slice() }[..4], &payload);
 
         // JUSTIFICATION: Simulated TX completion in host unit test.
         // SAFETY: No hardware DMA is active in unit tests.

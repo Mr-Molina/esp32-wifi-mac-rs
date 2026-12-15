@@ -240,11 +240,11 @@ fn read_tx_mpdu(driver: &Esp32StaWifiDriver<Esp32Chip, MockWifiMmioBus>) -> &[u8
     let frame_len = driver.tx_slot().desc().payload_len() as usize;
     assert!(frame_len >= 4, "TX DMA frame must include 4-byte FCS");
     let mpdu_len = frame_len - 4;
-    assert_eq!(
-        &driver.tx_slot().buffer_slice()[mpdu_len..frame_len],
-        &[0u8; 4]
-    );
-    &driver.tx_slot().buffer_slice()[..mpdu_len]
+    let buf_opt = driver.tx_slot().try_buffer_slice();
+    assert!(buf_opt.is_some(), "tx slot reclaimed");
+    let buf = buf_opt.unwrap_or(&[]);
+    assert_eq!(&buf[mpdu_len..frame_len], &[0u8; 4]);
+    &buf[..mpdu_len]
 }
 
 static HOST_MOCK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

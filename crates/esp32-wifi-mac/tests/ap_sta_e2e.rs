@@ -258,7 +258,9 @@ fn read_tx_mpdu(ctrl: &WifiController<Esp32Chip, MockWifiMmioBus>) -> &[u8] {
     let frame_len = ctrl.tx_slot().desc().payload_len() as usize;
     assert!(frame_len >= 4, "TX DMA frame must include 4-byte FCS");
     let mpdu_len = frame_len - 4;
-    &ctrl.tx_slot().buffer_slice()[..mpdu_len]
+    let buf = ctrl.tx_slot().try_buffer_slice();
+    assert!(buf.is_some(), "tx slot reclaimed");
+    &buf.unwrap_or(&[])[..mpdu_len]
 }
 
 #[test]

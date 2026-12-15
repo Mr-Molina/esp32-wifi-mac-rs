@@ -3526,9 +3526,17 @@ impl StaMacCore {
                                 if target_ch != 0 {
                                     self.current_channel = target_ch;
                                     self.last_connected_channel = Some(target_ch);
-                                    sink.on_channel_switch(target_ch)?;
+                                    if let Err(e) = sink.on_channel_switch(target_ch) {
+                                        // Secondary disconnect cleanup failure must not mask the primary channel-switch error.
+                                        let _ = self.handle_disconnection(now_ms, sink);
+                                        return Err(e);
+                                    }
                                 }
-                                sink.on_associated_bssid(target)?;
+                                if let Err(e) = sink.on_associated_bssid(target) {
+                                    // Secondary disconnect cleanup failure must not mask the primary BSSID-update error.
+                                    let _ = self.handle_disconnection(now_ms, sink);
+                                    return Err(e);
+                                }
                                 self.clear_bssid_failure(target);
                                 self.state = StaState::Connected;
                                 self.last_beacon_ms = now_ms.max(1);
@@ -10318,6 +10326,152 @@ mod tests {
         let err = fsm
             .handle_rx_mpdu(&commit_frame[..commit_len], -45, 310, &mut sink, |_| {})
             .expect_err("SaeCommitWait confirm TX failure must return primary error");
+        assert_eq!(err, StaError::BufferTooSmall);
+        assert_eq!(fsm.state(), StaState::Disconnected);
+    }
+
+    #[test]
+    fn test_logic_140_ft_reassoc_wait_sink_errors_disconnect() {
+        use crate::roam_11kvr::{build_ftie_with_mic, build_mdie, compute_ftie_mic, FtieMicInputs};
+        use esp32_wpa2::ft::{derive_pmk_r0, derive_pmk_r1, derive_ptk_ft};
+
+        struct FtSinkErrorMock {
+            fail_channel_switch: bool,
+            fail_associated_bssid: bool,
+        }
+
+        impl StaTxSink for FtSinkErrorMock {
+            fn send_mpdu(
+                &mut self,
+                _mpdu: &[u8],
+                _rate: WifiPhyRate,
+                _is_mgmt: bool,
+                _now_ms: u64,
+            ) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_channel_switch(&mut self, _channel: u8) -> Result<(), StaError> {
+                if self.fail_channel_switch {
+                    Err(StaError::BufferTooSmall)
+                } else {
+                    Ok(())
+                }
+            }
+            fn on_scan_rx_policy(&mut self) -> Result<(), StaError> {
+                Ok(())
+            }
+            fn on_associated_bssid(&mut self, _bssid: [u8; 6]) -> Result<(), StaError> {
+                if self.fail_associated_bssid {
+                    Err(StaError::BufferTooSmall)
+                } else {
+                    Ok(())
+                }
+            }
+            fn hw_random_u32(&mut self) -> Result<u32, StaError> {
+                Ok(0x1357_2468)
+            }
+        }
+
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let ap1 = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+        let ap2 = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02];
+        let mdid = [0xAA, 0xBB];
+        let r0kh_id = b"r0kh";
+        let pmk = [0x33u8; 32];
+        let (r0, r0_name) = derive_pmk_r0(&pmk, b"FtRoam", mdid, r0kh_id, sta_mac).expect("r0");
+        let (r1, _) = derive_pmk_r1(&r0, &r0_name, ap2, sta_mac).expect("r1");
+        let snonce = [0x21u8; 32];
+        let anonce = [0x43u8; 32];
+        let ptk_ft = derive_ptk_ft(&r1, &snonce, &anonce, ap2, sta_mac).expect("ptk_ft");
+
+        let mut rsn_ie = [0u8; 32];
+        let rsn_len = esp32_wpa2::ie::gen_wpa_ie(
+            WPA_PROTO_RSN,
+            WPA_CIPHER_CCMP,
+            WPA_CIPHER_CCMP,
+            WPA_KEY_MGMT_FT_PSK,
+            0,
+            0,
+            &mut rsn_ie,
+        )
+        .expect("rsn ie");
+        let mut resp = [0u8; 192];
+        resp[0] = 0x30;
+        resp[4..10].copy_from_slice(&sta_mac);
+        resp[10..16].copy_from_slice(&ap2);
+        resp[16..22].copy_from_slice(&ap2);
+        resp[24..26].copy_from_slice(&0x0411u16.to_le_bytes());
+        resp[28..30].copy_from_slice(&(3u16 | 0xC000).to_le_bytes());
+        let mut off = 30;
+        let rsne_off = off;
+        resp[off..off + rsn_len].copy_from_slice(&rsn_ie[..rsn_len]);
+        off += rsn_len;
+        let mdie_off = off;
+        off += build_mdie(&mut resp[off..], mdid, 0x01);
+        let ftie_off = off;
+        off += build_ftie_with_mic(
+            &mut resp[off..],
+            3u16 << 8,
+            &[0u8; 16],
+            &anonce,
+            &snonce,
+            Some(&ap2),
+            Some(r0kh_id),
+        );
+        let mic = compute_ftie_mic(
+            &ptk_ft.kck,
+            &FtieMicInputs {
+                sta_addr: sta_mac,
+                ap_addr: ap2,
+                transaction_seq: 6,
+                rsne: &resp[rsne_off..mdie_off],
+                mdie: &resp[mdie_off..ftie_off],
+                ftie: &resp[ftie_off..off],
+                ric: &[],
+            },
+        )
+        .expect("mic");
+        resp[ftie_off + 4..ftie_off + 20].copy_from_slice(&mic);
+
+        // 1. on_channel_switch failure must disconnect and return primary error.
+        let mut fsm = StaMacCore::new(sta_mac);
+        fsm.force_open_connected_for_test(ap1);
+        fsm.active_key_mgmt = WPA_KEY_MGMT_FT_PSK;
+        fsm.ft_mdid = Some((mdid, 0x01));
+        fsm.ft_target_bssid = Some(ap2);
+        fsm.ft_target_channel = 6;
+        fsm.ft_snonce = snonce;
+        fsm.ft_anonce = anonce;
+        fsm.ft_pending_ptk = Some(ptk_ft.clone());
+        fsm.state = StaState::ReassocWait;
+        let mut sink = FtSinkErrorMock {
+            fail_channel_switch: true,
+            fail_associated_bssid: false,
+        };
+        let err = fsm
+            .handle_rx_mpdu(&resp[..off], -45, 9_000, &mut sink, |_| {})
+            .expect_err("channel switch error must propagate");
+        assert_eq!(err, StaError::BufferTooSmall);
+        assert_eq!(fsm.state(), StaState::Disconnected);
+
+        // 2. on_associated_bssid failure must disconnect and return primary error.
+        let mut fsm = StaMacCore::new(sta_mac);
+        fsm.force_open_connected_for_test(ap1);
+        fsm.active_key_mgmt = WPA_KEY_MGMT_FT_PSK;
+        fsm.ft_mdid = Some((mdid, 0x01));
+        fsm.ft_target_bssid = Some(ap2);
+        fsm.ft_target_channel = 6;
+        fsm.ft_snonce = snonce;
+        fsm.ft_anonce = anonce;
+        fsm.ft_pending_ptk = Some(ptk_ft);
+        fsm.state = StaState::ReassocWait;
+        let mut sink = FtSinkErrorMock {
+            fail_channel_switch: false,
+            fail_associated_bssid: true,
+        };
+        let err = fsm
+            .handle_rx_mpdu(&resp[..off], -45, 9_100, &mut sink, |_| {})
+            .expect_err("associated bssid error must propagate");
         assert_eq!(err, StaError::BufferTooSmall);
         assert_eq!(fsm.state(), StaState::Disconnected);
     }
