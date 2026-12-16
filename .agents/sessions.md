@@ -2,6 +2,13 @@
 
 > **CRITICAL RULE:** All new entries MUST be prepended directly below this block using the `## YYYY-MM-DD HH:MM | Antigravity | [project-tag] Session Title` header format (`[project-tag]` matches `[a-zA-Z0-9_-]+` so `wakeup_bootstrap.py` extracts `recent_project_tags`). When an agent wakes up, it reads the top entry. When it sleeps (`/goodbye`), it prepends the top entry.
 
+## 2026-12-15 20:08 | Antigravity (IDE) | [esp32-wifi-mac-rs] Sync upstream Waves 1-23 audit remediations and verify branch alignment
+**Scope**: Fast-forwarded local main from 5ecd8d8 to origin/main a09aff2 (integrating 23-wave audit remediations, STA TX telemetry backport, and Rust 1.92/1.99 compat fixes), verified zero open PRs, and finalized session handoff.
+- **Key Outcomes**:
+  - Fast-forwarded main cleanly to a09aff2 (41 upstream commits); verified 0 secrets, 0 scratch artifacts, and 0 open PRs.
+  - **Repo & Hygiene Telemetry**: branch `main` (github_synced) | hygiene `0 secrets, 0 scratch`
+- **Next-Session Handoff Notes**: Branch main is clean and synced with origin/main. Next optional work: hardware A-MPDU TX throughput and multi-SoC HIL validation.
+
 ## 2026-12-15 14:14 | Antigravity (IDE) | [esp32-wifi-mac-rs] Full-Stack Sync, Swarm Deep Code Audit & 169-Finding Remediation
 **Scope**: Synchronized main with origin/main (5ecd8d8), ran full swarm deep-code-audit across 110 files (93,216 LOC), and remediated all 169 active findings across 23 waves plus deferred LOGIC-051.
 - **Key Outcomes**:
