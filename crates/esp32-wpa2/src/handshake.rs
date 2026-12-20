@@ -3400,11 +3400,11 @@ mod tests {
         assert_eq!(err_oversized, Err(HandshakeError::BadParam));
         assert_eq!(sm.bssid, initial_bssid);
 
-        let unparseable = [0x30u8, 0x01, 0x00];
+        let unparsable = [0x30u8, 0x01, 0x00];
         let err_unparseable = sm.on_ft_roam_completed(
             [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x05],
             WPA_KEY_MGMT_FT_PSK,
-            Some(&unparseable),
+            Some(&unparsable),
             0x0080,
             &[0x11; 16],
             &[0x22; 16],

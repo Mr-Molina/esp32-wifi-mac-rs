@@ -2352,8 +2352,8 @@ impl ApMacCore {
                 let outcome = self.clients[slot_idx].as_mut().and_then(|client| {
                     if client.state == ApClientState::SaeCommitSent {
                         let (mut pmk, own_confirm) =
-                            client.sae.as_mut().and_then(&try_sae_confirm).or_else(|| {
-                                client.pending_sae.as_mut().and_then(&try_sae_confirm)
+                            client.sae.as_mut().and_then(try_sae_confirm).or_else(|| {
+                                client.pending_sae.as_mut().and_then(try_sae_confirm)
                             })?;
                         client.pmk = pmk;
                         zeroize_bytes(&mut pmk);
