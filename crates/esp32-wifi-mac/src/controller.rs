@@ -774,6 +774,11 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         }
     }
 
+    /// Enables or disables early scan exit once a matching candidate is found.
+    pub fn set_early_scan_exit(&mut self, enabled: bool) {
+        self.tx.get_mut().sta.set_early_scan_exit(enabled);
+    }
+
     /// Precomputes and caches the WPA2 PMK for `config` ahead of [`Self::connect`].
     pub fn warm_pmk_cache(&mut self, config: &StaConnectConfig) -> Result<(), DriverError> {
         self.tx
