@@ -21,6 +21,7 @@ use crate::dma_ring::WifiDmaBuffers;
 use crate::dma_ring::WifiDmaStorage;
 use crate::dma_ring::WifiRxCtrl;
 use crate::dma_ring::WifiTxSlot;
+use crate::dma_ring::DEFAULT_RX_SLOTS;
 use crate::lmac_mmio::LmacError;
 use crate::lmac_mmio::LmacHal;
 use crate::lmac_mmio::TxCrypto;
@@ -2073,7 +2074,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> Esp32StaWifiDriver<C, B, Dynami
     pub fn init_in_place_with_external_dma<'a>(
         slot: &'a mut MaybeUninit<Self>,
         bus: B,
-        rx_ring: &'static mut crate::dma_ring::WifiRxRing<8, 1600>,
+        rx_ring: &'static mut crate::dma_ring::WifiRxRing<DEFAULT_RX_SLOTS, 1600>,
         tx_slot: &'static mut WifiTxSlot<1600>,
     ) -> &'a mut Self {
         let ptr = slot.as_mut_ptr();
@@ -2169,6 +2170,41 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage + 'static>
     }
 }
 
+impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> Esp32StaWifiDriver<C, B, D> {
+    /// Drains raw MPDUs queued by [`crate::irq::wifi_mac_hard_isr`] through the
+    /// underlying [`crate::controller::WifiController`] without touching
+    /// `rx_ring`.
+    pub fn poll_with_isr_rx<const N: usize>(
+        &mut self,
+        now_ms: u64,
+        isr_rx: &crate::irq::IsrRawRxQueue<N>,
+        spill: Option<&dyn ExternalRxSpillQueue>,
+    ) -> Result<(), DriverError> {
+        self.controller.poll_with_isr_rx(now_ms, isr_rx, spill)
+    }
+
+    /// Marks whether [`crate::irq::wifi_mac_hard_isr`] exclusively owns the
+    /// driver's `rx_ring`.
+    pub fn set_isr_rx_owned(&mut self, owned: bool) {
+        self.controller.set_isr_rx_owned(owned);
+    }
+
+    /// Returns `true` when [`crate::irq::wifi_mac_hard_isr`] exclusively owns
+    /// the driver's `rx_ring`.
+    #[must_use]
+    pub fn is_isr_rx_owned(&self) -> bool {
+        self.controller.is_isr_rx_owned()
+    }
+
+    /// Returns the raw pointer to the driver's [`WifiRxRing`](crate::dma_ring::WifiRxRing)
+    /// for [`WifiIsrContext`](crate::irq::WifiIsrContext) registration without
+    /// creating an aliasing `&mut` reference.
+    #[must_use]
+    pub fn rx_ring_raw_ptr(&mut self) -> *mut crate::dma_ring::WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
+        self.controller.rx_ring_raw_ptr()
+    }
+}
+
 impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> core::ops::Deref
     for Esp32StaWifiDriver<C, B, D>
 {
@@ -2251,12 +2287,12 @@ mod tests {
         std::boxed::Box::into_pin(init_box)
     }
 
-    /// Test-only shadow layout matching `#[repr(C, align(4))] WifiRxRing<8, 1600>`
+    /// Test-only shadow layout matching `#[repr(C, align(4))] WifiRxRing<DEFAULT_RX_SLOTS, 1600>`
     /// so driver tests can simulate hardware DMA writes into HW-owned slots.
     #[repr(C, align(4))]
     struct MockRxRingLayout {
-        descs: core::cell::UnsafeCell<[WifiRxDmaDesc; 8]>,
-        buffers: core::cell::UnsafeCell<[DmaBuffer<1600>; 8]>,
+        descs: core::cell::UnsafeCell<[WifiRxDmaDesc; DEFAULT_RX_SLOTS]>,
+        buffers: core::cell::UnsafeCell<[DmaBuffer<1600>; DEFAULT_RX_SLOTS]>,
         head: usize,
         tail: usize,
         armed: bool,
@@ -2272,23 +2308,23 @@ mod tests {
         desc_payload_len: usize,
         body: &[u8],
     ) {
-        assert!(idx < 8);
+        assert!(idx < DEFAULT_RX_SLOTS);
         assert_eq!(
-            core::mem::size_of::<WifiRxRing<8, 1600>>(),
+            core::mem::size_of::<WifiRxRing<DEFAULT_RX_SLOTS, 1600>>(),
             core::mem::size_of::<MockRxRingLayout>()
         );
         assert_eq!(
-            core::mem::align_of::<WifiRxRing<8, 1600>>(),
+            core::mem::align_of::<WifiRxRing<DEFAULT_RX_SLOTS, 1600>>(),
             core::mem::align_of::<MockRxRingLayout>()
         );
         let desc_len = (RX_CTRL_LEN + desc_payload_len) as u32;
         let ring_ptr =
             core::ptr::addr_of_mut!(*driver.controller.rx_ring_mut()).cast::<MockRxRingLayout>();
         // JUSTIFICATION: Driver-level test simulating hardware DMA completion
-        // into an armed `WifiRxRing<8, 1600>` slot via its `#[repr(C, align(4))]`
+        // into an armed `WifiRxRing<DEFAULT_RX_SLOTS, 1600>` slot via its `#[repr(C, align(4))]`
         // `UnsafeCell` storage.
         // SAFETY: `MockRxRingLayout` has identical `#[repr(C, align(4))]` field
-        // order, size, and alignment as `WifiRxRing<8, 1600>`, `idx < 8`, and
+        // order, size, and alignment as `WifiRxRing<DEFAULT_RX_SLOTS, 1600>`, `idx < DEFAULT_RX_SLOTS`, and
         // `driver` is exclusively borrowed in a single-threaded host test.
         unsafe {
             let b = &mut (*(*ring_ptr).buffers.get())[idx].0;
@@ -2497,7 +2533,7 @@ mod tests {
             core::ptr::addr_of_mut!(*driver.controller.rx_ring_mut()).cast::<MockRxRingLayout>();
         // JUSTIFICATION: Host test simulates hardware writing a multi-descriptor
         // SOF-only slot without EOF into `WifiRxRing`.
-        // SAFETY: `MockRxRingLayout` matches `WifiRxRing<8, 1600>` layout.
+        // SAFETY: `MockRxRingLayout` matches `WifiRxRing<DEFAULT_RX_SLOTS, 1600>` layout.
         unsafe {
             let d0 = &mut (*(*ring_ptr).descs.get())[0];
             let word0 = WifiRxDmaDesc::SOF_BIT | ((1600u32 & 0x0FFF) << 12) | (1600u32 & 0x0FFF);
@@ -2990,7 +3026,7 @@ mod tests {
         let ring_ptr =
             core::ptr::addr_of_mut!(*driver.controller.rx_ring_mut()).cast::<MockRxRingLayout>();
         // JUSTIFICATION: Host test injects a multi-descriptor SOF-only slot.
-        // SAFETY: `MockRxRingLayout` matches `WifiRxRing<8, 1600>` layout.
+        // SAFETY: `MockRxRingLayout` matches `WifiRxRing<DEFAULT_RX_SLOTS, 1600>` layout.
         unsafe {
             let d2 = &mut (*(*ring_ptr).descs.get())[2];
             let word0 = WifiRxDmaDesc::SOF_BIT | ((1600u32 & 0x0FFF) << 12) | (1600u32 & 0x0FFF);
@@ -4024,7 +4060,7 @@ mod tests {
         let burst = MAX_RX_PER_POLL.min(AP_RX_ETH_QUEUE_CAP);
         let head = drv.controller.rx_ring_mut().head_index();
         for offset in 0..burst {
-            let slot = (head + offset) % 8;
+            let slot = (head + offset) % DEFAULT_RX_SLOTS;
             let mut eth = [0u8; 24];
             eth[0..6].copy_from_slice(&ap_mac);
             eth[6..12].copy_from_slice(&sta_mac);
@@ -4079,7 +4115,7 @@ mod tests {
             // 5-frame batch -> 5 per-descriptor reloads.
             let head2 = drv.controller.rx_ring_mut().head_index();
             for offset in 0..5usize {
-                let slot = (head2 + offset) % 8;
+                let slot = (head2 + offset) % DEFAULT_RX_SLOTS;
                 let mut eth = [0u8; 20];
                 eth[0..6].copy_from_slice(&ap_mac);
                 eth[6..12].copy_from_slice(&sta_mac);
@@ -4890,7 +4926,7 @@ mod tests {
         // Enqueue an `RX_ETH_QUEUE_CAP`-slot CCMP RX burst starting at current ring head.
         let start_head = drv.controller.rx_ring_mut().head_index();
         for offset in 0..RX_ETH_QUEUE_CAP {
-            let slot = (start_head + offset) % 8;
+            let slot = (start_head + offset) % DEFAULT_RX_SLOTS;
             let pn = (offset + 1) as u64;
             let mut hdr = [0u8; 24];
             hdr[0] = 0x08;
@@ -4932,7 +4968,7 @@ mod tests {
         assert_eq!(drv.rx_queue_len(), RX_ETH_QUEUE_CAP);
         assert_eq!(drv.rx_dropped_overflow(), 0);
         assert_eq!(drv.controller.rx_ring_mut().pop_received(), RxPop::Empty);
-        for slot in 0..8usize {
+        for slot in 0..DEFAULT_RX_SLOTS {
             assert!(drv
                 .controller
                 .rx_ring_mut()
@@ -5572,7 +5608,7 @@ mod tests {
             &mut beacon,
         )
         .expect("beacon");
-        let slot1 = (slot0 + 1) % 8;
+        let slot1 = (slot0 + 1) % DEFAULT_RX_SLOTS;
         sim_hw_rx_slot(
             drv,
             slot1,
@@ -5739,7 +5775,7 @@ mod tests {
         let head = drv.controller.rx_ring_mut().head_index();
         for i in 0..2usize {
             let mpdu = build_tods_data((100 + i) as u8, (100 + i) as u16);
-            sim_hw_rx_slot(drv, (head + i) % 8, 0xD8, 0, 42, 42, &mpdu);
+            sim_hw_rx_slot(drv, (head + i) % DEFAULT_RX_SLOTS, 0xD8, 0, 42, 42, &mpdu);
         }
 
         let spill = FixedSpillQueue::new();
@@ -6223,6 +6259,76 @@ mod tests {
         );
 
         drv.shutdown();
+        crate::phy_bridge::host_mock_reset();
+    }
+
+    #[test]
+    fn esp32_sta_wifi_driver_isr_rx_methods_drain_queue_8() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let sta_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
+        let bssid = [0x02, 0x00, 0x00, 0x00, 0x00, 0x22];
+        let src_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x33];
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+
+        let mut drv = alloc_test_driver(bus);
+        let _ = drv
+            .as_mut()
+            .init_pinned(Some(sta_mac))
+            .expect("init_pinned");
+
+        // SAFETY: Test stays pinned inside `drv` and does not move it.
+        let drv_mut = unsafe { drv.as_mut().get_unchecked_mut() };
+        assert!(!drv_mut.is_isr_rx_owned());
+        drv_mut.set_isr_rx_owned(true);
+        assert!(drv_mut.is_isr_rx_owned());
+
+        let raw_queue = std::boxed::Box::new(crate::irq::IsrRawRxQueue::<8>::new());
+        let mut mpdu = [0u8; 40];
+        mpdu[0] = 0x08;
+        mpdu[1] = 0x02;
+        mpdu[4..10].copy_from_slice(&sta_mac);
+        mpdu[10..16].copy_from_slice(&bssid);
+        mpdu[16..22].copy_from_slice(&src_mac);
+        mpdu[24..30].copy_from_slice(&[0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00]);
+        mpdu[30..32].copy_from_slice(&[0x08, 0x00]);
+
+        for seq in 0u8..7 {
+            let rx_ring = drv_mut.rx_ring_raw_ptr();
+            // SAFETY: ISR is not running concurrently in this single-threaded test.
+            let ring_idx = unsafe { (*rx_ring).head_index() };
+            mpdu[22] = seq;
+            sim_hw_rx_slot(drv_mut, ring_idx, 40, 0, 44, 40, &mpdu);
+            drv_mut
+                .lmac_mut()
+                .bus_mut()
+                .write_reg(crate::regs::INT_STATUS_REG, crate::regs::INT_RX_MASK);
+            let isr_bus: &dyn crate::irq::IsrMmioBus = drv_mut.lmac().bus();
+            // SAFETY: `rx_ring`, `raw_queue`, and `isr_bus` remain valid for the ISR call.
+            let mut isr_ctx = unsafe {
+                crate::irq::WifiIsrContext::new(rx_ring, Some(&*raw_queue), Some(isr_bus))
+            };
+            // SAFETY: `isr_ctx` pointers remain valid for the duration of the ISR call.
+            unsafe {
+                crate::irq::wifi_mac_hard_isr(&mut isr_ctx);
+            }
+        }
+
+        assert_eq!(raw_queue.len(), 7);
+        drv_mut
+            .poll_with_isr_rx(200, &raw_queue, None)
+            .expect("poll_with_isr_rx with N=8");
+        assert!(raw_queue.is_empty());
+        assert_eq!(drv_mut.take_rx_diag_snapshot().0, 7);
+
+        drv_mut.set_isr_rx_owned(false);
+        assert!(!drv_mut.is_isr_rx_owned());
+        drv_mut.shutdown();
         crate::phy_bridge::host_mock_reset();
     }
 }

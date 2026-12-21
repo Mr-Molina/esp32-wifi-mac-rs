@@ -22,6 +22,7 @@ use crate::dma_ring::WifiDmaStorage;
 use crate::dma_ring::WifiRxCtrl;
 use crate::dma_ring::WifiRxRing;
 use crate::dma_ring::WifiTxSlot;
+use crate::dma_ring::DEFAULT_RX_SLOTS;
 use crate::lmac_mmio::HardwareWifiMmioBus;
 use crate::lmac_mmio::LmacError;
 use crate::lmac_mmio::LmacHal;
@@ -375,7 +376,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> WifiController<C, B, DynamicWif
         slot: &'a mut MaybeUninit<Self>,
         bus: B,
         ext_dma: Option<(
-            &'static mut WifiRxRing<8, 1600>,
+            &'static mut WifiRxRing<DEFAULT_RX_SLOTS, 1600>,
             &'static mut WifiTxSlot<1600>,
         )>,
     ) -> &'a mut Self {
@@ -386,7 +387,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> WifiController<C, B, DynamicWif
         // properly aligned, and every field is initialized before `assume_init_mut`.
         unsafe {
             let rx_ring_slot = &mut *core::ptr::addr_of_mut!((*ptr).rx_ring)
-                .cast::<MaybeUninit<DmaBacking<WifiRxRing<8, 1600>>>>();
+                .cast::<MaybeUninit<DmaBacking<WifiRxRing<DEFAULT_RX_SLOTS, 1600>>>>();
             let tx_slot = &mut *core::ptr::addr_of_mut!((*ptr).tx)
                 .cast::<MaybeUninit<TxCell<C, B, DynamicWifiDma>>>();
             match ext_dma {
@@ -417,7 +418,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> WifiController<C, B, DynamicWif
     pub fn init_in_place_with_external_dma<'a>(
         slot: &'a mut MaybeUninit<Self>,
         bus: B,
-        rx_ring: &'static mut WifiRxRing<8, 1600>,
+        rx_ring: &'static mut WifiRxRing<DEFAULT_RX_SLOTS, 1600>,
         tx_slot: &'static mut WifiTxSlot<1600>,
     ) -> &'a mut Self {
         Self::init_in_place_dynamic(slot, bus, Some((rx_ring, tx_slot)))
@@ -1270,7 +1271,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
     /// Polls RX descriptors, advances asynchronous TX retries/completions,
     /// handles incoming frames, and advances timers.
     pub fn poll(&mut self, now_ms: u64) -> Result<(), DriverError> {
-        self.poll_inner(now_ms, None, None)
+        self.poll_inner(now_ms, None, None::<&crate::irq::IsrRawRxQueue<0>>)
     }
 
     /// Polls RX descriptors and spills overflow decapsulated Ethernet frames
@@ -1280,17 +1281,17 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         now_ms: u64,
         spill: &dyn ExternalRxSpillQueue,
     ) -> Result<(), DriverError> {
-        self.poll_inner(now_ms, Some(spill), None)
+        self.poll_inner(now_ms, Some(spill), None::<&crate::irq::IsrRawRxQueue<0>>)
     }
 
     /// Drains raw MPDUs queued by [`crate::irq::wifi_mac_hard_isr`] through
     /// [`StaMacCore::handle_rx_mpdu_into`] and [`ApMacCore::handle_rx_mpdu`],
     /// spilling overflow decapsulated Ethernet frames into `spill` without
     /// touching `self.rx_ring` (which remains exclusively owned by the ISR).
-    pub fn poll_with_isr_rx(
+    pub fn poll_with_isr_rx<const N: usize>(
         &mut self,
         now_ms: u64,
-        isr_rx: &crate::irq::IsrRawRxQueue,
+        isr_rx: &crate::irq::IsrRawRxQueue<N>,
         spill: Option<&dyn ExternalRxSpillQueue>,
     ) -> Result<(), DriverError> {
         self.poll_inner(now_ms, spill, Some(isr_rx))
@@ -1428,7 +1429,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
     /// [`WifiIsrContext`](crate::irq::WifiIsrContext) registration without
     /// creating an aliasing `&mut` reference.
     #[must_use]
-    pub fn rx_ring_raw_ptr(&mut self) -> *mut WifiRxRing<8, 1600> {
+    pub fn rx_ring_raw_ptr(&mut self) -> *mut WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
         self.rx_ring.as_rx_ring_ptr()
     }
 
@@ -1437,11 +1438,11 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
     // DEVIATION R8-8: Optional `esp-now` Cargo feature branches remain inside `poll_inner` TX/RX dispatch. Approved by Jose Molina on 2026-12-14.
     // DEVIATION R9-1: `esp-now` TX slot completion and retry submission require `unsafe` pinned-DMA slot calls. Approved by Jose Molina on 2026-12-14.
     // DEVIATION R9-6: Trait object `&dyn ExternalRxSpillQueue` preserves zero-recursion external RX spill queue interface. Approved by Jose Molina on 2026-12-14.
-    fn poll_inner(
+    fn poll_inner<const N: usize>(
         &mut self,
         now_ms: u64,
         spill: Option<&dyn ExternalRxSpillQueue>,
-        isr_rx: Option<&crate::irq::IsrRawRxQueue>,
+        isr_rx: Option<&crate::irq::IsrRawRxQueue<N>>,
     ) -> Result<(), DriverError> {
         let prev_sta_connected = {
             let tx = self.tx.get_mut();
@@ -1462,7 +1463,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         let mut rx_drained_empty = true;
         if let Some(isr_queue) = isr_rx {
             let mut mpdu_buf = [0u8; crate::irq::ISR_RAW_MPDU_MAX];
-            for _ in 0..crate::irq::ISR_RAW_RX_CAP {
+            for _ in 0..N.saturating_sub(1) {
                 let Some((ctrl, len)) = isr_queue.pop(&mut mpdu_buf) else {
                     break;
                 };
@@ -2525,6 +2526,83 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
     #[must_use]
     pub fn hw_ccmp_tx(&self) -> bool {
         self.tx.get_ref().sta.hw_ccmp_tx()
+    }
+
+    /// Enables or disables opt-in A-MPDU TX aggregation for STA data frames.
+    ///
+    /// Defaults to `false` until Classic ESP32 A-MPDU TX silicon behavior is
+    /// certified ([`crate::ampdu_tx::AMPDU_TX_HW_CERTIFIED`]).
+    pub fn set_ampdu_tx_enabled(&mut self, enabled: bool) {
+        self.tx.get_mut().sta.set_ampdu_tx_enabled(enabled);
+    }
+
+    /// Returns `true` when opt-in A-MPDU TX aggregation is enabled.
+    #[must_use]
+    pub fn ampdu_tx_enabled(&self) -> bool {
+        self.tx.get_ref().sta.ampdu_tx_enabled()
+    }
+
+    /// Assembles pending TX BlockAck MPDUs into `ampdu_slot` and submits them
+    /// on hardware TX `slot` when opt-in A-MPDU TX is enabled and eligible.
+    ///
+    /// Returns `Ok(0)` when no frames are pending (or A-MPDU TX falls back to
+    /// single-MPDU TX). Otherwise returns `Ok(subframe_count)`.
+    ///
+    /// # Safety
+    ///
+    /// `ampdu_slot` must remain pinned in internal DMA-capable SRAM
+    /// (`0x3FFA_E000..=0x3FFF_FFFF` on Xtensa) until hardware TX DMA completes
+    /// or is aborted and drained.
+    // JUSTIFICATION: Hardware A-MPDU TX DMA requires a caller-pinned internal
+    // SRAM descriptor/buffer slot outside the default `WifiDmaBuffers`.
+    pub unsafe fn submit_ampdu_burst(
+        &mut self,
+        slot: crate::regs::HwTxSlot,
+        ampdu_slot: &mut crate::ampdu_tx::AmpduTxSlot,
+        dur_us: u16,
+    ) -> Result<usize, DriverError> {
+        let tx = self.tx.get_mut();
+        if !tx.initialized {
+            return Err(DriverError::NotInitialized);
+        }
+        if !tx.sta.ampdu_tx_enabled() || !tx.sta.tx_ba().is_active() {
+            return Ok(0);
+        }
+        let rate = tx.sta.current_data_rate();
+        if !rate.is_ht() {
+            return Ok(0);
+        }
+        let (ampdu_len, subframe_cnt) = match tx.sta.tx_ba().build_ampdu_into_slot(ampdu_slot) {
+            Ok(v) => v,
+            Err(_) => return Ok(0),
+        };
+        if subframe_cnt == 0 || ampdu_len == 0 {
+            return Ok(0);
+        }
+        // JUSTIFICATION: Caller guarantees `ampdu_slot` stays pinned in
+        // internal SRAM while hardware TX DMA is in flight.
+        // SAFETY: Caller upheld the `submit_ampdu_burst` safety contract.
+        let desc_addr =
+            unsafe { ampdu_slot.tx_prepare_in_place(ampdu_len) }.map_err(DriverError::Ring)?;
+        let tx_crypto = tx.sta.data_tx_crypto();
+        if let Err(err) = tx.lmac.submit_ampdu_slot(
+            slot,
+            desc_addr,
+            ampdu_len,
+            rate,
+            dur_us,
+            tx_crypto,
+            crate::lmac_mmio::VifId::Sta,
+        ) {
+            // JUSTIFICATION: `submit_ampdu_slot` failed before triggering TX DMA,
+            // so hardware does not own `ampdu_slot`.
+            // SAFETY: Hardware TX DMA was not started for this descriptor.
+            unsafe {
+                ampdu_slot.mark_completed();
+            }
+            return Err(DriverError::Lmac(err));
+        }
+        Ok(subframe_cnt)
     }
 
     /// Sets the Wi-Fi TX power in quarter-dBm units (`0.25 dBm` per step).
@@ -3614,12 +3692,12 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
     }
 
     #[cfg(test)]
-    pub(crate) fn rx_ring(&self) -> &WifiRxRing<8, 1600> {
+    pub(crate) fn rx_ring(&self) -> &WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
         self.rx_ring.as_rx_ring()
     }
 
     #[cfg(test)]
-    pub(crate) fn rx_ring_mut(&mut self) -> &mut WifiRxRing<8, 1600> {
+    pub(crate) fn rx_ring_mut(&mut self) -> &mut WifiRxRing<DEFAULT_RX_SLOTS, 1600> {
         self.rx_ring.as_rx_ring_mut()
     }
 
@@ -3729,7 +3807,7 @@ mod tests {
     }
 
     fn inject_rx_data_frame(
-        ring: &mut WifiRxRing<8, 1600>,
+        ring: &mut WifiRxRing<DEFAULT_RX_SLOTS, 1600>,
         slot_idx: usize,
         sta_mac: [u8; 6],
         bssid: [u8; 6],
@@ -3776,7 +3854,8 @@ mod tests {
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
 
-        let raw_queue = Box::new(crate::irq::IsrRawRxQueue::new());
+        let raw_queue =
+            Box::new(crate::irq::IsrRawRxQueue::<{ crate::irq::ISR_RAW_RX_CAP }>::new());
         let spill = Spill64Queue::new_boxed();
         ctrl.set_isr_rx_owned(true);
 
@@ -3833,6 +3912,64 @@ mod tests {
         let (mut sta_dev, _ap_dev) = ctrl.split_devices();
         sta_dev.attach_rx_spill(Some(&*spill));
         assert!(sta_dev.receive(Instant::from_millis(200)).is_none());
+    }
+
+    #[test]
+    fn isr_rx_generic_queue_8_drains_via_poll_with_isr_rx() {
+        let _guard = crate::phy_bridge::test_sync::lock_host_phy();
+        crate::phy_bridge::host_mock_reset();
+        crate::phy_bridge::host_mock_set_phy_enabled(true);
+
+        let sta_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
+        let bssid = [0x02, 0x00, 0x00, 0x00, 0x00, 0x22];
+        let src_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x33];
+
+        let mut bus = MockWifiMmioBus::new();
+        bus.auto_init_3d24 = true;
+        bus.auto_tx_done = true;
+
+        let mut slot = Box::new(MaybeUninit::<
+            WifiController<crate::hal::Esp32Chip, MockWifiMmioBus>,
+        >::uninit());
+        let ctrl = WifiController::init_in_place(&mut slot, bus);
+        // JUSTIFICATION: Heap-allocated controller stays pinned for test lifetime.
+        // SAFETY: `slot` is heap-allocated and not moved until drop.
+        let _ = unsafe { Pin::new_unchecked(&mut *ctrl) }
+            .init_pinned(Some(sta_mac))
+            .expect("init_pinned");
+
+        let raw_queue = Box::new(crate::irq::IsrRawRxQueue::<8>::new());
+        ctrl.set_isr_rx_owned(true);
+
+        for seq in 0u8..7 {
+            let rx_ring = ctrl.rx_ring_raw_ptr();
+            // SAFETY: ISR is not running yet in this loop iteration; `rx_ring` is valid.
+            let ring_idx = unsafe { (*rx_ring).head_index() };
+            // SAFETY: ISR is not running yet in this loop iteration; `rx_ring` is valid.
+            unsafe {
+                inject_rx_data_frame(&mut *rx_ring, ring_idx, sta_mac, bssid, src_mac, seq);
+            }
+            let tx_state = &mut ctrl.tx;
+            tx_state
+                .get_mut()
+                .lmac
+                .bus_mut()
+                .write_reg(regs::INT_STATUS_REG, regs::INT_RX_MASK);
+            let isr_bus: &dyn crate::irq::IsrMmioBus = tx_state.get_ref().lmac.bus();
+            // SAFETY: `rx_ring`, `raw_queue`, and `isr_bus` remain valid for the ISR call.
+            let mut isr_ctx =
+                unsafe { WifiIsrContext::new(rx_ring, Some(&*raw_queue), Some(isr_bus)) };
+            // SAFETY: `isr_ctx` pointers remain valid for the duration of the ISR call.
+            unsafe {
+                wifi_mac_hard_isr(&mut isr_ctx);
+            }
+        }
+
+        assert_eq!(raw_queue.len(), 7);
+        ctrl.poll_with_isr_rx(200, &raw_queue, None)
+            .expect("poll_with_isr_rx with N=8");
+        assert!(raw_queue.is_empty());
+        assert_eq!(ctrl.diag.rx_popped_total, 7);
     }
 
     #[test]
@@ -4509,8 +4646,8 @@ mod tests {
         );
 
         assert!(
-            dma_sz <= 16_384,
-            "WifiDmaBuffers ({dma_sz} B) exceeds 16 KiB budget"
+            dma_sz <= 28_672,
+            "WifiDmaBuffers ({dma_sz} B) exceeds 28 KiB budget"
         );
         assert!(
             inline_ctrl_sz.saturating_sub(ext_ctrl_sz) >= 14_000,
