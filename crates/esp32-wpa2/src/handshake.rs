@@ -1759,7 +1759,7 @@ pub fn derive_or_decode_pmk(
     if decode_hex_pmk(passphrase_or_psk, out) {
         Ok(true)
     } else if (8..=63).contains(&passphrase_or_psk.len()) {
-        if pbkdf2_hmac_sha1(passphrase_or_psk, ssid, 4096, out).is_err() {
+        if pbkdf2_hmac_sha1(passphrase_or_psk, ssid, crate::kdf::WPA2_PBKDF2_ITERS, out).is_err() {
             zeroize_bytes(out);
             return Err(HandshakeError::BadParam);
         }
