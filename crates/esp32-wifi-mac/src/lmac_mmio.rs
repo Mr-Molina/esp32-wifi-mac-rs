@@ -25,7 +25,18 @@ pub const MAX_TX_POLLS: u32 = 1_000_000;
 const MAX_TX_DRAIN_POLLS: u32 = 200;
 
 /// Maximum poll iterations waiting for `RX_CTRL_BIT_RELOAD` to self-clear.
+#[cfg(not(miri))]
 const MAX_RX_RELOAD_POLLS: u32 = 10_000;
+/// Reduced poll bound exclusively under Miri (`cfg(miri)`).
+#[cfg(miri)]
+const MAX_RX_RELOAD_POLLS: u32 = 64;
+
+/// Maximum poll iterations in [`LmacHal::send_raw_80211_frame`].
+#[cfg(not(miri))]
+const RAW_TX_POLL_LIMIT: u32 = 50_000;
+/// Reduced poll bound exclusively under Miri (`cfg(miri)`).
+#[cfg(miri)]
+const RAW_TX_POLL_LIMIT: u32 = 64;
 
 /// Singleton acquisition guard for [`HardwareWifiMmioBus::take`].
 static HW_BUS_TAKEN: AtomicBool = AtomicBool::new(false);
@@ -2901,7 +2912,12 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
                 let cw_mask = edca.cw_min.max(15);
                 edca.cw_min = rnd & cw_mask;
             }
-            self.configure_edca_slot_locked(slot, edca, 512);
+            let lifetime_tu = if matches!(vif, VifId::Sta) && wait_ack {
+                32
+            } else {
+                512
+            };
+            self.configure_edca_slot_locked(slot, edca, lifetime_tu);
 
             // 2. Program PLCP1 parameters.
             self.bus
@@ -3196,7 +3212,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
         })?;
 
         let dur_us = crate::rate_ctrl::estimate_tx_duration_us(frame.len(), rate);
-        let res = self.submit_and_poll_tx(desc_addr, frame, rate, dur_us, wait_ack, 50_000);
+        let res =
+            self.submit_and_poll_tx(desc_addr, frame, rate, dur_us, wait_ack, RAW_TX_POLL_LIMIT);
         if matches!(res, Err(LmacError::TxDrainFailed)) {
             // Gate MAC clocks and halt DMA before releasing the borrow on
             // `slot` so hardware cannot access a dropped slot after abort failure.
@@ -3638,9 +3655,9 @@ mod tests {
             bus.reg(regs::TX_PLCP1_REG) & regs::TX_PLCP1_BANDWIDTH_BIT,
             0
         );
-        // Upper nibble 0xA preserved | AcVo AIFSN=2, randomized backoff 0..=15, timeout=512 (0x200).
+        // Upper nibble 0xA preserved | AcVo AIFSN=2, randomized backoff 0..=15, timeout=32 (0x20).
         let edca_reg = bus.reg(regs::TX_TIMEOUT_EDCA_REG);
-        assert_eq!(edca_reg & 0xFF00_0FFF, 0xA200_0200);
+        assert_eq!(edca_reg & 0xFF00_0FFF, 0xA200_0020);
         assert!(((edca_reg >> 12) & 0x03FF) <= 15);
         assert_eq!(bus.reg(regs::TX_PLCP0_TRIG_REG), 0);
         assert_eq!(

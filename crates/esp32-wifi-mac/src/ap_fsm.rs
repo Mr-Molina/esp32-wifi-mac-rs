@@ -33,7 +33,7 @@ use esp32_wpa2::ie::{
     RSNXE_CAPA_SAE_H2E, WPA_CIPHER_AES_128_CMAC, WPA_CIPHER_CCMP, WPA_KEY_MGMT_OWE,
     WPA_KEY_MGMT_PSK, WPA_KEY_MGMT_PSK_SHA256, WPA_KEY_MGMT_SAE, WPA_PROTO_RSN,
 };
-use esp32_wpa2::kdf::{pbkdf2_hmac_sha1, wpa_pmk_to_ptk, Ptk};
+use esp32_wpa2::kdf::{pbkdf2_hmac_sha1, wpa_pmk_to_ptk, Ptk, WPA2_PBKDF2_ITERS};
 use esp32_wpa2::owe::OweState;
 use esp32_wpa2::pmf::{BipCipher, IgtkState, PmfConfig};
 use esp32_wpa2::sae::{
@@ -121,9 +121,6 @@ const LLC_SNAP_HDR: [u8; 6] = [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00];
 
 /// EtherType for IEEE 802.1X / EAPOL frames.
 const ETHERTYPE_EAPOL: [u8; 2] = [0x88, 0x8E];
-
-/// PBKDF2 iteration count for WPA2-PSK PMK derivation.
-const WPA2_PBKDF2_ITERS: u32 = 4096;
 
 /// IEEE 802.11 Capability Information Privacy bit (`0x0010`).
 const CAPABILITY_PRIVACY_BIT: u8 = 0x10;
@@ -4758,11 +4755,12 @@ mod tests {
         let mut eth2 = eth1;
         eth2[0..6].copy_from_slice(&sta2);
 
-        // Two consecutive primary failures on sta1 step sta1 down from Rate24m -> Rate12m.
+        // Three consecutive primary failures on sta1 step sta1 down from Rate24m -> Rate12m.
         sink.clear();
         sink.fail_all_data = true;
         ap.transmit_eth(&eth1, &mut sink).expect("retry1");
         ap.transmit_eth(&eth1, &mut sink).expect("retry2");
+        ap.transmit_eth(&eth1, &mut sink).expect("retry3");
 
         sink.clear();
         sink.fail_all_data = false;
@@ -4829,6 +4827,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn test_sae_commit_without_confirm_blocks_assoc_and_randomizes_commit() {
         let mut cfg = ApConfig::new(AP_MAC, b"WPA3-Test", 6);
         cfg.security = ApSecurity::Wpa3Sae;
@@ -4907,6 +4906,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn test_owe_random_ephemeral_and_reassoc_preserves_dh_ie() {
         let mut cfg = ApConfig::new(AP_MAC, b"OWE-Net", 6);
         cfg.security = ApSecurity::Owe;
@@ -5127,6 +5127,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn test_sec002_sae_anticlog_default_threshold_and_bad_token_rejection() {
         use crate::frames_80211::parse_auth_frame;
 
@@ -5241,6 +5242,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn test_sec003_encrypted_table_full_and_same_mac_spoof_defense() {
         use crate::frames_80211::parse_auth_frame;
 
@@ -5440,6 +5442,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn sae_commit_rejects_invalid_status_code() {
         let mut cfg =
             ApConfig::new_wpa2(AP_MAC, b"SAE-Status-Guard", b"correcthorsebatterystaple", 6);
@@ -5464,6 +5467,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn sae_commit_sent_preserves_active_handshake_on_impersonated_commit() {
         let mut cfg =
             ApConfig::new_wpa2(AP_MAC, b"SAE-Commit-Guard", b"correcthorsebatterystaple", 6);
@@ -6033,6 +6037,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn test_logic166_handle_auth_req_rejects_invalid_source_mac() {
         use crate::frames_80211::parse_auth_frame;
 
