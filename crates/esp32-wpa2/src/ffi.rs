@@ -560,7 +560,7 @@ pub unsafe extern "C" fn wpa_deattach() -> u8 {
     // JUSTIFICATION: Unregistering EAPOL TX completion callback with driver.
     // SAFETY: Passing None unregisters the callback safely.
     unsafe {
-        driver::esp_wifi_register_eapol_txdonecb_internal(None);
+        let _ = driver::esp_wifi_register_eapol_txdonecb_internal(None);
     }
     with_state(|state| {
         state.sm.reset();
@@ -635,8 +635,8 @@ pub unsafe extern "C" fn wpa_sta_connect(bssid: *mut u8) -> c_int {
         // JUSTIFICATION: Unsetting application IEs for open network connection.
         // SAFETY: Driver functions handle unsetting IEs cleanly.
         unsafe {
-            driver::esp_wifi_unset_appie_internal(3);
-            driver::esp_wifi_unset_appie_internal(4);
+            let _ = driver::esp_wifi_unset_appie_internal(3);
+            let _ = driver::esp_wifi_unset_appie_internal(4);
             return driver::esp_wifi_sta_connect_internal(bssid);
         }
     } else {
@@ -804,7 +804,7 @@ pub unsafe extern "C" fn wpa_sta_connect(bssid: *mut u8) -> c_int {
     let connect_res = with_state(|state| {
         if state.pmk_caching_disabled {
             state.sm.clear_pmk();
-            pmk_opt?;
+            let _ = pmk_opt?;
         }
         state.own_mac = own_mac;
         state.bssid = bssid_arr;
@@ -847,7 +847,7 @@ pub unsafe extern "C" fn wpa_sta_connect(bssid: *mut u8) -> c_int {
     // SAFETY: assoc_buf_copy holds assoc_len bytes (validated <= len and u16);
     // driver copies on flag == 0.
     unsafe {
-        driver::esp_wifi_unset_appie_internal(opp_type);
+        let _ = driver::esp_wifi_unset_appie_internal(opp_type);
         let set_rc =
             driver::esp_wifi_set_appie_internal(ie_type, assoc_buf_copy.as_ptr(), assoc_len_u16, 0);
         if set_rc != 0 {
@@ -1134,7 +1134,7 @@ pub unsafe extern "C" fn esp_supplicant_deinit() -> c_int {
     // JUSTIFICATION: Calling wpa_deattach to unregister EAPOL TX callback.
     // SAFETY: Internal function with static callback cleanup.
     unsafe {
-        wpa_deattach();
+        let _ = wpa_deattach();
     }
     // 3. Clear and volatile-zeroize supplicant state after callbacks quiesce.
     with_state(|state| {
@@ -1151,7 +1151,7 @@ pub unsafe extern "C" fn esp_supplicant_deinit() -> c_int {
     // SAFETY: Driver functions handle unsetting IEs cleanly.
     unsafe {
         for t in 0..15u8 {
-            driver::esp_wifi_unset_appie_internal(t);
+            let _ = driver::esp_wifi_unset_appie_internal(t);
         }
     }
     if ret == 0 {
@@ -2181,8 +2181,8 @@ mod tests {
         // JUSTIFICATION: Initializing supplicant before connection test.
         // SAFETY: Supplicant init has static lifetime.
         unsafe {
-            esp_supplicant_init();
-            wpa_attach();
+            assert_eq!(esp_supplicant_init(), 0);
+            assert_eq!(wpa_attach(), 1);
         }
 
         driver::with_mock(|m| {
@@ -2228,8 +2228,8 @@ mod tests {
         // JUSTIFICATION: Initializing supplicant for TX completion tests.
         // SAFETY: Standard test setup sequence.
         unsafe {
-            esp_supplicant_init();
-            wpa_attach();
+            assert_eq!(esp_supplicant_init(), 0);
+            assert_eq!(wpa_attach(), 1);
         }
 
         // JUSTIFICATION: Testing null pointer guard in eapol_txcb.
@@ -2366,8 +2366,8 @@ mod tests {
         // JUSTIFICATION: Initializing supplicant for full lifecycle test.
         // SAFETY: Standard test setup sequence.
         unsafe {
-            esp_supplicant_init();
-            wpa_attach();
+            assert_eq!(esp_supplicant_init(), 0);
+            assert_eq!(wpa_attach(), 1);
         }
 
         driver::with_mock(|m| {
@@ -2569,8 +2569,8 @@ mod tests {
         // JUSTIFICATION: Initializing supplicant for test.
         // SAFETY: Standard test setup sequence.
         unsafe {
-            esp_supplicant_init();
-            wpa_attach();
+            assert_eq!(esp_supplicant_init(), 0);
+            assert_eq!(wpa_attach(), 1);
         }
         driver::with_mock(|m| {
             m.is_wpa = false;
@@ -2610,8 +2610,8 @@ mod tests {
         // JUSTIFICATION: Initializing supplicant for test.
         // SAFETY: Standard test setup sequence.
         unsafe {
-            esp_supplicant_init();
-            wpa_attach();
+            assert_eq!(esp_supplicant_init(), 0);
+            assert_eq!(wpa_attach(), 1);
         }
         driver::with_mock(|m| {
             m.is_wpa = false;
@@ -2701,8 +2701,8 @@ mod tests {
             // JUSTIFICATION: Initializing supplicant for key-install fault injection test.
             // SAFETY: Standard test setup sequence.
             unsafe {
-                esp_supplicant_init();
-                wpa_attach();
+                assert_eq!(esp_supplicant_init(), 0);
+                assert_eq!(wpa_attach(), 1);
             }
 
             let psk_hex = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\0";
@@ -2884,7 +2884,7 @@ mod tests {
         // JUSTIFICATION: Re-attaching with healthy mock driver.
         // SAFETY: Synchronized global test state.
         unsafe {
-            esp_supplicant_init();
+            assert_eq!(esp_supplicant_init(), 0);
             assert_eq!(wpa_attach(), 1);
         }
         let psk_hex = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\0";

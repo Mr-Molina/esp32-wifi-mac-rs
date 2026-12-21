@@ -49,8 +49,8 @@ multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
 deny = [
-    { crate = "heapless@<0.9.0", wrappers = ["embassy-sync"], reason = "Block direct workspace use of heapless <0.9.0 (RUSTSEC-2026-0574..0582); transitive-only via embassy-sync/esp-sync." },
-    { crate = "embassy-sync@<0.8.0", wrappers = ["esp-sync"], reason = "Block direct workspace use of embassy-sync <0.8.0; transitive-only via esp-sync." },
+    { crate = "heapless:<0.9.0", wrappers = ["embassy-sync"], reason = "Block direct workspace use of heapless <0.9.0 (RUSTSEC-2026-0574..0582); transitive-only via embassy-sync/esp-sync." },
+    { crate = "embassy-sync:<0.8.0", wrappers = ["esp-sync"], reason = "Block direct workspace use of embassy-sync <0.8.0; transitive-only via esp-sync." },
 ]
 
 [sources]
