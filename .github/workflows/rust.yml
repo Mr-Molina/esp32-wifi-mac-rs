@@ -22,10 +22,10 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      # The seam crate's build script needs upstream esp-wifi-sys-esp32 0.3.0,
+      # The seam crate's build script needs upstream esp-wifi-sys-esp32 0.4.0,
       # which [patch.crates-io] stops cargo from downloading. The script
       # checksum-verifies the .crate before extracting it into .cache/.
-      - name: Fetch upstream esp-wifi-sys-esp32 0.3.0
+      - name: Fetch upstream esp-wifi-sys-esp32 0.4.0
         run: scripts/fetch-upstream.sh
       - name: Anti-stub gate (strict)
         run: python3 scripts/check-no-stubs.py --self-test && python3 scripts/check-no-stubs.py --strict

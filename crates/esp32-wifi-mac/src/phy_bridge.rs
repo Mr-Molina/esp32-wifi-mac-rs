@@ -686,7 +686,7 @@ pub fn host_mock_set_phy_enabled(enabled: bool) {
 // Xtensa Hardware FFI & Guards (target_arch = "xtensa")
 // ============================================================================
 
-// JUSTIFICATION: Symbols provided by pinned `esp-wifi-sys-esp32` (`0.3.0`)
+// JUSTIFICATION: Symbols provided by pinned `esp-wifi-sys-esp32` (`0.4.0`)
 // `libphy.a` and `libcoexist.a` archives on ESP32 Xtensa targets; RF/PA
 // calibration registers are undocumented in public hardware manuals.
 // SAFETY: Signatures match ESP-IDF v5.x `libphy.a` / `libcoexist.a` Xtensa
@@ -711,7 +711,7 @@ extern "C" {
     fn coex_bt_high_prio();
 }
 
-// JUSTIFICATION: Symbols provided by pinned `esp-wifi-sys-esp32s3` (`0.3.0`)
+// JUSTIFICATION: Symbols provided by pinned `esp-wifi-sys-esp32s3` (`0.4.0`)
 // `libphy.a` on ESP32-S3 Xtensa targets; RF/PA calibration registers are
 // undocumented in public hardware manuals.
 // SAFETY: Signatures match ESP-IDF v5.x ESP32-S3 `libphy.a` Xtensa LX7

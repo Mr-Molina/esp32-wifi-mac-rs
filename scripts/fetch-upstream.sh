@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Provision upstream esp-wifi-sys-* 0.3.0 archives into <repo>/.cache.
+# Provision upstream esp-wifi-sys-* 0.4.0 archives into <repo>/.cache.
 #
 # The seam crate's build.rs copies (hash-verified) sources and archives from
 # the upstream crate, but [patch.crates-io] stops Cargo from ever downloading
@@ -9,7 +9,7 @@
 # scripts/setup-dev.sh.
 set -euo pipefail
 
-VERSION=0.3.0
+VERSION=0.4.0
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cache_dir="${repo_root}/.cache"
 mkdir -p "${cache_dir}"
@@ -99,10 +99,10 @@ fetch_one() {
   echo "fetch-upstream: ready at ${dest}" >&2
 }
 
-# crates.io index "cksum" values for esp-wifi-sys-* 0.3.0.
-fetch_one "esp-wifi-sys-esp32"   "c4644d49bde1bdeb3cd20fcc8c08be09f8f67af4b80123e54f665fdebd9a3358"
-fetch_one "esp-wifi-sys-esp32s2" "2f79fe19c5ce6b1eafa6ce7f022e5cd0aca8e6d01c9d1e29b4c9ad62b1f5f82a"
-fetch_one "esp-wifi-sys-esp32s3" "b1e227f3f97c28c6f52bd28758ddb544854fe52d48b3219a5194846ec982fcfb"
-fetch_one "esp-wifi-sys-esp32c2" "57b97263761d6fc207eeffa1f4330b7b80dbf78e5ebe201aa32bf9d37d2ee5cc"
-fetch_one "esp-wifi-sys-esp32c3" "c1345555a7856033077e8ca26572e4739a1b43f8d52daaa0fdf6a1497fe88845"
-fetch_one "esp-wifi-sys-esp32c6" "5bb01c06a3dbd75121146f619513ee610505b2d80ce3c421ed0c840a19e12f67"
+# crates.io index "cksum" values for esp-wifi-sys-* 0.4.0.
+fetch_one "esp-wifi-sys-esp32"   "a263f718a730e25be23d69aef9982b832a15400a3e8c60b02a31158679fed426"
+fetch_one "esp-wifi-sys-esp32s2" "e42551b71261ac4221e29f5be632f04dff19acf7f435d1d54e77a25317777973"
+fetch_one "esp-wifi-sys-esp32s3" "e761129ff6192c3a1d479ae4cd3ce3785fce85e22a6eefbdaf727c19cd8f9e7c"
+fetch_one "esp-wifi-sys-esp32c2" "5421731263c322c631bddc260eeac77316555fa300fe2d381fdf3ee77de535a7"
+fetch_one "esp-wifi-sys-esp32c3" "9112036155ad7cb2901f58733f1256f4850a33e7b96b8e04f981562ef706d13b"
+fetch_one "esp-wifi-sys-esp32c6" "5d0068bc08ae8d5d9240d6559e626608b93bf23244ae39a7eb974dbde9f2320c"

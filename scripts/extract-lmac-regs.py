@@ -215,7 +215,7 @@ def extract_from_disassembly(disasm: str, symbol_filter: str | None = None) -> d
 
 
 def run_self_test(root: Path) -> int:
-    libpp = root / ".cache/esp-wifi-sys-esp32-0.3.0/libs/libpp.a"
+    libpp = root / ".cache/esp-wifi-sys-esp32-0.4.0/libs/libpp.a"
     if not libpp.exists():
         print(f"SELF-TEST FAIL: missing {libpp} (run scripts/fetch-upstream.sh first)", file=sys.stderr)
         return 1

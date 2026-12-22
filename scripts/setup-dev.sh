@@ -6,7 +6,7 @@
 #   1. rustup + stable toolchain with rustfmt, clippy, rust-analyzer
 #   2. cargo-deny
 #   3. espup and the pinned `esp` Xtensa toolchain (rust-toolchain.toml)
-#   4. upstream esp-wifi-sys-esp32 0.3.0 for the seam crate (fetch-upstream.sh)
+#   4. upstream esp-wifi-sys-esp32 0.4.0 for the seam crate (fetch-upstream.sh)
 # Then puts the Xtensa GCC and libclang on the environment:
 #   - in Claude Code, by appending to $CLAUDE_ENV_FILE;
 #   - elsewhere, `source "${ESP_EXPORT_FILE}"` (printed at the end).

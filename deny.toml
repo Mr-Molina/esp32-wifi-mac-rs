@@ -18,19 +18,6 @@ yanked = "deny"
 ignore = [
     "RUSTSEC-2024-0436", # paste is unmaintained
     "RUSTSEC-2024-0449", # unsafe-libyaml is unmaintained (via serde_yaml / esp-config)
-    # Audited temporary ignores for upstream-gated heapless 0.8.0 (transitive-only
-    # via embassy-sync / esp-sync 0.3.0; zero workspace crates depend on heapless
-    # or invoke affected APIs, enforced by [bans].deny below). Remove once esp-sync
-    # drops heapless 0.8.
-    "RUSTSEC-2026-0574", # heapless 0.8.0 FindMutView::pop unsound (upstream-gated)
-    "RUSTSEC-2026-0575", # heapless 0.8.0 Spsc::peek Relaxed ordering (upstream-gated)
-    "RUSTSEC-2026-0576", # heapless 0.8.0 IndexMap::truncate unsound (upstream-gated)
-    "RUSTSEC-2026-0577", # heapless 0.8.0 panicking Drop UB (upstream-gated)
-    "RUSTSEC-2026-0578", # heapless 0.8.0 SortedLinkedList::zeroize (upstream-gated)
-    "RUSTSEC-2026-0579", # heapless 0.8.0 Deque TryFrom unsound (upstream-gated)
-    "RUSTSEC-2026-0580", # heapless 0.8.0 Treiber stack race (upstream-gated)
-    "RUSTSEC-2026-0581", # heapless 0.8.0 Deque::make_contiguous (upstream-gated)
-    "RUSTSEC-2026-0582", # heapless 0.8.0 IndexMap::insert u16::MAX (upstream-gated)
 ]
 
 [licenses]
@@ -49,8 +36,8 @@ multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
 deny = [
-    { crate = "heapless:<0.9.0", wrappers = ["embassy-sync"], reason = "Block direct workspace use of heapless <0.9.0 (RUSTSEC-2026-0574..0582); transitive-only via embassy-sync/esp-sync." },
-    { crate = "embassy-sync:<0.8.0", wrappers = ["esp-sync"], reason = "Block direct workspace use of embassy-sync <0.8.0; transitive-only via esp-sync." },
+    { crate = "heapless:<0.9.0", reason = "heapless <0.9.0 has RUSTSEC-2026-0574..0582." },
+    { crate = "embassy-sync:<0.8.0", reason = "embassy-sync <0.8.0 depends on heapless <0.9.0." },
 ]
 
 [sources]

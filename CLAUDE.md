@@ -23,7 +23,7 @@ run it once and then `source ~/export-esp.sh` in each shell before Xtensa builds
   `scripts/setup-dev.sh`); `~/export-esp.sh` puts `xtensa-esp32-elf-gcc` on `PATH` and sets
   `LIBCLANG_PATH`. CI overrides it with `RUSTUP_TOOLCHAIN=stable`, so host code must also build
   on stable.
-- The seam crate's `build.rs` needs upstream `esp-wifi-sys-esp32-0.3.0`, which
+- The seam crate's `build.rs` needs upstream `esp-wifi-sys-esp32-0.4.0`, which
   `[patch.crates-io]` stops cargo from downloading. `scripts/fetch-upstream.sh` (run by setup and
   CI) checksum-verifies the `.crate` and unpacks it into the git-ignored `.cache/`, where
   `build.rs` looks first; `ESP_WIFI_SYS_ESP32_UPSTREAM_DIR` still overrides.
