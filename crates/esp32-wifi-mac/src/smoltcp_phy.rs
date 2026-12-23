@@ -1538,7 +1538,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> DriverTxStat
             || self.tx_slot.as_tx_slot().is_in_flight()
             || self.ampdu_in_flight.is_some()
             || self.ampdu_retry_next.is_some()
-            || !self.ampdu_slot.as_ref().is_some_and(|s| !s.is_in_flight())
+            || self.ampdu_slot.as_ref().is_none_or(|s| s.is_in_flight())
             || !self.sta.can_tx_ampdu(0)
             || self.wmm_tx_queue.len() < 2
             || self.sta.tx_ba().pending_count() != 0
