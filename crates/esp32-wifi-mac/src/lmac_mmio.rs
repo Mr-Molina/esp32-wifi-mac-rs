@@ -1310,6 +1310,8 @@ pub struct LmacHal<
     ht40_enabled: bool,
     protocol_mode: WifiProtocolMode,
     last_tx_err_diag: Option<[u32; 8]>,
+    last_tx_hw_fault_diag: Option<[u32; 8]>,
+    tx_global_resets: u32,
 }
 
 impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> Drop for LmacHal<C, B> {
@@ -1347,6 +1349,8 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             ht40_enabled: false,
             protocol_mode: WifiProtocolMode::BGN,
             last_tx_err_diag: None,
+            last_tx_hw_fault_diag: None,
+            tx_global_resets: 0,
         }
     }
 
@@ -1390,6 +1394,20 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
     /// Returns and clears the most recent hardware TX error register snapshot.
     pub fn take_last_tx_err_diag(&mut self) -> Option<[u32; 8]> {
         self.last_tx_err_diag.take()
+    }
+
+    /// Returns and clears the most recent hardware TX fault (`TX_ERR_STATUS_REG`
+    /// or `INT_TX_TIMEOUT`) register snapshot without being overwritten by
+    /// routine `TxAckFailed` completions.
+    pub fn take_last_tx_hw_fault_diag(&mut self) -> Option<[u32; 8]> {
+        self.last_tx_hw_fault_diag.take()
+    }
+
+    /// Returns the monotonic count of `MAC_INIT_REG_3C58[17:16]` global TX reset
+    /// fallbacks triggered when `TX_ACTIVE` stayed high past `MAX_TX_DRAIN_POLLS`.
+    #[must_use]
+    pub const fn tx_global_resets(&self) -> u32 {
+        self.tx_global_resets
     }
 
     /// Restores a previously captured TX error diagnostic snapshot.
@@ -2695,12 +2713,50 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             return false;
         }
 
+        // Follow `libpp.a::lmacDisableTransmit` (`hal_mac_tx_set_cca(3)` -> 16 us
+        // -> record/clear bit 30 `TX_PLCP0_VALID_BIT` -> unconditional
+        // `hal_mac_tx_set_cca(0)` -> `hal_mac_txq_disable` `[31:30]` on valid slots)
+        // before polling `TX_ACTIVE` and before any `MAC_INIT_REG_3C58[17:16]` fallback.
+        crate::phy_bridge::with_mmio_rmw_lock(|| {
+            let r3c58 = self.bus.read_reg(regs::MAC_INIT_REG_3C58);
+            let cca_hold = regs::MAC_INIT_3C58_CCA_HOLD << regs::MAC_INIT_3C58_CCA_SHIFT;
+            self.bus.write_reg(
+                regs::MAC_INIT_REG_3C58,
+                (r3c58 & !regs::MAC_INIT_3C58_CCA_MASK) | cca_hold,
+            );
+            self.bus.mem_barrier();
+        });
+        self.bus.delay_us(16);
+
+        let mut valid_mask = 0u8;
         crate::phy_bridge::with_mmio_rmw_lock(|| {
             for &slot in slots {
                 let trig_reg = C::REG_MAP.tx_plcp0_trig_slots[slot.index()];
                 let r_trig = self.bus.read_reg(trig_reg);
+                if (r_trig & regs::TX_PLCP0_VALID_BIT) != 0 {
+                    valid_mask |= 1u8 << slot.index();
+                }
                 self.bus
-                    .write_reg(trig_reg, r_trig & !regs::TX_PLCP0_TRIGGER_BITS);
+                    .write_reg(trig_reg, r_trig & !regs::TX_PLCP0_VALID_BIT);
+            }
+            self.bus.mem_barrier();
+        });
+
+        crate::phy_bridge::with_mmio_rmw_lock(|| {
+            let r3c58 = self.bus.read_reg(regs::MAC_INIT_REG_3C58);
+            let cca_normal = regs::MAC_INIT_3C58_CCA_NORMAL << regs::MAC_INIT_3C58_CCA_SHIFT;
+            self.bus.write_reg(
+                regs::MAC_INIT_REG_3C58,
+                (r3c58 & !regs::MAC_INIT_3C58_CCA_MASK) | cca_normal,
+            );
+            self.bus.mem_barrier();
+            for &slot in slots {
+                if (valid_mask & (1u8 << slot.index())) != 0 {
+                    let trig_reg = C::REG_MAP.tx_plcp0_trig_slots[slot.index()];
+                    let r_trig = self.bus.read_reg(trig_reg);
+                    self.bus
+                        .write_reg(trig_reg, r_trig & !regs::TX_PLCP0_TRIGGER_BITS);
+                }
             }
             self.bus.mem_barrier();
         });
@@ -2716,6 +2772,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
 
         let escalated_global_reset = !drained;
         if escalated_global_reset {
+            self.tx_global_resets = self.tx_global_resets.saturating_add(1);
             // Pulse TX/MAC abort reset (matching `deinit_mac`) and re-verify
             // `TX_ACTIVE == 0` in a short bounded loop before reporting drain success.
             crate::phy_bridge::with_mmio_rmw_lock(|| {
@@ -3185,16 +3242,34 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             return TxPollStatus::Error(LmacError::InvalidParam);
         }
         let (poll_status, need_drain) = crate::phy_bridge::with_mmio_rmw_lock(|| {
-            let err_mask = regs::tx_err_slot_mask(slot);
+            let timeout_mask = regs::tx_timeout_slot_mask(slot);
+            let coll_mask = regs::tx_coll_slot_mask(slot);
             let err_status = self.bus.read_reg(regs::TX_ERR_STATUS_REG);
-            if (err_status & err_mask) != 0 {
+            if (err_status & timeout_mask) != 0 {
+                // `libpp.a::hal_mac_get_txq_state(1)` (`bits [26:16]`): `lmacProcessTxTimeout`.
                 let mut snap = self.snap_tx_diag_regs(slot);
                 snap[0] = err_status;
                 self.last_tx_err_diag = Some(snap);
+                self.last_tx_hw_fault_diag = Some(snap);
                 let r_err_clr = self.bus.read_reg(regs::TX_ERR_CLEAR_REG);
                 self.bus.write_reg(
                     regs::TX_ERR_CLEAR_REG,
-                    (r_err_clr & 0xF800_F800) | (err_status & err_mask),
+                    (r_err_clr & 0xF800_F800) | (err_status & timeout_mask),
+                );
+                let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(slot);
+                let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_timeout();
+                return (TxPollStatus::Timeout, true);
+            }
+            if (err_status & coll_mask) != 0 {
+                // `libpp.a::hal_mac_get_txq_state(0)` (`bits [10:0]`): `lmacProcessCollisions_task`.
+                let mut snap = self.snap_tx_diag_regs(slot);
+                snap[0] = err_status;
+                self.last_tx_err_diag = Some(snap);
+                self.last_tx_hw_fault_diag = Some(snap);
+                let r_err_clr = self.bus.read_reg(regs::TX_ERR_CLEAR_REG);
+                self.bus.write_reg(
+                    regs::TX_ERR_CLEAR_REG,
+                    (r_err_clr & 0xF800_F800) | (err_status & coll_mask),
                 );
                 let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_slot_done(slot);
                 let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_timeout();
@@ -3235,7 +3310,9 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             }
 
             if (self.bus.read_reg(C::REG_MAP.int_status) & regs::INT_TX_TIMEOUT) != 0 {
-                self.last_tx_err_diag = Some(self.snap_tx_diag_regs(slot));
+                let snap = self.snap_tx_diag_regs(slot);
+                self.last_tx_err_diag = Some(snap);
+                self.last_tx_hw_fault_diag = Some(snap);
                 self.bus
                     .write_reg(C::REG_MAP.int_clear, regs::INT_TX_TIMEOUT);
                 let _ = crate::irq::WIFI_IRQ_NOTIFY.take_tx_timeout();
@@ -3243,7 +3320,9 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus> LmacHal<C, B> {
             }
 
             if crate::irq::WIFI_IRQ_NOTIFY.take_tx_timeout() {
-                self.last_tx_err_diag = Some(self.snap_tx_diag_regs(slot));
+                let snap = self.snap_tx_diag_regs(slot);
+                self.last_tx_err_diag = Some(snap);
+                self.last_tx_hw_fault_diag = Some(snap);
                 return (TxPollStatus::Timeout, true);
             }
 
@@ -4085,8 +4164,9 @@ mod tests {
 
     #[test]
     fn test_tx_collision_and_timeout_error_bits() {
+        // Slot 0 bit 16 (`state == 1`) is `libpp.a::lmacProcessTxTimeout`, not TxHardwareError.
         let mut mock = MockWifiMmioBus::new();
-        mock.auto_tx_err = 1 << 16;
+        mock.auto_tx_err = regs::tx_timeout_slot_mask(regs::HwTxSlot::AcVo);
         let mut hal = LmacHal::new(mock);
 
         let res = hal.submit_and_poll_tx(
@@ -4097,8 +4177,69 @@ mod tests {
             true,
             100,
         );
-        assert_eq!(res, Err(LmacError::TxHardwareError));
+        assert_eq!(res, Err(LmacError::TxTimeout));
         assert_eq!(hal.bus().reg(regs::TX_ERR_CLEAR_REG) & (1 << 16), 1 << 16);
+        let fault = hal
+            .take_last_tx_hw_fault_diag()
+            .expect("bit 16 timeout records hw_fault_diag");
+        assert_eq!(fault[0], 1 << 16);
+
+        // First W1C write on bit 16 clears only timeout halfword; bit 0 clears only collision halfword.
+        struct FirstErrClrBus {
+            inner: MockWifiMmioBus,
+            first_clr: core::cell::Cell<Option<u32>>,
+        }
+        impl WifiMmioBus for FirstErrClrBus {
+            fn read_reg(&self, addr: u32) -> u32 {
+                self.inner.read_reg(addr)
+            }
+            fn write_reg(&mut self, addr: u32, val: u32) {
+                if addr == regs::TX_ERR_CLEAR_REG && self.first_clr.get().is_none() {
+                    self.first_clr.set(Some(val));
+                }
+                self.inner.write_reg(addr, val);
+            }
+            fn mem_barrier(&mut self) {
+                self.inner.mem_barrier();
+            }
+            fn delay_us(&mut self, us: u32) {
+                self.inner.delay_us(us);
+            }
+        }
+        let slot = regs::HwTxSlot::AcVo;
+        let mut bus_to = FirstErrClrBus {
+            inner: MockWifiMmioBus::new(),
+            first_clr: core::cell::Cell::new(None),
+        };
+        bus_to.inner.set_reg(
+            regs::TX_ERR_STATUS_REG,
+            regs::tx_coll_slot_mask(slot) | regs::tx_timeout_slot_mask(slot),
+        );
+        bus_to.inner.set_reg(regs::TX_ERR_CLEAR_REG, 0xA800_5800);
+        let mut hal_to = LmacHal::new(bus_to);
+        assert_eq!(hal_to.poll_tx_slot_once(slot), TxPollStatus::Timeout);
+        assert_eq!(
+            hal_to.bus().first_clr.get(),
+            Some(0xA800_5800 & 0xF800_F800 | regs::tx_timeout_slot_mask(slot))
+        );
+
+        let mut bus_col = FirstErrClrBus {
+            inner: MockWifiMmioBus::new(),
+            first_clr: core::cell::Cell::new(None),
+        };
+        bus_col
+            .inner
+            .set_reg(regs::TX_ERR_STATUS_REG, regs::tx_coll_slot_mask(slot));
+        bus_col.inner.set_reg(regs::TX_ERR_CLEAR_REG, 0xA800_5800);
+        let mut hal_col = LmacHal::new(bus_col);
+        assert_eq!(
+            hal_col.poll_tx_slot_once(slot),
+            TxPollStatus::Error(LmacError::TxHardwareError)
+        );
+        assert_eq!(
+            hal_col.bus().first_clr.get(),
+            Some(0xA800_5800 & 0xF800_F800 | regs::tx_coll_slot_mask(slot))
+        );
     }
 
     #[test]
@@ -5221,6 +5362,153 @@ mod tests {
             hal.take_last_tx_err_diag().is_some(),
             "TxAckFailed must snapshot TX error diagnostic registers"
         );
+    }
+
+    #[test]
+    fn test_poll_tx_slot_once_hw_fault_diag_survives_tx_ack_failed() {
+        let slot = regs::HwTxSlot::AcVo;
+        let err_mask = regs::tx_err_slot_mask(slot);
+        let done_mask = regs::tx_done_slot_mask(slot);
+        let mut bus = MockWifiMmioBus::new();
+        bus.set_reg(regs::TX_ERR_STATUS_REG, err_mask);
+        bus.set_reg(regs::TX_PMD_REG, 0x0042);
+        let mut hal = LmacHal::new(bus);
+
+        assert_eq!(hal.poll_tx_slot_once(slot), TxPollStatus::Timeout);
+        hal.bus_mut().set_reg(regs::TX_ERR_STATUS_REG, 0);
+        hal.bus_mut().set_reg(regs::TX_DONE_STATUS_REG, done_mask);
+        hal.bus_mut().set_reg(regs::TX_PMD_REG, 0x5053);
+        assert_eq!(
+            hal.poll_tx_slot_once(slot),
+            TxPollStatus::Error(LmacError::TxAckFailed(5))
+        );
+
+        let err_diag = hal
+            .take_last_tx_err_diag()
+            .expect("TxAckFailed updates last_tx_err_diag");
+        assert_eq!(err_diag[1], 0x5053);
+        let fault = hal
+            .take_last_tx_hw_fault_diag()
+            .expect("TxAckFailed must not clobber last_tx_hw_fault_diag");
+        assert_eq!(fault[0], err_mask);
+        assert_eq!(fault[1], 0x0042);
+        assert!(hal.take_last_tx_hw_fault_diag().is_none());
+
+        hal.bus_mut().set_reg(regs::TX_DONE_STATUS_REG, 0);
+        hal.bus_mut()
+            .set_reg(regs::INT_STATUS_REG, regs::INT_TX_TIMEOUT);
+        assert_eq!(hal.poll_tx_slot_once(slot), TxPollStatus::Timeout);
+        let to_fault = hal
+            .take_last_tx_hw_fault_diag()
+            .expect("INT_TX_TIMEOUT records last_tx_hw_fault_diag");
+        assert_ne!(to_fault[4] & regs::INT_TX_TIMEOUT, 0);
+    }
+
+    #[test]
+    fn test_abort_and_drain_follows_lmac_disable_transmit_order_and_counter() {
+        struct TraceBus {
+            inner: MockWifiMmioBus,
+            events: [(u32, u32); 8],
+            event_len: usize,
+            delays: [u32; 8],
+            delay_len: usize,
+        }
+        impl TraceBus {
+            fn new() -> Self {
+                Self {
+                    inner: MockWifiMmioBus::new(),
+                    events: [(0, 0); 8],
+                    event_len: 0,
+                    delays: [0; 8],
+                    delay_len: 0,
+                }
+            }
+        }
+        impl WifiMmioBus for TraceBus {
+            fn read_reg(&self, addr: u32) -> u32 {
+                self.inner.read_reg(addr)
+            }
+            fn write_reg(&mut self, addr: u32, val: u32) {
+                if (addr == regs::MAC_INIT_REG_3C58
+                    || addr == regs::tx_plcp0_trig_reg(regs::HwTxSlot::AcVo))
+                    && self.event_len < self.events.len()
+                {
+                    self.events[self.event_len] = (addr, val);
+                    self.event_len += 1;
+                }
+                self.inner.write_reg(addr, val);
+            }
+            fn mem_barrier(&mut self) {
+                self.inner.mem_barrier();
+            }
+            fn delay_us(&mut self, us: u32) {
+                if self.delay_len < self.delays.len() {
+                    self.delays[self.delay_len] = us;
+                    self.delay_len += 1;
+                }
+                self.inner.delay_us(us);
+            }
+        }
+
+        let slot = regs::HwTxSlot::AcVo;
+        let trig_reg = regs::tx_plcp0_trig_reg(slot);
+        let init_3c58 = 0x0123_4567u32;
+        let init_trig = regs::TX_PLCP0_TRIGGER_BITS | 0x000A_BCDE;
+
+        // Case 1: valid slot stops cleanly without global reset fallback.
+        let mut bus = TraceBus::new();
+        bus.inner.set_reg(regs::MAC_INIT_REG_3C58, init_3c58);
+        bus.inner.set_reg(trig_reg, init_trig);
+        let mut hal = LmacHal::new(bus);
+        assert!(hal.abort_and_drain_tx_slot(slot));
+        assert_eq!(hal.tx_global_resets(), 0);
+        assert_eq!(&hal.bus().delays[..hal.bus().delay_len], &[16]);
+        assert_eq!(
+            &hal.bus().events[..hal.bus().event_len],
+            &[
+                (
+                    regs::MAC_INIT_REG_3C58,
+                    (init_3c58 & !regs::MAC_INIT_3C58_CCA_MASK) | 0xC000_0000
+                ),
+                (trig_reg, init_trig & !regs::TX_PLCP0_VALID_BIT),
+                (
+                    regs::MAC_INIT_REG_3C58,
+                    init_3c58 & !regs::MAC_INIT_3C58_CCA_MASK
+                ),
+                (trig_reg, init_trig & !regs::TX_PLCP0_TRIGGER_BITS),
+            ]
+        );
+
+        // Case 2: invalid slot (bit 30 clear) still restores CCA mode 0 unconditionally.
+        let mut bus_inv = TraceBus::new();
+        bus_inv.inner.set_reg(regs::MAC_INIT_REG_3C58, init_3c58);
+        bus_inv.inner.set_reg(trig_reg, 0x000A_BCDE);
+        let mut hal_inv = LmacHal::new(bus_inv);
+        assert!(hal_inv.abort_and_drain_tx_slot(slot));
+        assert_eq!(hal_inv.tx_global_resets(), 0);
+        assert_eq!(
+            &hal_inv.bus().events[..hal_inv.bus().event_len],
+            &[
+                (
+                    regs::MAC_INIT_REG_3C58,
+                    (init_3c58 & !regs::MAC_INIT_3C58_CCA_MASK) | 0xC000_0000
+                ),
+                (trig_reg, 0x000A_BCDE),
+                (
+                    regs::MAC_INIT_REG_3C58,
+                    init_3c58 & !regs::MAC_INIT_3C58_CCA_MASK
+                ),
+            ]
+        );
+
+        // Case 3: stuck TX_ACTIVE past MAX_TX_DRAIN_POLLS increments tx_global_resets.
+        let mut bus_rst = MockWifiMmioBus::new();
+        bus_rst.set_reg(regs::MAC_CLK_RST_REG, regs::MAC_CLK_RST_BIT_TX_ACTIVE);
+        bus_rst.auto_clear_tx_active_on_abort_reset = true;
+        bus_rst.set_reg(trig_reg, init_trig);
+        let mut hal_rst = LmacHal::new(bus_rst);
+        assert!(hal_rst.abort_and_drain_tx_slot(slot));
+        assert_eq!(hal_rst.tx_global_resets(), 1);
     }
 
     #[test]

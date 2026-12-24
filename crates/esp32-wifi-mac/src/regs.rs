@@ -394,6 +394,14 @@ pub const MAC_INIT_REG_3C24: u32 = 0x3FF7_3C24;
 pub const MAC_INIT_REG_3C54: u32 = 0x3FF7_3C54;
 /// MAC initialization register 0x3C58.
 pub const MAC_INIT_REG_3C58: u32 = 0x3FF7_3C58;
+/// `MAC_INIT_REG_3C58` bits `[31:30]` CCA mode mask (`libpp.a::hal_mac_tx_set_cca`).
+pub const MAC_INIT_3C58_CCA_MASK: u32 = 0xC000_0000;
+/// `MAC_INIT_REG_3C58` CCA mode bit shift (`30`).
+pub const MAC_INIT_3C58_CCA_SHIFT: u32 = 30;
+/// `MAC_INIT_REG_3C58` CCA hold/block mode (`3`, `libpp.a::lmacDisableTransmit`).
+pub const MAC_INIT_3C58_CCA_HOLD: u32 = 3;
+/// `MAC_INIT_REG_3C58` CCA normal mode (`0`, `libpp.a::lmacDisableTransmit`).
+pub const MAC_INIT_3C58_CCA_NORMAL: u32 = 0;
 /// MAC initialization register 0x3C5C.
 pub const MAC_INIT_REG_3C5C: u32 = 0x3FF7_3C5C;
 /// MAC initialization register 0x3C6C.
@@ -657,14 +665,32 @@ pub const fn tx_done_slot_mask(slot: HwTxSlot) -> u32 {
     1u32 << (slot as u32)
 }
 
-/// Returns the `TX_ERR_STATUS_REG` / `TX_ERR_CLEAR_REG` dual-field mask for `slot`.
+/// Returns the `TX_ERR_STATUS_REG` / `TX_ERR_CLEAR_REG` collision mask
+/// (`state == 0`, bits `[10:0]`, verified from `libpp.a::hal_mac_get_txq_state`).
+#[inline]
+#[must_use]
+pub const fn tx_coll_slot_mask(slot: HwTxSlot) -> u32 {
+    1u32 << (slot as u32)
+}
+
+/// Returns the `TX_ERR_STATUS_REG` / `TX_ERR_CLEAR_REG` TX timeout mask
+/// (`state == 1`, bits `[26:16]`, verified from `libpp.a::hal_mac_get_txq_state`).
+#[inline]
+#[must_use]
+pub const fn tx_timeout_slot_mask(slot: HwTxSlot) -> u32 {
+    1u32 << (16 + (slot as u32))
+}
+
+/// Returns the combined `TX_ERR_STATUS_REG` / `TX_ERR_CLEAR_REG` dual-field mask for `slot`.
 #[inline]
 #[must_use]
 pub const fn tx_err_slot_mask(slot: HwTxSlot) -> u32 {
-    0x0001_0001u32 << (slot as u32)
+    tx_coll_slot_mask(slot) | tx_timeout_slot_mask(slot)
 }
 /// Trigger bits for TX initiation (`0xC000_0000`).
 pub const TX_PLCP0_TRIGGER_BITS: u32 = 0xC000_0000;
+/// Slot-valid / TX-enable bit `30` (`0x4000_0000`, `libpp.a::hal_mac_is_txq_valid` / `hal_mac_set_txq_invalid`).
+pub const TX_PLCP0_VALID_BIT: u32 = 0x4000_0000;
 /// Mode flag for 802.11n HT transmission (`0x0020_0000`).
 pub const TX_PLCP0_MODE_HT: u32 = 0x0020_0000;
 /// Mode flag for legacy 802.11a/b/g transmission (`0x0060_0000`).
@@ -1088,6 +1114,10 @@ mod tests {
         assert_eq!(tx_done_slot_mask(HwTxSlot::AcVo), 0x01);
         assert_eq!(tx_done_slot_mask(HwTxSlot::AcBe), 0x04);
         assert_eq!(tx_done_slot_mask(HwTxSlot::MgmtBeacon), 0x10);
+        assert_eq!(tx_coll_slot_mask(HwTxSlot::AcVo), 0x0000_0001);
+        assert_eq!(tx_timeout_slot_mask(HwTxSlot::AcVo), 0x0001_0000);
+        assert_eq!(tx_coll_slot_mask(HwTxSlot::AcBe), 0x0000_0004);
+        assert_eq!(tx_timeout_slot_mask(HwTxSlot::AcBe), 0x0004_0000);
         assert_eq!(tx_err_slot_mask(HwTxSlot::AcBe), 0x0004_0004);
         assert_eq!(TX_HTSIG1_AGGREGATION, 0x0800_0000);
         assert_eq!(TX_HTSIG1_SHORT_GI, 0x8000_0000);
