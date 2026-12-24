@@ -4451,6 +4451,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> Drop
 }
 
 #[cfg(test)]
+#[allow(unknown_lints, clippy::unnecessary_box_pin)] // Keep large `WifiController` heap-pinned on test threads.
 mod tests {
     use super::*;
     use crate::irq::wifi_mac_hard_isr;

@@ -235,6 +235,7 @@ fn test_hw_rx_ba_scoreboard_registers() {
 }
 
 #[test]
+#[allow(unknown_lints, clippy::unnecessary_box_pin)] // Keep large `Esp32StaWifiDriver` heap-pinned on test threads.
 fn test_review_focus_1_ba_reorder_and_ccmp_replay_e2e() {
     let _guard = HOST_MOCK_TEST_LOCK
         .lock()
