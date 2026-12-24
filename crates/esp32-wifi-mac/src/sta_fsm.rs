@@ -437,6 +437,10 @@ pub struct ScanCandidate {
     pub ht_capable: bool,
     /// AP-advertised 802.11n Rx MCS 0..=7 bitmask.
     pub ht_mcs_mask: u8,
+    /// Raw AP HT Capabilities Info field (Tag 45 bytes 0..=1 LE).
+    pub ht_cap_info: u16,
+    /// Raw AP A-MPDU Parameters byte (Tag 45 byte 2).
+    pub ht_ampdu_params: u8,
     /// Whether the AP advertised 20 MHz Short GI.
     pub ht_sgi_20: bool,
     /// Whether the AP advertised 40 MHz (HT40) support.
@@ -466,6 +470,8 @@ const EMPTY_CANDIDATE: ScanCandidate = ScanCandidate {
     supported_rates_mask: 0,
     ht_capable: false,
     ht_mcs_mask: 0,
+    ht_cap_info: 0,
+    ht_ampdu_params: 0,
     ht_sgi_20: false,
     ht_40mhz: false,
     ht_sgi_40: false,
@@ -578,6 +584,14 @@ pub trait StaTxSink {
         0
     }
 
+    /// Returns `true` when the owning driver manages TX BlockAck retries
+    /// asynchronously (for example, via `DriverTxState::poll_ampdu_in_flight`
+    /// and `drain_wmm_tx_queue`), so RX Compressed BlockAck handling must only
+    /// retire acknowledged slots and skip synchronous retransmission.
+    fn defers_ba_retry(&self) -> bool {
+        false
+    }
+
     /// Arms the hardware TBTT wakeup timer for `target_tsf_us`.
     fn arm_tbtt_timer_us(&mut self, _target_tsf_us: u64) {}
 
@@ -592,9 +606,9 @@ const MAX_SCAN_CANDIDATES: usize = 4;
 #[cfg(not(feature = "compact"))]
 const MAX_SCAN_CANDIDATES: usize = 8;
 #[cfg(feature = "compact")]
-const STA_BA_WIN: usize = 2;
+pub(crate) const STA_BA_WIN: usize = 2;
 #[cfg(not(feature = "compact"))]
-const STA_BA_WIN: usize = 8;
+pub(crate) const STA_BA_WIN: usize = 8;
 #[cfg(feature = "compact")]
 const STA_FRAG_SLOTS: usize = 1;
 #[cfg(not(feature = "compact"))]
@@ -705,6 +719,8 @@ pub struct StaMacCore {
     use_hw_ccmp_tx: bool,
     ampdu_tx_enabled: bool,
     last_addba_resp_status: Option<u16>,
+    addba_backoff_until_ms: u64,
+    addba_backoff_ms: u64,
     ba_acks_rx: u32,
     ba_subframes_acked: u32,
     last_beacon_ms: u64,
@@ -834,6 +850,8 @@ impl StaMacCore {
                 use_hw_ccmp_tx: _,
                 ampdu_tx_enabled: _,
                 last_addba_resp_status: _,
+                addba_backoff_until_ms: _,
+                addba_backoff_ms: _,
                 ba_acks_rx: _,
                 ba_subframes_acked: _,
                 last_beacon_ms: _,
@@ -964,6 +982,8 @@ impl StaMacCore {
             core::ptr::addr_of_mut!((*ptr).use_hw_ccmp_tx).write(true);
             core::ptr::addr_of_mut!((*ptr).ampdu_tx_enabled).write(false);
             core::ptr::addr_of_mut!((*ptr).last_addba_resp_status).write(None);
+            core::ptr::addr_of_mut!((*ptr).addba_backoff_until_ms).write(0);
+            core::ptr::addr_of_mut!((*ptr).addba_backoff_ms).write(0);
             core::ptr::addr_of_mut!((*ptr).ba_acks_rx).write(0);
             core::ptr::addr_of_mut!((*ptr).ba_subframes_acked).write(0);
             core::ptr::addr_of_mut!((*ptr).last_beacon_ms).write(0);
@@ -1081,6 +1101,8 @@ impl StaMacCore {
             use_hw_ccmp_tx: true,
             ampdu_tx_enabled: false,
             last_addba_resp_status: None,
+            addba_backoff_until_ms: 0,
+            addba_backoff_ms: 0,
             ba_acks_rx: 0,
             ba_subframes_acked: 0,
             last_beacon_ms: 0,
@@ -1202,6 +1224,8 @@ impl StaMacCore {
         self.data_tx_primary_ok = 0;
         self.data_tx_fallback_ok = 0;
         self.last_addba_resp_status = None;
+        self.addba_backoff_until_ms = 0;
+        self.addba_backoff_ms = 0;
         self.ba_acks_rx = 0;
         self.ba_subframes_acked = 0;
         self.last_beacon_ms = 0;
@@ -1285,6 +1309,15 @@ impl StaMacCore {
     #[must_use]
     pub const fn robust_rates_active(&self) -> bool {
         self.robust_rates_active
+    }
+
+    /// Returns `(ht_cap_info, ht_ampdu_params)` advertised by the selected AP.
+    #[must_use]
+    pub const fn selected_ht_params(&self) -> (u16, u8) {
+        match self.selected_candidate {
+            Some(cand) => (cand.ht_cap_info, cand.ht_ampdu_params),
+            None => (0, 0),
+        }
     }
 
     /// Returns `true` when this station uses HT with `cand`.
@@ -1835,6 +1868,8 @@ impl StaMacCore {
         self.wapi_msk_rx_pn = 0;
         self.rx_ba.reset();
         self.tx_ba.stop();
+        self.addba_backoff_until_ms = 0;
+        self.addba_backoff_ms = 0;
         self.frag_reasm.on_rekey();
         self.wapi_sm = Some(WapiStaStateMachine::from_psk(psk, self.sta_mac, ap_mac));
         if let Some(ref mut usk) = self.wapi_usk {
@@ -2134,6 +2169,9 @@ impl StaMacCore {
         if self.state != StaState::Connected {
             return Err(StaError::NotConnected);
         }
+        if now_ms < self.addba_backoff_until_ms {
+            return Err(StaError::Hardware(LmacError::TxBusy));
+        }
         let cand = self.selected_candidate.ok_or(StaError::NotConnected)?;
         if !cand.ht_capable {
             return Err(StaError::Frame(FrameError::UnsupportedSubtype));
@@ -2340,11 +2378,24 @@ impl StaMacCore {
         )
     }
 
-    /// Copies the `index`-th pending TX BlockAck MPDU directly into `self.tx_buf`.
-    pub(crate) fn copy_tx_ba_frame_to_tx_buf(&mut self, index: usize) -> Option<usize> {
-        self.tx_ba
-            .next_retry_frame(index, &mut self.tx_buf)
-            .map(|(_seq, len)| len)
+    /// Copies the first pending TX BlockAck MPDU at or after 12-bit `min_seq`
+    /// (modulo 4096 within the active TX BA window) directly into `self.tx_buf`.
+    ///
+    /// Returns `Some((seq, len))` if a matching frame exists.
+    pub(crate) fn copy_tx_ba_frame_from_seq_to_tx_buf(
+        &mut self,
+        min_seq: u16,
+    ) -> Option<(u16, usize)> {
+        let min12 = min_seq & 0x0FFF;
+        let win_size = usize::from(self.tx_ba.win_size());
+        for idx in 0..win_size {
+            let (seq, len) = self.tx_ba.next_retry_frame(idx, &mut self.tx_buf)?;
+            let delta = (seq.wrapping_sub(min12)) & 0x0FFF;
+            if delta < 2048 {
+                return Some((seq, len));
+            }
+        }
+        None
     }
 
     /// Assembles pending A-MPDU subframes into `out` when opt-in A-MPDU TX is
@@ -2457,21 +2508,23 @@ impl StaMacCore {
                             if acked > 0 {
                                 self.last_tx_or_rx_ms = now_ms;
                             }
-                            let mut retry_idx = 0usize;
-                            let supported_mask = self.selected_supported_rates_mask();
-                            let rate = self.rate_ctrl.current_data_rate_clamped(supported_mask);
-                            let tx_crypto = self.data_tx_crypto();
-                            while let Some((_seq, len)) =
-                                self.tx_ba.next_retry_frame(retry_idx, &mut self.tx_buf)
-                            {
-                                let _ = sink.send_mpdu_with_crypto(
-                                    &self.tx_buf[..len],
-                                    rate,
-                                    true,
-                                    tx_crypto,
-                                    now_ms,
-                                );
-                                retry_idx += 1;
+                            if !sink.defers_ba_retry() {
+                                let mut retry_idx = 0usize;
+                                let supported_mask = self.selected_supported_rates_mask();
+                                let rate = self.rate_ctrl.current_data_rate_clamped(supported_mask);
+                                let tx_crypto = self.data_tx_crypto();
+                                while let Some((_seq, len)) =
+                                    self.tx_ba.next_retry_frame(retry_idx, &mut self.tx_buf)
+                                {
+                                    let _ = sink.send_mpdu_with_crypto(
+                                        &self.tx_buf[..len],
+                                        rate,
+                                        true,
+                                        tx_crypto,
+                                        now_ms,
+                                    );
+                                    retry_idx += 1;
+                                }
                             }
                         }
                     }
@@ -4010,7 +4063,7 @@ impl StaMacCore {
                                 self.rate_ctrl.set_ht_capable(ht_enabled, cand.ht_mcs_mask);
                                 // `build_assoc_req_ht` advertises HT20-only (`HT_CAPABILITIES_IE` bit 1 = 0)
                                 // and LMAC transmits CBW20 (`ht40_enabled == false`). Keep SGI off until
-                                // `TX_HTSIG1_SHORT_GI` (`regs.rs:698-704`) is verified against `libpp.a`.
+                                // `TX_HTSIG1_SHORT_GI` (`regs.rs:722-726`) is verified on silicon.
                                 self.rate_ctrl.set_ht_options(false, false, false);
                                 set_bandwidth(WifiBandwidth::Ht20);
                                 sink.on_associated_bssid(cand.bssid)?;
@@ -4343,6 +4396,8 @@ impl StaMacCore {
                 supported_rates_mask: info.supported_rates_mask,
                 ht_capable: info.ht_capable,
                 ht_mcs_mask: info.ht_mcs_mask,
+                ht_cap_info: info.ht_cap_info,
+                ht_ampdu_params: info.ht_ampdu_params,
                 ht_40mhz: info.ht_40mhz,
                 ht_sec_offset: info.ht_sec_offset,
                 ht_sgi_20: info.ht_sgi_20,
@@ -4438,6 +4493,8 @@ impl StaMacCore {
             supported_rates_mask: info.supported_rates_mask,
             ht_capable: info.ht_capable,
             ht_mcs_mask: info.ht_mcs_mask,
+            ht_cap_info: info.ht_cap_info,
+            ht_ampdu_params: info.ht_ampdu_params,
             ht_sgi_20: info.ht_sgi_20,
             ht_40mhz: info.ht_40mhz,
             ht_sgi_40: info.ht_sgi_40,
@@ -5660,6 +5717,8 @@ impl StaMacCore {
         self.unicast_rx_pn_non_qos = 0;
         self.rx_ba.reset();
         self.tx_ba.stop();
+        self.addba_backoff_until_ms = 0;
+        self.addba_backoff_ms = 0;
         for slot in &mut self.gtk {
             *slot = None;
         }
@@ -5993,10 +6052,32 @@ impl StaMacCore {
         } else if let Ok((dialog_token, status, ba_param_set, _timeout)) =
             parse_addba_resp_body(body)
         {
-            if let Some(cand) = self.selected_candidate {
-                if addr2 == cand.bssid {
-                    self.last_addba_resp_status = Some(status);
-                    let _ = self.tx_ba.on_addba_resp(dialog_token, status, ba_param_set);
+            if self.state == StaState::Connected {
+                if let Some(cand) = self.selected_candidate {
+                    let resp_tid = ((ba_param_set >> 2) & 0x0F) as u8;
+                    if addr2 == cand.bssid
+                        && self.tx_ba.is_pending()
+                        && dialog_token == self.tx_ba.dialog_token()
+                        && (status != 0 || resp_tid == self.tx_ba.tid())
+                    {
+                        self.last_addba_resp_status = Some(status);
+                        if self.tx_ba.on_addba_resp(dialog_token, status, ba_param_set) {
+                            self.addba_backoff_ms = 0;
+                            self.addba_backoff_until_ms = 0;
+                        } else if status != 0 {
+                            const ADDBA_BACKOFF_MIN_MS: u64 = 1_000;
+                            const ADDBA_BACKOFF_MAX_MS: u64 = 60_000;
+                            let next = if self.addba_backoff_ms == 0 {
+                                ADDBA_BACKOFF_MIN_MS
+                            } else {
+                                self.addba_backoff_ms
+                                    .saturating_mul(2)
+                                    .min(ADDBA_BACKOFF_MAX_MS)
+                            };
+                            self.addba_backoff_ms = next;
+                            self.addba_backoff_until_ms = now_ms.saturating_add(next);
+                        }
+                    }
                 }
             }
         } else if let Ok((tid, initiator, _reason)) = parse_delba_body(body) {
@@ -6010,7 +6091,18 @@ impl StaMacCore {
                         && (self.tx_ba.is_active() || self.tx_ba.is_pending())
                         && tid == self.tx_ba.tid()
                     {
+                        const ADDBA_BACKOFF_MIN_MS: u64 = 1_000;
+                        const ADDBA_BACKOFF_MAX_MS: u64 = 60_000;
                         self.tx_ba.stop();
+                        let next = if self.addba_backoff_ms == 0 {
+                            ADDBA_BACKOFF_MIN_MS
+                        } else {
+                            self.addba_backoff_ms
+                                .saturating_mul(2)
+                                .min(ADDBA_BACKOFF_MAX_MS)
+                        };
+                        self.addba_backoff_ms = next;
+                        self.addba_backoff_until_ms = now_ms.saturating_add(next);
                     }
                 }
             }
@@ -6160,6 +6252,8 @@ impl StaMacCore {
             supported_rates_mask: 0x00FF,
             ht_capable: false,
             ht_mcs_mask: 0,
+            ht_cap_info: 0,
+            ht_ampdu_params: 0,
             ht_sgi_20: false,
             ht_40mhz: false,
             ht_sgi_40: false,
