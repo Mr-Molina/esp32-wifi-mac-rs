@@ -362,6 +362,19 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> smoltcp:
         &mut self,
         _timestamp: smoltcp::time::Instant,
     ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        let head_is_pure_ack = if let Some(spill) = self.rx_spill {
+            if !spill.is_empty() {
+                spill.head_is_pure_tcp_ack()
+            } else {
+                self.rx_queue
+                    .peek_slice()
+                    .is_some_and(crate::smoltcp_phy::is_pure_ipv4_tcp_ack)
+            }
+        } else {
+            self.rx_queue
+                .peek_slice()
+                .is_some_and(crate::smoltcp_phy::is_pure_ipv4_tcp_ack)
+        };
         let ready = self
             .tx
             .try_with_mut(|tx| {
@@ -371,7 +384,7 @@ impl<'a, C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> smoltcp:
                 if tx.tx_pending_idle() {
                     reclaim_tx_slot_if_drained(&mut tx.lmac, tx.tx_slot.as_tx_slot_mut());
                 }
-                tx.has_eth_tx_place(EthTxOrigin::Reply)
+                head_is_pure_ack || tx.has_eth_tx_place(EthTxOrigin::Reply)
             })
             .unwrap_or(false);
         if !ready {
@@ -989,11 +1002,6 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         }
     }
 
-    /// Enables or disables early scan exit once a matching candidate is found.
-    pub fn set_early_scan_exit(&mut self, enabled: bool) {
-        self.tx.get_mut().sta.set_early_scan_exit(enabled);
-    }
-
     /// Precomputes and caches the WPA2 PMK for `config` ahead of [`Self::connect`].
     pub fn warm_pmk_cache(&mut self, config: &StaConnectConfig) -> Result<(), DriverError> {
         self.tx
@@ -1547,16 +1555,18 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
             sig_len.saturating_sub(4)
         };
         let mut rx_accepted = false;
-        Self::notify_sniffer_and_vendor_ie(
-            self.promiscuous_enabled,
-            self.promiscuous_filter,
-            self.promiscuous_ctrl_filter,
-            self.promiscuous_cb,
-            self.vendor_ie_cb,
-            ctrl,
-            mpdu,
-            payload_no_fcs_len,
-        );
+        if self.promiscuous_enabled || self.vendor_ie_cb.is_some() {
+            Self::notify_sniffer_and_vendor_ie(
+                self.promiscuous_enabled,
+                self.promiscuous_filter,
+                self.promiscuous_ctrl_filter,
+                self.promiscuous_cb,
+                self.vendor_ie_cb,
+                ctrl,
+                mpdu,
+                payload_no_fcs_len,
+            );
+        }
         if is_valid_rx_mpdu(ctrl, mpdu, payload_no_fcs_len) {
             let mpdu_no_fcs = &mpdu[..payload_no_fcs_len];
             #[cfg(feature = "esp-now")]
@@ -1670,20 +1680,26 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         let mut rx_drained_empty = true;
         let mut rx_held = false;
         if let Some(isr_queue) = isr_rx {
-            let mut mpdu_buf = [0u8; crate::irq::ISR_RAW_MPDU_MAX];
-            for _ in 0..N.saturating_sub(1) {
+            if !isr_queue.is_empty() {
                 rx_held = spill.is_none() && self.hold_raw_rx(now_ms);
-                if rx_held {
-                    break;
+                if !rx_held {
+                    for _ in 0..N.saturating_sub(1) {
+                        rx_held = spill.is_none() && self.hold_raw_rx(now_ms);
+                        if rx_held {
+                            break;
+                        }
+                        let popped = isr_queue.pop_with(|ctrl, mpdu| {
+                            processed += 1;
+                            self.diag.rx_popped_total = self.diag.rx_popped_total.saturating_add(1);
+                            let _ = self.process_rx_frame(&ctrl, mpdu, now_ms, spill);
+                        });
+                        if popped.is_none() {
+                            break;
+                        }
+                    }
                 }
-                let Some((ctrl, len)) = isr_queue.pop(&mut mpdu_buf) else {
-                    break;
-                };
-                processed += 1;
-                self.diag.rx_popped_total = self.diag.rx_popped_total.saturating_add(1);
-                let _ = self.process_rx_frame(&ctrl, &mpdu_buf[..len], now_ms, spill);
+                rx_drained_empty = isr_queue.is_empty();
             }
-            rx_drained_empty = isr_queue.is_empty();
         }
 
         let tx = self.tx.get_mut();
@@ -1695,11 +1711,15 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
             // `reload_rx_dma` / `reload_rx_dma_ring` acquire the non-reentrant
             // `with_mmio_rmw_lock` internally around `rx_ctrl` / `rx_base_dscr` writes.
             if isr_owns_rx {
-                if !tx.lmac.reload_rx_dma() {
+                let reloaded = tx.lmac.reload_rx_dma();
+                if !reloaded {
                     crate::irq::WIFI_IRQ_NOTIFY.record_rx_reload_timeout();
                 }
-                // Only the ISR can read the ring and restart a halted DMA.
-                crate::irq::WIFI_IRQ_NOTIFY.request_rx_service();
+                // Request an ISR RX rescue pass only when reload timed out or
+                // hardware RX DMA actually halted at a null tail descriptor.
+                if !reloaded || tx.lmac.rx_dma_halted() {
+                    crate::irq::WIFI_IRQ_NOTIFY.request_rx_service();
+                }
             } else {
                 tx.lmac.reload_rx_dma_ring(self.rx_ring.as_rx_ring());
             }
@@ -1959,16 +1979,18 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                     sig_len.saturating_sub(4)
                 };
                 let mut rx_accepted = false;
-                Self::notify_sniffer_and_vendor_ie(
-                    self.promiscuous_enabled,
-                    self.promiscuous_filter,
-                    self.promiscuous_ctrl_filter,
-                    self.promiscuous_cb,
-                    self.vendor_ie_cb,
-                    &ctrl,
-                    mpdu,
-                    payload_no_fcs_len,
-                );
+                if self.promiscuous_enabled || self.vendor_ie_cb.is_some() {
+                    Self::notify_sniffer_and_vendor_ie(
+                        self.promiscuous_enabled,
+                        self.promiscuous_filter,
+                        self.promiscuous_ctrl_filter,
+                        self.promiscuous_cb,
+                        self.vendor_ie_cb,
+                        &ctrl,
+                        mpdu,
+                        payload_no_fcs_len,
+                    );
+                }
                 if is_valid_rx_mpdu(&ctrl, mpdu, payload_no_fcs_len) {
                     let mpdu_no_fcs = &mpdu[..payload_no_fcs_len];
                     #[cfg(feature = "esp-now")]
@@ -2242,6 +2264,37 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                 tx.initialized && tx.sta_active && tx.has_eth_tx_place(EthTxOrigin::New)
             })
             .unwrap_or(false)
+    }
+
+    /// Flushes any staged WMM TX frames (including partial A-MPDU bursts or
+    /// single-frame replies) onto the hardware TX queue immediately.
+    pub fn flush_tx_burst(&mut self) {
+        self.tx.get_mut().drain_wmm_tx_queue();
+    }
+
+    /// Returns `true` when a single-MPDU or A-MPDU hardware TX is currently in flight.
+    #[must_use]
+    pub fn is_tx_in_flight(&self) -> bool {
+        let tx = self.tx.get_ref();
+        tx.ampdu_in_flight.is_some()
+            || !tx.tx_pending_idle()
+            || tx.tx_slot.as_tx_slot().is_in_flight()
+    }
+
+    /// Returns the number of Ethernet frames currently staged in `WmmTxQueue`.
+    #[must_use]
+    pub fn wmm_tx_queue_len(&self) -> usize {
+        self.tx.get_ref().wmm_tx_queue.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_push_sta_rx_eth(&mut self, frame: &[u8]) -> bool {
+        if self.sta_rx_queue.is_full() || frame.len() > self.sta_rx_queue.tail_buf_mut().len() {
+            return false;
+        }
+        self.sta_rx_queue.tail_buf_mut()[..frame.len()].copy_from_slice(frame);
+        self.sta_rx_queue.commit_tail(frame.len());
+        true
     }
 
     /// Returns the last measured RSSI from the associated AP, or -127 dBm.
@@ -2523,26 +2576,28 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                             tx.lmac.reload_rx_dma_ring(self.rx_ring.as_rx_ring());
                         }
                     } else if let Some(isr_queue) = isr_rx {
-                        let mpdu_buf = tx.sta.tx_buf_mut();
                         for _ in 0..N.saturating_sub(1) {
-                            let Some((mut ctrl, len)) = isr_queue.pop(mpdu_buf) else {
+                            let popped = isr_queue.pop_with(|mut ctrl, mpdu| {
+                                self.diag.rx_popped_total =
+                                    self.diag.rx_popped_total.saturating_add(1);
+                                if ctrl.channel == 0 {
+                                    ctrl.channel = ch;
+                                }
+                                if ctrl.noise_floor == 0 {
+                                    ctrl.noise_floor = -95;
+                                }
+                                record_discovered_scan_beacon(
+                                    out,
+                                    &mut count,
+                                    ch,
+                                    exclude_ssid,
+                                    &ctrl,
+                                    mpdu,
+                                );
+                            });
+                            if popped.is_none() {
                                 break;
-                            };
-                            self.diag.rx_popped_total = self.diag.rx_popped_total.saturating_add(1);
-                            if ctrl.channel == 0 {
-                                ctrl.channel = ch;
                             }
-                            if ctrl.noise_floor == 0 {
-                                ctrl.noise_floor = -95;
-                            }
-                            record_discovered_scan_beacon(
-                                out,
-                                &mut count,
-                                ch,
-                                exclude_ssid,
-                                &ctrl,
-                                &mpdu_buf[..len],
-                            );
                         }
                     }
                 }
@@ -2692,27 +2747,21 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                         .load(core::sync::atomic::Ordering::Acquire)
                     {
                         if let Some(isr_queue) = isr_rx {
-                            let mpdu_buf = tx.sta.tx_buf_mut();
                             for _ in 0..N.saturating_sub(1) {
-                                let Some((mut ctrl, len)) = isr_queue.pop(mpdu_buf) else {
+                                let popped = isr_queue.pop_with(|mut ctrl, mpdu| {
+                                    self.diag.rx_popped_total =
+                                        self.diag.rx_popped_total.saturating_add(1);
+                                    if ctrl.channel == 0 {
+                                        ctrl.channel = ch;
+                                    }
+                                    if ctrl.noise_floor == 0 {
+                                        ctrl.noise_floor = -95;
+                                    }
+                                    record_roam_scan_beacon(out, &mut count, ch, ssid, &ctrl, mpdu);
+                                });
+                                if popped.is_none() {
                                     break;
-                                };
-                                self.diag.rx_popped_total =
-                                    self.diag.rx_popped_total.saturating_add(1);
-                                if ctrl.channel == 0 {
-                                    ctrl.channel = ch;
                                 }
-                                if ctrl.noise_floor == 0 {
-                                    ctrl.noise_floor = -95;
-                                }
-                                record_roam_scan_beacon(
-                                    out,
-                                    &mut count,
-                                    ch,
-                                    ssid,
-                                    &ctrl,
-                                    &mpdu_buf[..len],
-                                );
                             }
                         }
                         continue;
@@ -2940,19 +2989,21 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
                     .load(core::sync::atomic::Ordering::Acquire)
                 {
                     if let Some(isr_queue) = isr_rx {
-                        let mpdu_buf = tx.sta.tx_buf_mut();
                         for _ in 0..N.saturating_sub(1) {
-                            let Some((mut ctrl, len)) = isr_queue.pop(mpdu_buf) else {
+                            let popped = isr_queue.pop_with(|mut ctrl, mpdu| {
+                                self.diag.rx_popped_total =
+                                    self.diag.rx_popped_total.saturating_add(1);
+                                if ctrl.channel == 0 {
+                                    ctrl.channel = ch;
+                                }
+                                if ctrl.noise_floor == 0 {
+                                    ctrl.noise_floor = -95;
+                                }
+                                record_roam_scan_beacon(out, count, ch, ssid, &ctrl, mpdu);
+                            });
+                            if popped.is_none() {
                                 break;
-                            };
-                            self.diag.rx_popped_total = self.diag.rx_popped_total.saturating_add(1);
-                            if ctrl.channel == 0 {
-                                ctrl.channel = ch;
                             }
-                            if ctrl.noise_floor == 0 {
-                                ctrl.noise_floor = -95;
-                            }
-                            record_roam_scan_beacon(out, count, ch, ssid, &ctrl, &mpdu_buf[..len]);
                         }
                     }
                     continue;
@@ -4162,6 +4213,20 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
     }
 
     pub(crate) fn legacy_receive(&mut self) -> Option<(StaRxToken<'_>, StaTxToken<'_, C, B, D>)> {
+        let ap_active = self.tx.get_ref().ap_active;
+        let head_is_pure_ack = if ap_active && self.ap_rx_queue.len() > 0 {
+            self.ap_rx_queue
+                .peek_slice()
+                .is_some_and(crate::smoltcp_phy::is_pure_ipv4_tcp_ack)
+        } else if self.sta_rx_queue.len() > 0 {
+            self.sta_rx_queue
+                .peek_slice()
+                .is_some_and(crate::smoltcp_phy::is_pure_ipv4_tcp_ack)
+        } else {
+            self.ap_rx_queue
+                .peek_slice()
+                .is_some_and(crate::smoltcp_phy::is_pure_ipv4_tcp_ack)
+        };
         let tx = self.tx.get_mut();
         if !tx.initialized {
             return None;
@@ -4169,7 +4234,7 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> WifiControll
         if tx.tx_pending_idle() {
             reclaim_tx_slot_if_drained(&mut tx.lmac, tx.tx_slot.as_tx_slot_mut());
         }
-        if !tx.has_eth_tx_place(EthTxOrigin::Reply) {
+        if !head_is_pure_ack && !tx.has_eth_tx_place(EthTxOrigin::Reply) {
             return None;
         }
         let frame = if tx.ap_active && self.ap_rx_queue.len() > 0 {
@@ -4557,7 +4622,6 @@ impl<C: crate::hal::ChipLmacHal, B: WifiMmioBus, D: WifiDmaStorage> Drop
 }
 
 #[cfg(test)]
-#[allow(unknown_lints, clippy::unnecessary_box_pin)] // Keep large `WifiController` heap-pinned on test threads.
 mod tests {
     use super::*;
     use crate::irq::wifi_mac_hard_isr;
