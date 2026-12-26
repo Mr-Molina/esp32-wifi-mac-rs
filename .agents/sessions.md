@@ -2,6 +2,14 @@
 
 > **CRITICAL RULE:** All new entries MUST be prepended directly below this block using the `## YYYY-MM-DD HH:MM | Antigravity | [project-tag] Session Title` header format (`[project-tag]` matches `[a-zA-Z0-9_-]+` so `wakeup_bootstrap.py` extracts `recent_project_tags`). When an agent wakes up, it reads the top entry. When it sleeps (`/goodbye`), it prepends the top entry.
 
+## 2026-12-26 09:12 | Antigravity (IDE) | [esp32-wifi-mac-rs] Sync Waves 1–8 Wi-Fi MAC & Boyar-Peralta WPA2-CCMP Baseline (`a79f292`)
+**Scope**: Backported Waves 1–8 (`a8bd961..d162b97`) from `esp32-camera` across `esp32-wifi-mac` and `esp32-wpa2` (`12` files), verified `cargo fmt`, strict `cargo clippy --workspace --all-targets -- -D warnings`, all `670` workspace tests, and preflight, and pushed `a79f292` to `origin/main`.
+- **Key Outcomes**:
+  - Synced `esp32-wifi-mac/src/{ampdu_tx,controller,dma_ring,irq,smoltcp_phy,sta_fsm,tx_adapt}.rs`, `esp32-wpa2/src/crypto/{aes,ccm,hash}.rs`, and new deterministic benchmark suites `wifi_baseline_perf.rs` and `wpa2_baseline_perf.rs` (`+3,711 / -655`), preserving `esp32-wifi-mac-rs` crate names and strict test lints.
+  - All `670/670` workspace tests and strict `clippy -D warnings` passed with `0` warnings, `0` scratch artifacts, and `0` real secrets (`2` pre-existing false positives).
+  - **Repo & Hygiene Telemetry**: branch `main` @ `a79f292` (`origin/main` `0/0`, `0` open PRs, clean) | hygiene `0 real secrets, 0 scratch`
+- **Next-Session Handoff Notes**: Watch GitHub `CI` on `a79f292`. Optional: sync `7` drifted global invariants in `.agents/INFRASTRUCTURE_INVARIANTS.md`.
+
 ## 2026-12-15 20:08 | Antigravity (IDE) | [esp32-wifi-mac-rs] Sync upstream Waves 1-23 audit remediations and verify branch alignment
 **Scope**: Fast-forwarded local main from 5ecd8d8 to origin/main a09aff2 (integrating 23-wave audit remediations, STA TX telemetry backport, and Rust 1.92/1.99 compat fixes), verified zero open PRs, and finalized session handoff.
 - **Key Outcomes**:
