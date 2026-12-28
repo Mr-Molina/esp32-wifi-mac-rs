@@ -5917,7 +5917,7 @@ mod tests {
         let mut bus = MockWifiMmioBus::new();
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
-        let mut ctrl = Box::pin(WifiController::new(bus));
+        let mut ctrl = core::pin::pin!(WifiController::new(bus));
         let _ = ctrl
             .as_mut()
             .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
@@ -5930,7 +5930,7 @@ mod tests {
             -100,
         )
         .expect("valid connect config");
-        // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+        // SAFETY: `ctrl` stays pinned via `core::pin::pin!`; mutable access does not relocate it.
         let ctrl_ref = unsafe { ctrl.as_mut().get_unchecked_mut() };
         ctrl_ref.connect(cfg, 100).expect("connect starts scan");
         assert_eq!(
@@ -5983,13 +5983,13 @@ mod tests {
         let mut bus = MockWifiMmioBus::new();
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
-        let mut ctrl = Box::pin(WifiController::new(bus));
+        let mut ctrl = core::pin::pin!(WifiController::new(bus));
         let _ = ctrl
             .as_mut()
             .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
             .expect("init_pinned");
 
-        // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+        // SAFETY: `ctrl` stays pinned via `core::pin::pin!`; mutable access does not relocate it.
         let ctrl_ref = unsafe { ctrl.as_mut().get_unchecked_mut() };
         let bcn = [0x80u8; 40];
 
@@ -6059,13 +6059,13 @@ mod tests {
         let mut bus = MockWifiMmioBus::new();
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
-        let mut ctrl = Box::pin(WifiController::new(bus));
+        let mut ctrl = core::pin::pin!(WifiController::new(bus));
         let _ = ctrl
             .as_mut()
             .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
             .expect("first init_pinned");
         {
-            // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+            // SAFETY: `ctrl` stays pinned via `core::pin::pin!`; mutable access does not relocate it.
             let ctrl_ref = unsafe { ctrl.as_mut().get_unchecked_mut() };
             ctrl_ref.shutdown();
             assert!(!ctrl_ref.rx_ring.as_rx_ring().is_armed());
@@ -6076,14 +6076,14 @@ mod tests {
             .expect("re-init after shutdown must not fail with RingBusy");
 
         let fail_bus = MockWifiMmioBus::new();
-        let mut fail_ctrl = Box::pin(WifiController::new(fail_bus));
+        let mut fail_ctrl = core::pin::pin!(WifiController::new(fail_bus));
         let err = fail_ctrl
             .as_mut()
             .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
             .expect_err("init must fail when auto_init_3d24 is false");
         assert!(matches!(err, DriverError::Lmac(_)));
         {
-            // SAFETY: `fail_ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+            // SAFETY: `fail_ctrl` stays pinned via `core::pin::pin!`; mutable access does not relocate it.
             let fail_ctrl_ref = unsafe { fail_ctrl.as_mut().get_unchecked_mut() };
             assert!(!fail_ctrl_ref.rx_ring.as_rx_ring().is_armed());
             fail_ctrl_ref.lmac_mut().bus_mut().auto_init_3d24 = true;
@@ -6109,10 +6109,10 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
 
-        let mut ctrl = Box::pin(WifiController::new(bus));
+        let mut ctrl = core::pin::pin!(WifiController::new(bus));
         // 1. Uninitialized controller must fail before touching PHY channel or AP state.
         {
-            // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+            // SAFETY: `ctrl` stays pinned via `core::pin::pin!`; mutable access does not relocate it.
             let uninit_ref = unsafe { ctrl.as_mut().get_unchecked_mut() };
             let err = uninit_ref
                 .enter_ap_mode(crate::ap_fsm::ApConfig::new(ap_mac_1, b"ap-one", 6))
@@ -6126,7 +6126,7 @@ mod tests {
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
-        // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+        // SAFETY: `ctrl` stays pinned via `core::pin::pin!`; mutable access does not relocate it.
         let ctrl_ref = unsafe { ctrl.as_mut().get_unchecked_mut() };
 
         // 2. Invalid config when no AP is active must not mutate PHY channel.
@@ -6243,12 +6243,12 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
 
-        let mut ctrl = Box::pin(WifiController::new(bus));
+        let mut ctrl = core::pin::pin!(WifiController::new(bus));
         let _ = ctrl
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
-        // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+        // SAFETY: `ctrl` stays pinned via `core::pin::pin!`; mutable access does not relocate it.
         let ctrl_ref = unsafe { ctrl.as_mut().get_unchecked_mut() };
 
         ctrl_ref
@@ -6302,12 +6302,12 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
 
-        let mut ctrl = Box::pin(WifiController::new(bus));
+        let mut ctrl = core::pin::pin!(WifiController::new(bus));
         let _ = ctrl
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
-        // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+        // SAFETY: `ctrl` stays pinned via `core::pin::pin!`; mutable access does not relocate it.
         let ctrl_ref = unsafe { ctrl.as_mut().get_unchecked_mut() };
 
         ctrl_ref
@@ -6389,7 +6389,7 @@ mod tests {
         let mut bus = MockWifiMmioBus::new();
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
-        let mut ctrl = Box::pin(WifiController::new(bus));
+        let mut ctrl = core::pin::pin!(WifiController::new(bus));
 
         // 1. Default unprogrammed eFuse ([0; 6] / bad CRC-8) must fail with InvalidEfuseMac
         //    and disarm `rx_ring`.
@@ -6399,7 +6399,7 @@ mod tests {
             .expect_err("unprogrammed eFuse MAC must fail init_pinned(None)");
         assert_eq!(err, DriverError::Lmac(LmacError::InvalidEfuseMac));
         {
-            // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+            // SAFETY: `ctrl` stays pinned via `core::pin::pin!`; mutable access does not relocate it.
             let ctrl_ref = unsafe { ctrl.as_mut().get_unchecked_mut() };
             assert!(!ctrl_ref.rx_ring.as_rx_ring().is_armed());
         }
@@ -6412,7 +6412,7 @@ mod tests {
                 .init_pinned(Some(bad_mac))
                 .expect_err("invalid custom_mac must fail init_pinned");
             assert_eq!(err, DriverError::Lmac(LmacError::InvalidParam));
-            // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+            // SAFETY: `ctrl` stays pinned via `core::pin::pin!`; mutable access does not relocate it.
             let ctrl_ref = unsafe { ctrl.as_mut().get_unchecked_mut() };
             assert!(!ctrl_ref.rx_ring.as_rx_ring().is_armed());
         }
@@ -6442,13 +6442,13 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
 
-        let mut ctrl = Box::pin(WifiController::new(bus));
+        let mut ctrl = core::pin::pin!(WifiController::new(bus));
         let _ = ctrl
             .as_mut()
             .init_pinned(Some(sta_mac))
             .expect("init_pinned");
 
-        // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+        // SAFETY: `ctrl` stays pinned via `core::pin::pin!`; mutable access does not relocate it.
         let ctrl_ref = unsafe { ctrl.as_mut().get_unchecked_mut() };
         ctrl_ref
             .tx_mut()
@@ -6509,13 +6509,13 @@ mod tests {
         bus.auto_init_3d24 = true;
         bus.auto_tx_done = true;
 
-        let mut ctrl = Box::pin(WifiController::new(bus));
+        let mut ctrl = core::pin::pin!(WifiController::new(bus));
         let _ = ctrl
             .as_mut()
             .init_pinned(Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))
             .expect("init_pinned");
 
-        // SAFETY: `ctrl` stays pinned in `Box::pin`; mutable access does not relocate it.
+        // SAFETY: `ctrl` stays pinned via `core::pin::pin!`; mutable access does not relocate it.
         let ctrl_ref = unsafe { ctrl.as_mut().get_unchecked_mut() };
         let filter =
             crate::sniffer::PromiscuousFilter::MGMT | crate::sniffer::PromiscuousFilter::FCSFAIL;
